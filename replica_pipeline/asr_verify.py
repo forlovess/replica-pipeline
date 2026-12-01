@@ -123,6 +123,12 @@ def _inputs(film: Path, shot: str) -> tuple[Path, Path, str]:
     if not SHOT_RE.fullmatch(shot):
         raise ValueError(f"invalid shot ID: {shot}")
     prompt = film / "prompts" / f"{shot}.txt"
+    plan = film / "qa/REBEAT-PLAN.json"
+    if plan.is_file():
+        row = next((row for row in read_strict_json(plan)["shots"] if row["id"] == shot), {})
+        if any(key in row for key in ("vo", "spoken", "silent", "audio_owner")):
+            raw = row.get("spoken") or row.get("vo") or ""
+            return film / "shots" / f"{shot}.mp4", plan, compile_shot_text(raw)["spoken"]
     raw = prompt.read_text()
     expected = compile_shot_text(raw)["spoken"] if DIALOGUE_RE.search(raw) else ""
     return film / "shots" / f"{shot}.mp4", prompt, expected
@@ -180,7 +186,7 @@ def validate_meaning_lock_data(film: Path, shots: list) -> list[str]:
     film = Path(film)
     try:
         rows = read_strict_json(film / "qa/H3-MEANING.json")["shots"]
-    except (ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError) as exc:
         return [f"H3-MEANING.json: {exc}"]
     errors = []
     for shot in shots:

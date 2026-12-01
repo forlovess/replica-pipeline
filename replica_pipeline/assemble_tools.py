@@ -26,8 +26,10 @@ from typing import Any
 try:
     from .asr_verify import timed_tokens
     from .gate import require as pipeline_require
+    from .shot_review import visual_overrides
     from .script_lint import DIALOGUE_RE, SHOT_RE, audio_windows, compile_shot_text, plan_visual_durations, project_dual_text, read_strict_json, speech_chars
     from .video_qa import (
+        VISUAL_LOCK_NAME,
         audio_db_bins,
         ffprobe_duration,
         file_sha256,
@@ -37,8 +39,10 @@ try:
 except ImportError:
     from asr_verify import timed_tokens
     from gate import require as pipeline_require
+    from shot_review import visual_overrides
     from script_lint import DIALOGUE_RE, SHOT_RE, audio_windows, compile_shot_text, plan_visual_durations, project_dual_text, read_strict_json, speech_chars
     from video_qa import (
+        VISUAL_LOCK_NAME,
         audio_db_bins,
         ffprobe_duration,
         file_sha256,
@@ -863,6 +867,7 @@ def assemble_film(
     ids = [row["id"] for row in shots]
     if not ids or not all(isinstance(sid, str) and SHOT_RE.fullmatch(sid) for sid in ids) or len(ids) != len(set(ids)):
         raise ValueError("REBEAT-PLAN.json requires nonempty unique valid shot IDs")
+    overrides = visual_overrides(film, shots) if not skip_gate or (film / VISUAL_LOCK_NAME).is_file() else []
     spanning = any({"audio_owner", "audio_in", "audio_out", "visual_sec"} & row.keys() for row in shots)
     timeline = build_assembly_timeline(film, shots) if spanning else None
     variation = None
@@ -1018,6 +1023,7 @@ def assemble_film(
 
     chk = {
         "bgm_source": eff_bgm_source,
+        "human_override": overrides,
         "bgm_ducked": bool(bgm_file and bgm_file.is_file()),
         "has_captions": bool(cues),
         "explicit_silent": bool(not cues and allow_uncaptioned),
@@ -1038,7 +1044,7 @@ def assemble_film(
         "input_sha256": inputs,
     }
     (film / "qa" / "assemble-check.json").write_text(json.dumps(chk, ensure_ascii=False, indent=2) + "\n")
-    return {"ok": True, "film": film.name, "captioned": str(captioned), "assemble_check": chk}
+    return {"ok": True, "film": film.name, "captioned": str(captioned), "human_override": overrides, "assemble_check": chk}
 
 
 def validate_assemble_data(film: Path, *, strict: bool = False) -> list[str]:
@@ -1054,7 +1060,13 @@ def validate_assemble_data(film: Path, *, strict: bool = False) -> list[str]:
 
     if strict:
         plan_path = film / "qa/REBEAT-PLAN.json"
-        expected_inputs = {"qa/REBEAT-PLAN.json"} | {f"shots/{row['id']}.mp4" for row in read_strict_json(plan_path)["shots"]}
+        shots = read_strict_json(plan_path)["shots"]
+        try:
+            if chk.get("human_override") != visual_overrides(film, shots):
+                errs.append("assemble-check.json: stale human override evidence; reassemble")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            errs.append(f"assemble-check.json: {exc}")
+        expected_inputs = {"qa/REBEAT-PLAN.json"} | {f"shots/{row['id']}.mp4" for row in shots}
         inputs, outputs = chk.get("input_sha256") or {}, chk.get("output_sha256") or {}
         if not expected_inputs <= inputs.keys() or not {"captioned.mp4", "strict-with-bgm.mp4", "captions.asr-cues.json"} <= outputs.keys():
             errs.append("assemble-check.json: incomplete input/output hash bindings; reassemble")

@@ -279,6 +279,7 @@ class AudioStemTests(unittest.TestCase):
                     "replica_pipeline.audio_stem._separate_with_demucs",
                     return_value=(fake_voc, fake_bgm),
                 ),
+                mock.patch("replica_pipeline.reference_clip.detect_source_regions"),
                 mock.patch("replica_pipeline.hypit_bridge.has_hypit", return_value=True),
                 mock.patch("replica_pipeline.hypit_bridge._run_json", return_value={"duration": 1.2, "boundaries": []}),
                 mock.patch("replica_pipeline.hypit_bridge.subprocess.run", side_effect=fake_subproc_run),

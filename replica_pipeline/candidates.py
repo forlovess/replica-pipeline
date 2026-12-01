@@ -59,7 +59,7 @@ def save_candidates(film: Path, data: dict[str, Any]) -> Path:
 
 def _current_visual_status(film: Path, shot: str, video_sha: str | None) -> str:
     vlock = Path(film) / "qa" / "H3-VISUAL-LOCK.json"
-    if not vlock.is_file():
+    if not video_sha or not vlock.is_file():
         return "UNREVIEWED"
     try:
         entry = (json.loads(vlock.read_text()).get("shots") or {}).get(shot)
@@ -79,6 +79,7 @@ def archive_current_shot(
     note: str = "",
     clear_active: bool = False,
     visual_status: str | None = None,
+    issues: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """Archive current shots/Sxx.mp4 + task + contact sheet into shots/candidates/Sxx/attempt-NNN/."""
     film = Path(film)
@@ -101,14 +102,23 @@ def archive_current_shot(
         except Exception:
             task_meta = {}
 
-    # Deduplicate identical video+task_id already archived cleanly
-    if vid_sha and not clear_active:
-        for existing in items:
-            if existing.get("video_sha256") == vid_sha and existing.get("task_id") == task_meta.get("task_id"):
-                if note and not existing.get("note"):
-                    existing["note"] = note
-                    save_candidates(film, data)
-                return existing
+    for existing in items:
+        same_video = vid_sha and existing.get("video_sha256") == vid_sha and existing.get("task_id") == task_meta.get("task_id")
+        same_failure = (issues and existing.get("issues") == issues and task_meta.get("generation")
+                        and existing.get("generation") == task_meta["generation"]
+                        and existing.get("task_id") == task_meta.get("task_id")
+                        and (not vid_sha or same_video))
+        if same_failure or (same_video and not clear_active):
+            if clear_active:
+                shot_rec["active"] = None
+                save_candidates(film, data)
+                vid.unlink(missing_ok=True)
+                taskf.unlink(missing_ok=True)
+                sheet.unlink(missing_ok=True)
+            elif note and not existing.get("note"):
+                existing["note"] = note
+                save_candidates(film, data)
+            return existing
 
     next_num = (max((int(it.get("attempt") or 0) for it in items), default=0)) + 1
     cand_id = f"{shot}-attempt{next_num:03d}"
@@ -129,6 +139,9 @@ def archive_current_shot(
         "prompt_sha256": task_meta.get("prompt_sha256"),
         "duration": task_meta.get("duration"),
         "visual_status": visual_status or _current_visual_status(film, shot, vid_sha),
+        "seed": task_meta.get("seed"),
+        "generation": task_meta.get("generation"),
+        "issues": list(issues) if issues is not None else [],
         "note": note,
         "archived_at": _now(),
     }
@@ -147,15 +160,12 @@ def archive_current_shot(
         entry["task"] = str(dest_task.relative_to(film))
 
     items.append(entry)
+    shot_rec["active"] = None if clear_active else cand_id
+    save_candidates(film, data)
     if clear_active:
-        shot_rec["active"] = None
         vid.unlink(missing_ok=True)
         taskf.unlink(missing_ok=True)
         sheet.unlink(missing_ok=True)
-    else:
-        shot_rec["active"] = cand_id
-
-    save_candidates(film, data)
     return entry
 
 

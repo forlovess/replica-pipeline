@@ -9,11 +9,11 @@ Fail-closed `/replica` 生产闸门：缺产物不能进下一步；H3 / 拼装 
 
 | 阶段 | 要交的东西 |
 | --- | --- |
-| `1_read_source` | `qa/source.json` + `cuts.json` + `presenter-place.md` + `source-asr.json`（无语音须显式 `silent_source: true`） |
-| `2_vo_adapt` | `VO-REMAKE.md` + `vo-density.json`（密度闸） |
-| `3_beat_plan` | `REBEAT-PLAN.json`（4–15s；禁无依据固定 7 镜）；过闸生成 `qa/SCRIPT-LOCK.json` |
-| `4_stills` | 每镜 `first-frames/h3/Sxx-first.jpg` + **`STILL-PRODUCT-LOCK.json`** + **`VLM-STILL-REVIEW.json`** + `SIZE-LOCK.json` + `PERSON-LOCK.json` + `still-contact-sheet.jpg`（+ 绑 sha256 的 `still-contact-sheet.json` 清单） |
-| `5_h3` | 每镜 `shots/Sxx.mp4` + `accept-shot` 回执 + `H3-MEANING.json` + **`H3-VISUAL-LOCK.json`（4 帧抽检）** + 分角色音色锁 |
+| `1_read_source` | `qa/source.json` + `cuts.json` + `source-regions.json` + `presenter-place.md` + `source-asr.json`（无语音须显式 `silent_source: true`） |
+| `2_vo_adapt` | `VO-REMAKE.md` + `vo-density.json` + 拍表草稿（逐句核对归属） |
+| `3_beat_plan` | `REBEAT-PLAN.json`（2–15s；含原片区间，删去平台尾板）；过闸生成 `qa/SCRIPT-LOCK.json` |
+| `4_stills` | 每镜 `first-frames/h3/Sxx-first.jpg` + `PRODUCT-REFS.json` + **`STILL-PRODUCT-LOCK.json`** + **`VLM-STILL-REVIEW.json`** + `SIZE-LOCK.json` + `PERSON-LOCK.json` + `still-contact-sheet.jpg`（+ 绑 sha256 的 `still-contact-sheet.json` 清单） |
+| `5_h3` | 每镜 `shots/Sxx.mp4` + `accept-shot` 回执 + `H3-MEANING.json` + **`H3-VISUAL-LOCK.json`（逐镜对照原片）** + 分角色音色锁 |
 | `6_assemble` | 去杂音 + ASR 逐字对齐大字幕（56px@1152）+ BGM（**优先源配乐**）+ `assemble-check.json` |
 | `7_superres` | 用户 `allow-superres` + `qa/SUPERRES.json` + `<film_name>.mp4`（验证过的 2× 超分） |
 
@@ -43,16 +43,26 @@ Hypit 切源片 → 提每镜首帧 → AI **只换商品**（锁样式 + 大小
 | 锁 | 结构 | 绑定 |
 | --- | --- | --- |
 | `STILL-PRODUCT-LOCK.json` | `status` + `geometry_ok` / `features_intact` / `no_wrong_variant` / `no_hallucinated_tags` | `still_sha256` |
-| `VLM-STILL-REVIEW.json` | 独立 VLM 的 `verdict` + 4 个布尔（`size_match` / `identity_match` / `person_match` / `no_extra_tags`） | `reviewer` 须 `vlm:` 前缀 + `still_sha256` |
+| `VLM-STILL-REVIEW.json` | 程序从 VLM 原始字段复算 `verdict`，同时核对商品框和参考图是否干净 | 实际 provider、原始返回及静帧、参考图的 SHA-256 |
 | `PERSON-LOCK.json` | `same_person` / `same_outfit` / `same_place` | `still_sha256` |
 
 独立 VLM 复审（`vlm-review-still`）与出图分离：生成方不能自审自签。默认走本机 `codex exec`，也可用 `REPLICA_VLM_URL` / `REPLICA_VLM_KEY` / `REPLICA_VLM_MODEL` 指任意 OpenAI 兼容视觉端点。
+
+## 原片动作参考
+
+`source-prepare` 每半秒取帧，用 VLM 检测文字、商品和切段类型。拍表每镜填写原片时间 `t0`、`t1` 和生成时长 `sec`。平台尾板占原片区间过半时，从拍表删镜并同步调整口播。动作参考镜头的时长比须在 0.8–1.3 内，也可显式填写 `ref_speed`（0.75–1.25，数值越大播放越快）。参考片截取及变速后的时长均为 2–15 秒。
+
+在 `qa/PRODUCT-REFS.json` 中指定商品参考图，例如 `{"clean":["product-front.jpg","product-side.jpg"],"size_diagram":"product-dimensions.jpg"}`。静帧复审会检查 `clean` 内所有图片。动作参考模式发首静帧和最多三张干净商品图，同时带已磨花原片文字的无声视频。可在 `qa/MOTION-CONFIG.json` 配置 `large_gap_ratio`（初始 1.6）和 `source_product_blur`（初始 `off`，可设 `box`）。
+
+`vlm-review-still` 根据原片商品框与首静帧商品框更新拍表中的 `generation_mode`。大小差距过大时，按原片完成动作的姿态、场景和 SIZE-LOCK 补画 `first-frames/h3/Sxx-end.jpg` 后重跑静帧复审。此模式以首尾静帧和干净商品图为视觉参考。
+
+`generate` 按拍表顺序逐镜验收。每镜最多提交四次，失败候选和问题会归档；四次失败写入 `qa/SHOT-FAILURES.json` 并退出。通过模型审核的依据存入 `qa/vlm-raw/`，放行时自动复算。人工放行记入 `qa/HUMAN-OVERRIDE.json`，保留模型的失败结论，并将放行记录带入第 5 阶段、拼装报告和成片结果。
 
 ## 全片硬锁
 
 1. **人物** — `PERSON-LOCK.json`：定妆后跟本条复刻人物（通常 S01），禁止自由换人换装  
 2. **体量** — `SIZE-LOCK.json`：`user_spec`（说了尺寸）或 `first_frame`（没说跟 S01）  
-3. **音色** — 每个角色首个口播镜验收后提取音色；同角色后续镜必须 `ref2v`（静帧 + 该角色 WAV）。默认 `HOST`，保留 `qa/voice-lock/S01-voice.wav`。
+3. **音色** — 每个角色首个口播镜验收后提取音色；同角色后续镜的 `ref2v` 增带该角色 WAV。默认 `HOST`，保留 `qa/voice-lock/S01-voice.wav`。
 4. **BGM** — 能抽就用源配乐压在复刻人声下；不行再新曲。口播仍用生成声
 
 ### `user_spec` 体量证据（硬）
@@ -121,7 +131,7 @@ python -m replica_pipeline require FILM_DIR stills
 python -m replica_pipeline preflight FILM_DIR --before stills|h3|assemble [--shot S01]
 python -m replica_pipeline advance FILM_DIR
 python -m replica_pipeline asr-verify FILM_DIR --shot S01 [--asr-path FILE] [--language zh]
-python -m replica_pipeline accept-shot FILM_DIR --shot S01 [--asr-path FILE] [--vlm-provider none|auto|codex|openai]
+python -m replica_pipeline accept-shot FILM_DIR --shot S01 [--asr-path FILE] [--vlm-provider auto|codex|openai]
 python -m replica_pipeline extract-voice FILM_DIR [--role HOST] [--shot S01] [--force]
 python -m replica_pipeline inspect-stills FILM_DIR             # 首帧宽高比/分辨率检查 + 生成带标签同框对比板（重画静帧后必须重跑）
 python -m replica_pipeline product-review FILM_DIR --shot S01 # 结构化商品锁（禁裸 PASS，绑 sha256）
@@ -129,8 +139,9 @@ python -m replica_pipeline size-review FILM_DIR --shot S01 --mode worn --vs-sour
 python -m replica_pipeline person-review FILM_DIR --shot S02
 python -m replica_pipeline vlm-review-still FILM_DIR           # 独立 VLM 复审首帧，过审才能进 H3
 python -m replica_pipeline inspect-shots FILM_DIR              # 抽 4 帧联系表 + 扫描开头杂音/长停顿
-python -m replica_pipeline vlm-review-video FILM_DIR           # 独立 VLM 复审视频 4 帧联系表
-python -m replica_pipeline video-review FILM_DIR --shot S01    # 手动补录视频画面过检（绑 shot_sha256）
+python -m replica_pipeline vlm-review-video FILM_DIR           # 独立 VLM 复审原片对照图和商品图
+python -m replica_pipeline generate FILM_DIR [--shot S01] [--seed 83]
+python -m replica_pipeline override-shot FILM_DIR --shot S01 --reason "人工复核说明"
 python -m replica_pipeline allow-superres FILM_DIR
 python -m replica_pipeline superres FILM_DIR [--base-url URL] [--resume]
 python -m replica_pipeline audit-batch --batch .
@@ -153,7 +164,7 @@ replica-pipeline status FILM_DIR   # console script
 
 - **原片人声 / BGM 剥离与自动接管（`audio_stem`）**：`extract-bgm`（或 `source-prepare --extract-bgm`）优先走 Demucs（`htdemucs --two-stems=vocals`）或 `audio-separator` 把原片拆成 `qa/source-vocals.wav` + `qa/bgm.wav`，实测伴奏有效响度（空人声干片不会硬留底噪），随后 `assemble` 自动用 H3 新配音并把原片 BGM 用 `sidechaincompress` 压在底下（无配音新片则直接铺原 BGM）。
 - **语速预测 + 单一口径 + Prompt 预检（`script_lint`）**：支持 `<display|spoken>` Dual Text、中文/混合音节秒数测算、拦截半截话残句（如「再一个就是」）、`BRIEF-RULES.json` 禁宣称拦截、以及 `<Picture 1>` / `<Audio 1>` / 时长过载预检（并在 `h3_submit` 自动门控）。
-- **Run Candidates 归档与回切（`candidates`）**：重抽 H3（`--reroll` 或 `candidate-archive --clear`）自动把旧视频、任务记录、4 帧联系表快照进 `shots/candidates/Sxx/attempt-NNN/`，随时 `candidate-select` 无损切回。
+- **Run Candidates 归档与回切（`candidates`）**：重抽 H3（`--reroll` 或 `candidate-archive --clear`）自动把旧视频、任务记录、可用的诊断联系表与失败原因快照进 `shots/candidates/Sxx/attempt-NNN/`，随时 `candidate-select` 无损切回。
 - **声音压低与抖音大字幕拼装（`assemble`）**：语音 `-16 LUFS` 响度均衡 + `sidechaincompress` 对白避让压 BGM + 抖音去尾标点字幕 + 自动裁除开头杂音与静默。
 - **交互审片台 + 时间戳评论（`review-html`）**：成片播放器联动 ASR 句点跳转、同框对比板、各锁状态徽章与 `FEEDBACK.json` 时间戳意见导出。
 - **Hypit 双向桥接（`hypit_bridge`）**：`source-prepare` 优先走 `hypit media` / `hypit transcribe` 并本地回退；`export-hypit` 一键吐出标准 `@hypit/markup@1` `production.svml` 与 `render.svrun`。
@@ -165,8 +176,8 @@ Exit `2` = 闸门拦截。
 `advance`（或 `set … pass`）记录当前证据的哈希。`preflight` / `require` 重新验证所有前置阶段；改动源片、台词、参考图、静帧或视频后，旧 `PASS` 不能替代复审。改动上游证据并重新通过该阶段后，下游阶段恢复待验。旧项目按顺序重新过闸；仅有 `H3-MEANING.md` 的历史项目需为每镜重新跑 `accept-shot`，并保证视觉锁与当前视频一致。
 
 - `source.json` 记录源视频 `path`、正数 `duration` 和 `cuts_path` / `asr_path`（默认 `qa/cuts.json` / `qa/source-asr.json`）。切点用 `{"cuts": [{"t": 1.25}]}` 表示，须递增且在片长内。密度按 ASR 与重制稿实际口播的字母、数字、汉字计数（不计空格标点）；`ratio = remake_chars / source_chars`，明确无源语音时填 `0`。
-- `VO-REMAKE.md` 可用纯口播、`S01: …` 逐镜行，或 `<d>…</d>` 段。`REBEAT-PLAN.json` 的 `spoken` 和 H3 prompt 的 `<d>…</d>` 必须一致。`<99元|九十九元>` 向 H3/ASR 用右侧、向字幕用左侧。`role` 或 `<HOST>` / `<GUEST>` 指定说话人；不要给借用别镜音轨的 B-roll 写新台词。S01 钩子要在 3 秒内落地；通用开场必须写 `allow_generic_hook: true` 与 `allow_generic_hook_reason`。静音开场需 `silent: true`、视觉 `hook` 与 `hook_end_sec`。
-- H3 下载后自动验收：完整解码、时长、WhisperX 文本、音频杂音及新 4 帧表。若停在 `NEEDS_ACCEPTANCE`，修复证据后跑 `accept-shot`，不会重复 POST，也不会提前发布音色。ASR 优先复用 `qa/asr/Sxx.json`，缺失时用 `hypit transcribe`；可显式给现有 ASR 文件，字幕需要词级时间戳。`--vlm-provider none` 不运行 VLM，但第 5 步仍要求独立视觉锁。
+- `VO-REMAKE.md` 可用纯口播、`S01: …` 逐镜行，或 `<d>…</d>` 段。`REBEAT-PLAN.json` 的 `spoken` 和 H3 prompt 的 `<d>…</d>` 必须一致。`generate` 从拍表生成提示词。`<99元|九十九元>` 向 H3/ASR 用右侧、向字幕用左侧。`role` 或 `<HOST>` / `<GUEST>` 指定说话人；不要给借用别镜音轨的 B-roll 写新台词。S01 钩子要在 3 秒内落地；通用开场必须写 `allow_generic_hook: true` 与 `allow_generic_hook_reason`。静音开场需 `silent: true`、视觉 `hook` 与 `hook_end_sec`。
+- H3 下载后自动验收：完整解码、时长、WhisperX 文本、音频杂音及两次 VLM 审核。若停在 `NEEDS_ACCEPTANCE`，修复证据后跑 `accept-shot`，不会重复 POST，也不会提前发布音色。ASR 优先复用 `qa/asr/Sxx.json`，缺失时用 `hypit transcribe`；可显式给现有 ASR 文件，字幕需要词级时间戳。
 
 ## 跨镜音轨、矩阵与超分
 

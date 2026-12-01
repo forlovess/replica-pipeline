@@ -196,10 +196,11 @@ def prepare_source(
     transcribe: bool = False,
     extract_bgm: bool = False,
     bgm_engine: str = "auto",
+    vlm_provider: str = "auto",
 ) -> dict[str, Any]:
     """Run stage-1 source preparation: probe, optional stem split, cuts, ASR, overview tile."""
     film = Path(film)
-    source = Path(source)
+    source = Path(source).resolve()
     qa_dir = film / "qa"
     qa_dir.mkdir(parents=True, exist_ok=True)
 
@@ -274,6 +275,8 @@ def prepare_source(
         "engine": "hypit" if (use_hypit and has_hypit()) else "ffmpeg",
         "prepared_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
+    if probe.get("has_audio") is False:
+        src_payload["silent_source"] = True
     if stem_info is not None:
         src_payload["stem_split"] = {
             "path": "qa/STEM-SPLIT.json",
@@ -281,6 +284,12 @@ def prepare_source(
             "bgm": stem_info.get("bgm"),
             "vocals": stem_info.get("vocals"),
         }
+    try:
+        from .reference_clip import SOURCE_REGIONS_NAME, detect_source_regions
+    except ImportError:
+        from reference_clip import SOURCE_REGIONS_NAME, detect_source_regions
+    detect_source_regions(film, source, dur, cuts, provider=vlm_provider)
+    src_payload["regions_path"] = SOURCE_REGIONS_NAME
     src_json.write_text(json.dumps(src_payload, ensure_ascii=False, indent=2) + "\n")
     return src_payload
 

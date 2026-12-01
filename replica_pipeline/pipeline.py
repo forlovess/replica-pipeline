@@ -45,10 +45,14 @@ PIPELINE_NAME = "qa/PIPELINE.json"
 VERSION = 1
 
 try:
-    from .script_lint import compile_remake_text, compile_script_contract, read_strict_json, speech_chars
+    from .config import MAX_SHOT_SEC, MIN_SHOT_SEC, MOTION_CONFIG_NAME
+    from .reference_clip import SOURCE_REGIONS_NAME, load_source_regions, motion_timing, overlap, shot_interval, source_info
+    from .script_lint import SHOT_RE, beat_plan_sha256, compile_remake_text, compile_script_contract, read_strict_json, speech_chars, validate_vo_coverage
     from .video_qa import file_sha256
 except ImportError:
-    from script_lint import compile_remake_text, compile_script_contract, read_strict_json, speech_chars
+    from config import MAX_SHOT_SEC, MIN_SHOT_SEC, MOTION_CONFIG_NAME
+    from reference_clip import SOURCE_REGIONS_NAME, load_source_regions, motion_timing, overlap, shot_interval, source_info
+    from script_lint import SHOT_RE, beat_plan_sha256, compile_remake_text, compile_script_contract, read_strict_json, speech_chars, validate_vo_coverage
     from video_qa import file_sha256
 
 
@@ -98,8 +102,12 @@ def _source_inputs(film: Path) -> dict:
     recognized = _source_transcript(asr)
     if not recognized and spec.get("silent_source") is not True:
         raise ValueError("source-asr.json missing or empty; explicitly set silent_source=true for silent footage")
-    return {str(path.relative_to(film)) if path.is_relative_to(film) else str(path): file_sha256(path)
-            for path in sorted(set(paths))}
+    paths.append(film / SOURCE_REGIONS_NAME)
+    evidence = {str(path.relative_to(film)) if path.is_relative_to(film) else str(path): file_sha256(path)
+                for path in sorted(set(paths))}
+    source = film / spec["path"]
+    load_source_regions(film, evidence[str(source.relative_to(film) if source.is_relative_to(film) else source)])
+    return evidence
 
 
 def _source_transcript(path: Path) -> str:
@@ -177,7 +185,7 @@ def discover_films(batch: Path) -> list[Path]:
     )
 
 
-def artifacts_present(film: Path, stage: str) -> tuple[bool, list[str]]:
+def artifacts_present(film: Path, stage: str, *, human_override: list | None = None) -> tuple[bool, list[str]]:
     missing = []
     for rel in REQUIRED.get(stage, []):
         if not (film / rel).is_file():
@@ -190,10 +198,15 @@ def artifacts_present(film: Path, stage: str) -> tuple[bool, list[str]]:
     if stage == "4_stills":
         missing.extend(validate_stills(film))
     if stage == "5_h3":
-        missing.extend(validate_h3(film))
+        missing.extend(validate_h3(film, human_override=human_override))
     if stage == "6_assemble":
         missing.extend(validate_assemble(film))
     if stage == "2_vo_adapt":
+        if not missing:
+            try:
+                missing.extend(validate_vo_coverage(film))
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                missing.append(f"stage 2 requires a draft REBEAT-PLAN for VO coverage: {exc}")
         missing.extend(validate_vo_density(film))
     if stage == "7_superres":
         allow = film / "qa/superres-allow.json"
@@ -214,32 +227,56 @@ def artifacts_present(film: Path, stage: str) -> tuple[bool, list[str]]:
 
 
 def validate_beat_plan(plan_path: Path) -> list[str]:
-    errs = []
+    errors = []
+    film = plan_path.parent.parent
     try:
-        plan = json.loads(plan_path.read_text())
-    except Exception as e:
-        return [f"REBEAT-PLAN.json: {e}"]
-    shots = plan.get("shots") or []
-    if len(shots) < 1:
-        errs.append("REBEAT-PLAN: empty shots")
-    # Ban fixed-7 template without cut/vo basis
-    if len(shots) == 7 and plan.get("source_basis") in (None, "fixed7", "nov23_template"):
-        errs.append("REBEAT-PLAN: 7 shots without source_basis (cuts/vo) — forbidden template")
-    for s in shots:
-        sec = s.get("sec")
-        try:
-            sec_f = float(sec)
-        except Exception:
-            errs.append(f"{s.get('id')}: bad sec")
-            continue
-        if not (4 <= sec_f <= 15):
-            errs.append(f"{s.get('id')}: sec={sec_f} not in 4–15")
-        if not s.get("source") and not plan.get("source_basis"):
-            errs.append(f"{s.get('id')}: missing source basis")
-    # Prefer explicit basis field
-    if not plan.get("source_basis") and not any(s.get("source") for s in shots):
-        errs.append("REBEAT-PLAN: set source_basis=scene_merge|vo_beat")
-    return errs
+        plan = read_strict_json(plan_path)
+        shots = plan.get("shots")
+        if not isinstance(shots, list) or not shots or not all(isinstance(s, dict) for s in shots):
+            return ["REBEAT-PLAN: expected nonempty shots"]
+        _, duration = source_info(film)
+        regions = load_source_regions(film)
+        endcards = [s for s in regions["segments"] if s["kind"] == "platform_endcard"]
+        if len(shots) == 7 and plan.get("source_basis") in (None, "fixed7", "nov23_template"):
+            errors.append("REBEAT-PLAN: 7 shots without source_basis (cuts/vo) — forbidden template")
+        for row in shots:
+            sid = row.get("id")
+            sec = row.get("sec")
+            if not isinstance(sid, str) or not SHOT_RE.fullmatch(sid):
+                errors.append(f"REBEAT-PLAN: invalid shot ID {sid!r}")
+                continue
+            if type(sec) not in (int, float) or not MIN_SHOT_SEC <= sec <= MAX_SHOT_SEC:
+                errors.append(f"{sid}: sec must be in [{MIN_SHOT_SEC}, {MAX_SHOT_SEC}]")
+                continue
+            if not row.get("source") and not plan.get("source_basis"):
+                errors.append(f"{sid}: missing source basis")
+            try:
+                start, end = shot_interval(row, duration)
+                if sum(overlap(start, end, cut) for cut in endcards) > (end - start) / 2:
+                    errors.append(f"{sid}: overlaps platform_endcard for more than half its span; remove from REBEAT-PLAN")
+                try:
+                    motion_timing(row, end - start)
+                except ValueError:
+                    if not _reviewed_still_fallback(film, row):
+                        raise
+            except ValueError as exc:
+                errors.append(str(exc))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        errors.append(f"REBEAT-PLAN.json: {exc}")
+    return errors
+
+
+
+def _reviewed_still_fallback(film: Path, row: dict) -> bool:
+    mode = row.get("generation_mode")
+    if not isinstance(mode, dict) or mode.get("mode") != "first_frame":
+        return False
+    try:
+        from .vlm_review import VLM_STILL_LOCK_NAME, validate_vlm_still_review_data
+    except ImportError:
+        from vlm_review import VLM_STILL_LOCK_NAME, validate_vlm_still_review_data
+    lock = film / VLM_STILL_LOCK_NAME
+    return lock.is_file() and not validate_vlm_still_review_data(read_strict_json(lock), film, [row])
 
 
 def validate_vo_density(film: Path) -> list[str]:
@@ -333,9 +370,9 @@ def validate_stills(film: Path) -> list[str]:
             else:
                 errs.append(f"missing h3 still first-frames/h3/{sid}-first.jpg")
             continue
-        geo_ok, _, geo_errs = check_still_geometry(still)
-        if not geo_ok:
-            errs.extend(geo_errs)
+        errs.extend(check_still_geometry(still)[2])
+        if (s.get("generation_mode") or {}).get("mode") == "first_frame":
+            errs.extend(check_still_geometry(still.with_name(f"{sid}-end.jpg"))[2])
 
     errs.extend(validate_still_sheet(film, shots))
 
@@ -389,73 +426,16 @@ def validate_assemble(film: Path) -> list[str]:
     return validate_assemble_data(film)
 
 
-def validate_h3(film: Path) -> list[str]:
-    errs = []
-    plan = film / "qa/REBEAT-PLAN.json"
-    if not plan.is_file():
-        return ["qa/REBEAT-PLAN.json required"]
-    shots = json.loads(plan.read_text()).get("shots") or []
-    meaning = film / "qa/H3-MEANING.md"
-    structured = (film / "qa/H3-MEANING.json").is_file()
-    meaning_txt = meaning.read_text() if meaning.is_file() else ""
-    for s in shots:
-        sid = s["id"]
-        vid = film / "shots" / f"{sid}.mp4"
-        if not vid.is_file():
-            errs.append(f"missing shots/{sid}.mp4")
-        if not structured and meaning.is_file() and not re.search(rf"\b{sid}\b[^\n]*\bPASS\b", meaning_txt):
-            errs.append(f"{sid}: meaning PASS missing in qa/H3-MEANING.md")
-    if structured:
-        try:
-            from .asr_verify import validate_meaning_lock_data
-        except ImportError:
-            from asr_verify import validate_meaning_lock_data
-        errs.extend(validate_meaning_lock_data(film, shots))
-    elif not meaning.is_file():
-        errs.append("qa/H3-MEANING.json required (run asr-verify)")
-
-    # Post-H3 visual QA (size stability, identity, no baked captions/tags, person continuity)
-    vlock_p = film / "qa/H3-VISUAL-LOCK.json"
-    if not vlock_p.is_file():
-        errs.append("qa/H3-VISUAL-LOCK.json required (run inspect-shots + video-review)")
-    else:
-        try:
-            vlock_data = json.loads(vlock_p.read_text())
-            try:
-                from .video_qa import validate_visual_lock_data
-            except ImportError:
-                from video_qa import validate_visual_lock_data
-            errs.extend(validate_visual_lock_data(vlock_data, film, shots))
-        except Exception as e:
-            errs.append(f"H3-VISUAL-LOCK.json: {e}")
-
+def validate_h3(film: Path, *, human_override: list | None = None) -> list[str]:
     try:
-        from .h3_submit import _validate_task_inputs
-        from .voice_lock import voice_requirements
-        from .video_qa import CONTACT_DIR_NAME
+        from .h3_submit import accepted_shot_errors
     except ImportError:
-        from h3_submit import _validate_task_inputs
-        from voice_lock import voice_requirements
-        from video_qa import CONTACT_DIR_NAME
-    if structured:
-        meaning_entries = read_strict_json(film / "qa/H3-MEANING.json").get("shots") or {}
-        for row in shots:
-            sid = row["id"]
-            try:
-                role, boot, bank = voice_requirements(film, sid)
-                vid = film / "shots" / f"{sid}.mp4"
-                task = read_strict_json(film / "tasks" / f"{sid}.task.json")
-                sheet = film / CONTACT_DIR_NAME / f"{sid}.jpg"
-                _validate_task_inputs(film, sid, task)
-                if (task.get("state") != "DOWNLOADED" or task.get("acceptance") != "PASS" or task.get("sha256") != file_sha256(vid)
-                        or task.get("role") != role or task.get("contact_sheet_sha256") != file_sha256(sheet)
-                        or not task.get("acceptance_asr_sha256") or task["acceptance_asr_sha256"] != meaning_entries.get(sid, {}).get("asr_sha256")):
-                    raise ValueError("missing or stale acceptance; run accept-shot")
-                if role and (bank is None or (sid != boot and (task.get("mode") != "ref2v" or not task.get("voice_ref")))):
-                    raise ValueError(f"{role} voice lock missing or shot did not use its voice bank")
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                errs.append(f"{sid}: {exc}")
-    return errs
+        from h3_submit import accepted_shot_errors
+    try:
+        shots = read_strict_json(film / "qa/REBEAT-PLAN.json")["shots"]
+        return [error for row in shots for error in accepted_shot_errors(film, row, overrides=human_override)]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return [str(exc)]
 
 
 def refresh_locks(data: dict) -> None:
@@ -519,23 +499,31 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def _validate_stage(film: Path, stage: str, *, record: bool = False, state: dict | None = None) -> list[str]:
     try:
-        errors = artifacts_present(film, stage)[1]
+        overrides = []
+        errors = artifacts_present(film, stage, human_override=overrides)[1]
         if errors:
             return errors
-        snapshot = {rel: file_sha256(film / rel) for rel in REQUIRED[stage]}
+        snapshot = {rel: file_sha256(film / rel) for rel in REQUIRED[stage] if rel != "qa/REBEAT-PLAN.json"}
         if stage == "1_read_source":
             snapshot.update(_source_inputs(film))
         elif stage == "3_beat_plan":
+            snapshot["qa/REBEAT-PLAN.json"] = beat_plan_sha256(film / "qa/REBEAT-PLAN.json")
             current = compile_script_contract(film, write=record)
             if not record:
                 locked = read_strict_json(film / "qa/SCRIPT-LOCK.json")
                 if locked["shots"] != current["shots"] or locked["inputs"] != current["inputs"]:
                     return ["SCRIPT-LOCK.json stale; re-pass 3_beat_plan"]
             snapshot["qa/SCRIPT-LOCK.json"] = file_sha256(film / "qa/SCRIPT-LOCK.json")
-        elif stage == "5_h3" and not (film / "qa/H3-MEANING.json").is_file():
-            return ["legacy meaning report is not hash-bound; run asr-verify for every shot"]
+        elif stage == "4_stills":
+            config = film / MOTION_CONFIG_NAME
+            if config.is_file():
+                snapshot[MOTION_CONFIG_NAME] = file_sha256(config)
         elif stage == "5_h3":
             snapshot["qa/H3-MEANING.json"] = file_sha256(film / "qa/H3-MEANING.json")
+            if record and state is not None:
+                state["human_override"] = overrides
+            elif (state or {}).get("human_override") != overrides:
+                return ["human override evidence changed; re-pass 5_h3"]
         elif stage == "6_assemble":
             try:
                 from .assemble_tools import validate_assemble_data
@@ -582,21 +570,18 @@ def cmd_require(args: argparse.Namespace) -> int:
             return 2
     if action == "h3_submit" and shot:
         try:
-            from .asr_verify import validate_meaning_lock_data
+            from .h3_submit import accepted_shot_errors
+            from .reference_clip import shot_row
             from .voice_lock import voice_requirements
         except ImportError:
-            from asr_verify import validate_meaning_lock_data
+            from h3_submit import accepted_shot_errors
+            from reference_clip import shot_row
             from voice_lock import voice_requirements
         try:
             role, bootstrap, bank = voice_requirements(film, shot)
             if role and bootstrap != shot:
-                receipt = read_strict_json(film / "tasks" / f"{bootstrap}.task.json")
-                if (bank is None or receipt.get("state") != "DOWNLOADED" or receipt.get("acceptance") != "PASS"
-                        or receipt.get("sha256") != file_sha256(film / "shots" / f"{bootstrap}.mp4")
-                        or validate_meaning_lock_data(film, [bootstrap])):
+                if bank is None or accepted_shot_errors(film, shot_row(film, bootstrap)):
                     raise ValueError(f"{bootstrap}: accept {role} bootstrap shot before submitting {shot}")
-            if not (film / "prompts" / f"{shot}.txt").is_file():
-                raise ValueError(f"missing prompts/{shot}.txt")
         except (OSError, ValueError, TypeError) as exc:
             print(f"GATE FAIL: {exc}", file=sys.stderr)
             return 2
@@ -617,6 +602,7 @@ def cmd_set(args: argparse.Namespace) -> int:
     data = load(film)
     evidence = {}
     old_evidence = data["stages"][stage].get("inputs")
+    old_overrides = data["stages"][stage].get("human_override")
     if status == "pass":
         for prior in STAGE_ORDER[:STAGE_ORDER.index(stage) + 1]:
             if prior != stage and data["stages"][prior]["status"] != "pass":
@@ -636,7 +622,7 @@ def cmd_set(args: argparse.Namespace) -> int:
     # bump current
     if status == "pass":
         idx = STAGE_ORDER.index(stage)
-        if old_evidence != evidence.get("inputs"):
+        if old_evidence != evidence.get("inputs") or old_overrides != evidence.get("human_override"):
             for later in STAGE_ORDER[idx + 1:]:
                 if data["stages"][later]["status"] != "pending":
                     data["stages"][later] = {"status": "pending", "note": f"revalidate after {stage} changed", "updated": now()}
@@ -883,14 +869,14 @@ def cmd_vlm_review_still(args: argparse.Namespace) -> int:
     for sid in sids:
         entry = review_still_with_vlm(film, sid, provider=args.provider)
         out[sid] = entry
-        if entry["verdict"] != "PASS":
+        if entry["verdict"] != "PASS" or entry.get("end_required") or entry.get("end", {}).get("verdict", "PASS") != "PASS":
             all_pass = False
     print(json.dumps({"ok": all_pass, "film": film.name, "shots": out}, ensure_ascii=False, indent=2))
     return 0 if all_pass else 2
 
 
 def cmd_vlm_review_video(args: argparse.Namespace) -> int:
-    """Run independent VLM review on post-H3 4-frame video contact sheet(s)."""
+    """Run independent VLM review on post-H3 source-aligned video contact sheets."""
     try:
         from .vlm_review import review_video_with_vlm
     except ImportError:
@@ -922,46 +908,28 @@ def cmd_inspect_shots(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_video_review(args: argparse.Namespace) -> int:
-    """Record post-H3 visual review bound to current shot_sha256."""
+def cmd_override_shot(args: argparse.Namespace) -> int:
     try:
-        from .video_qa import VISUAL_LOCK_NAME, apply_video_review, build_visual_lock
+        from .h3_submit import override_shot
     except ImportError:
-        from video_qa import VISUAL_LOCK_NAME, apply_video_review, build_visual_lock
+        from h3_submit import override_shot
+    result = override_shot(Path(args.film), args.shot, args.reason)
+    print(json.dumps({"ok": True, "human_override": [result]}, ensure_ascii=False))
+    return 0
 
-    film = Path(args.film)
-    path = film / VISUAL_LOCK_NAME
-    if path.is_file():
-        data = json.loads(path.read_text())
-    else:
-        data = build_visual_lock()
 
+def cmd_generate(args: argparse.Namespace) -> int:
     try:
-        data = apply_video_review(
-            film,
-            data,
-            args.shot,
-            size_stable=not args.size_drift,
-            size_vs_spec=args.size_vs_spec,
-            identity_intact=not args.identity_fail,
-            no_baked_captions=not args.baked_captions,
-            no_hallucinated_tags=not args.hallucinated_tags,
-            person_consistent=not args.person_drift,
-            status=args.status,
-            note=args.note or "",
-        )
-    except (FileNotFoundError, ValueError) as e:
-        print(str(e), file=sys.stderr)
+        from .h3_submit import generate
+    except ImportError:
+        from h3_submit import generate
+    film = Path(args.film).resolve()
+    result = generate(film, shots=args.shot, base_seed=args.seed, provider=args.provider)
+    print(json.dumps(result, ensure_ascii=False))
+    if not result["ok"]:
         return 2
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-    print(
-        json.dumps(
-            {"ok": True, "shot": args.shot, "entry": data["shots"][args.shot]},
-            ensure_ascii=False,
-        )
-    )
+    if result["complete"]:
+        return cmd_set(argparse.Namespace(film=film, stage="5_h3", status="pass", note=""))
     return 0
 
 
@@ -999,6 +967,7 @@ def cmd_source_prepare(args: argparse.Namespace) -> int:
         transcribe=bool(args.transcribe),
         extract_bgm=bool(args.extract_bgm),
         bgm_engine=args.bgm_engine,
+        vlm_provider=args.provider,
     )
     print(json.dumps({"ok": True, **res}, ensure_ascii=False, indent=2))
     return 0
@@ -1120,7 +1089,6 @@ def cmd_assemble(args: argparse.Namespace) -> int:
             asr_dir=Path(args.asr_dir) if args.asr_dir else None,
             width=int(args.width),
             height=int(args.height),
-            skip_gate=bool(args.skip_gate),
             allow_uncaptioned=bool(args.allow_uncaptioned),
             matrix_seed=getattr(args, "matrix_seed", None),
             differentiate=getattr(args, "differentiate", False),
@@ -1250,7 +1218,7 @@ def main() -> int:
     p.add_argument("film")
     p.add_argument("--shot", required=True)
     p.add_argument("--asr-path")
-    p.add_argument("--vlm-provider", choices=("none", "auto", "codex", "openai"), default="none")
+    p.add_argument("--vlm-provider", choices=("none", "auto", "codex", "openai"), default="auto")
     p.set_defaults(func=cmd_accept_shot)
 
     p = sub.add_parser("audit-matrix")
@@ -1369,18 +1337,18 @@ def main() -> int:
     p.add_argument("--shot", default=None)
     p.set_defaults(func=cmd_inspect_shots)
 
-    p = sub.add_parser("video-review")
+    p = sub.add_parser("override-shot")
     p.add_argument("film")
     p.add_argument("--shot", required=True)
-    p.add_argument("--size-vs-spec", default="match", help="match|too_big|too_small|drift")
-    p.add_argument("--size-drift", action="store_true")
-    p.add_argument("--identity-fail", action="store_true")
-    p.add_argument("--baked-captions", action="store_true")
-    p.add_argument("--hallucinated-tags", action="store_true")
-    p.add_argument("--person-drift", action="store_true")
-    p.add_argument("--note", default="")
-    p.add_argument("--status", default="PASS", choices=["PASS", "FAIL"])
-    p.set_defaults(func=cmd_video_review)
+    p.add_argument("--reason", required=True)
+    p.set_defaults(func=cmd_override_shot)
+
+    p = sub.add_parser("generate")
+    p.add_argument("film")
+    p.add_argument("--shot", action="append")
+    p.add_argument("--seed", type=int, default=83)
+    p.add_argument("--provider", choices=("auto", "codex", "openai"), default="auto")
+    p.set_defaults(func=cmd_generate)
 
     p = sub.add_parser("audit-batch")
     p.add_argument("--batch")
@@ -1395,6 +1363,7 @@ def main() -> int:
     p.add_argument("--transcribe", action="store_true")
     p.add_argument("--extract-bgm", action="store_true")
     p.add_argument("--bgm-engine", default="auto", choices=["auto", "demucs", "audio-separator", "center-cancel"])
+    p.add_argument("--provider", choices=("auto", "codex", "openai"), default="auto")
     p.set_defaults(func=cmd_source_prepare)
 
     p = sub.add_parser("extract-bgm")
@@ -1446,7 +1415,6 @@ def main() -> int:
     p.add_argument("--asr-dir", default=None)
     p.add_argument("--width", default="1152")
     p.add_argument("--height", default="2048")
-    p.add_argument("--skip-gate", action="store_true")
     p.add_argument("--allow-uncaptioned", action="store_true")
     p.add_argument("--matrix-seed")
     p.add_argument("--differentiate", action="store_true")
@@ -1469,7 +1437,7 @@ def main() -> int:
     args = ap.parse_args()
     try:
         return args.func(args)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"{args.cmd}: {exc}", file=sys.stderr)
         return 2
 

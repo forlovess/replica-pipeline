@@ -14,13 +14,11 @@ import json
 import math
 import struct
 import subprocess
-import time
 from pathlib import Path
 from typing import Any
 
 VISUAL_LOCK_NAME = "qa/H3-VISUAL-LOCK.json"
 CONTACT_DIR_NAME = "qa/h3-contact-sheets"
-VALID_SIZE_VS_SPEC = {"match"}
 FRAME_FRACTIONS = (0.10, 0.35, 0.65, 0.90)
 
 
@@ -170,7 +168,7 @@ def has_audio_stream(path: Path) -> bool:
     return bool(streams.strip())
 
 
-def accept_downloaded_shot(film: Path, shot: str, *, vlm_provider: str = "none", asr_path=None) -> dict:
+def accept_downloaded_shot(film: Path, shot: str, *, vlm_provider: str = "auto", asr_path=None) -> dict:
     try:
         from .h3_submit import accept_downloaded_shot as accept
     except ImportError:
@@ -274,139 +272,9 @@ def inspect_film_shots(film: Path, shot_id: str | None = None) -> list[dict[str,
     return results
 
 
-def build_visual_lock(
-    shots: dict[str, Any] | None = None,
-    *,
-    note: str = "",
-) -> dict[str, Any]:
-    data: dict[str, Any] = {
-        "version": 1,
-        "rule": (
-            "Inspect multi-timestamp contact sheet across the full generated shot before PASS. "
-            "Must verify size stability (no shrink/bloat), product identity, no baked captions, "
-            "no hallucinated SKU tags, and presenter continuity."
-        ),
-        "shots": dict(shots or {}),
-        "updated": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-    }
-    if note:
-        data["note"] = note
-    return data
-
-
-def apply_video_review(
-    film: Path,
-    data: dict[str, Any],
-    shot: str,
-    *,
-    size_stable: bool,
-    size_vs_spec: str = "match",
-    identity_intact: bool = True,
-    no_baked_captions: bool = True,
-    no_hallucinated_tags: bool = True,
-    person_consistent: bool = True,
-    reviewer: str = "manual",
-    status: str = "PASS",
-    note: str = "",
-) -> dict[str, Any]:
-    """Record structured post-H3 visual review bound to current shot_sha256."""
-    film = Path(film)
-    vid = film / "shots" / f"{shot}.mp4"
-    if not vid.is_file():
-        raise FileNotFoundError(f"missing shot video: {vid}")
-    sheet = film / CONTACT_DIR_NAME / f"{shot}.jpg"
-    if not sheet.is_file():
-        sheet = extract_shot_contact_sheet(film, shot)
-
-    vs_spec = size_vs_spec.strip().lower()
-    if vs_spec not in VALID_SIZE_VS_SPEC and status.upper() == "PASS":
-        raise ValueError("size_vs_spec must be 'match' for PASS")
-
-    all_ok = all(
-        [
-            size_stable,
-            vs_spec in VALID_SIZE_VS_SPEC,
-            identity_intact,
-            no_baked_captions,
-            no_hallucinated_tags,
-            person_consistent,
-        ]
-    )
-    final_status = status.upper()
-    if final_status == "PASS" and not all_ok:
-        raise ValueError("Cannot mark PASS when a visual check flag is false/mismatch")
-
-    shots = dict(data.get("shots") or {})
-    entry: dict[str, Any] = {
-        "status": final_status,
-        "reviewer": reviewer,
-        "shot_sha256": file_sha256(vid),
-        "contact_sheet": str(sheet.relative_to(film)),
-        "size_stable": bool(size_stable),
-        "size_vs_spec": vs_spec,
-        "identity_intact": bool(identity_intact),
-        "no_baked_captions": bool(no_baked_captions),
-        "no_hallucinated_tags": bool(no_hallucinated_tags),
-        "person_consistent": bool(person_consistent),
-        "reviewed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-    }
-    if note:
-        entry["note"] = note
-    shots[shot] = entry
-    out = dict(data)
-    out["shots"] = shots
-    out["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    return out
-
-
-def validate_visual_lock_data(
-    data: dict[str, Any],
-    film: Path,
-    shots: list,
-    *,
-    require_vlm_reviewer: bool = True,
-) -> list[str]:
-    errs: list[str] = []
-    shot_map = data.get("shots") or {}
-    for s in shots:
-        sid = s["id"]
-        entry = shot_map.get(sid)
-        if not isinstance(entry, dict):
-            errs.append(
-                f"H3-VISUAL-LOCK.json: {sid} must be a structured review object "
-                "(run: replica-pipeline vlm-review-video ...)"
-            )
-            continue
-        if require_vlm_reviewer and not str(entry.get("reviewer") or "").startswith("vlm:"):
-            errs.append(
-                f"H3-VISUAL-LOCK.json: {sid} reviewer must start with 'vlm:' "
-                "(run independent vlm-review-video; self-signing forbidden)"
-            )
-        if str(entry.get("status") or "").upper() != "PASS":
-            errs.append(f"H3-VISUAL-LOCK.json: {sid} visual review not PASS")
-            continue
-        for flag in (
-            "size_stable",
-            "identity_intact",
-            "no_baked_captions",
-            "no_hallucinated_tags",
-            "person_consistent",
-        ):
-            if entry.get(flag) is not True:
-                errs.append(f"H3-VISUAL-LOCK.json: {sid} {flag} must be true")
-        if str(entry.get("size_vs_spec") or "").strip().lower() not in VALID_SIZE_VS_SPEC:
-            errs.append(f"H3-VISUAL-LOCK.json: {sid} size_vs_spec must be 'match'")
-
-        sheet_rel = entry.get("contact_sheet")
-        if not sheet_rel or not (film / sheet_rel).is_file():
-            errs.append(f"H3-VISUAL-LOCK.json: {sid} contact_sheet missing on disk: {sheet_rel}")
-
-        vid = film / "shots" / f"{sid}.mp4"
-        expected_hash = entry.get("shot_sha256")
-        if not expected_hash:
-            errs.append(f"H3-VISUAL-LOCK.json: {sid} missing shot_sha256")
-        elif vid.is_file() and file_sha256(vid) != expected_hash:
-            errs.append(
-                f"H3-VISUAL-LOCK.json: {sid} shot_sha256 mismatch — video changed since visual review"
-            )
-    return errs
+def validate_visual_lock_data(data: dict, film: Path, shots: list, *, overrides: list | None = None) -> list[str]:
+    try:
+        from .shot_review import validate_visual_lock_data as validate
+    except ImportError:
+        from shot_review import validate_visual_lock_data as validate
+    return validate(data, film, shots, overrides=overrides)

@@ -115,13 +115,18 @@ def _preserve_source_audio(source: Path, output: Path) -> bool:
 def _verify_video(source: Path, output: Path) -> dict:
     original, upscaled = _probe(source), _probe(output)
     width, height = upscaled["width"], upscaled["height"]
-    if ("mp4" not in upscaled["format"].split(",") or width * 16 != height * 9 or width * height <= 720 * 1280
+    if ("mp4" not in upscaled["format"].split(",") or width * 16 != height * 9
             or width != original["width"] * 2 or height != original["height"] * 2
             or not math.isfinite(upscaled["duration"]) or upscaled["duration"] <= 0
             or abs(upscaled["duration"] - original["duration"]) > 0.5):
-        raise ValueError("superres output must be a 2x 9:16 MP4 above 720×1280 with matching duration")
+        raise ValueError("superres output must be a 2x 9:16 MP4 with matching duration")
     subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-i", str(output), "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"], check=True)
     return upscaled
+
+
+def _assembly_overrides(film: Path) -> list:
+    report = film / "qa/assemble-check.json"
+    return read_strict_json(report).get("human_override", []) if report.is_file() else []
 
 
 def validate_superres_data(film: Path) -> list[str]:
@@ -132,6 +137,8 @@ def validate_superres_data(film: Path) -> list[str]:
         if (evidence["status"] != "PASS" or evidence["scale"] != 2 or evidence["input_sha256"] != file_sha256(source)
                 or evidence["output_sha256"] != file_sha256(final) or evidence["output_bytes"] != final.stat().st_size):
             raise ValueError("SUPERRES.json: stale or incomplete output evidence")
+        if evidence.get("human_override", []) != _assembly_overrides(film):
+            raise ValueError("SUPERRES.json: stale human override evidence")
         _verify_video(source, final)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         return [str(exc)]
@@ -243,6 +250,7 @@ def run_superres(film: Path, *, base_url: str | None = None, resume: bool = Fals
             part.unlink(missing_ok=True)
         evidence = {"status": "PASS", "task_id": task["task_id"], "scale": 2, "input_sha256": digest,
                     "download_sha256": actual.hexdigest(), "download_bytes": downloaded,
+                    "human_override": _assembly_overrides(film),
                     "audio_remuxed": remuxed, "output_sha256": file_sha256(final),
                     "output_bytes": final.stat().st_size, "output": final.name, **video}
         _write_json(lock_path, evidence)

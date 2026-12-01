@@ -217,6 +217,7 @@ class HypitBridgeTests(unittest.TestCase):
                 return mock.MagicMock(returncode=0)
 
             with (
+                mock.patch("replica_pipeline.reference_clip.detect_source_regions"),
                 mock.patch("replica_pipeline.hypit_bridge.has_hypit", return_value=True),
                 mock.patch("replica_pipeline.hypit_bridge._run_json", side_effect=fake_run_json),
                 mock.patch("replica_pipeline.hypit_bridge.subprocess.run", side_effect=fake_subproc_run),

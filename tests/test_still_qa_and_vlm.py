@@ -29,7 +29,6 @@ from replica_pipeline.still_qa import (  # noqa: E402
 )
 from replica_pipeline.vlm_review import (  # noqa: E402
     review_still_with_vlm,
-    review_video_with_vlm,
     validate_vlm_still_review_data,
 )
 
@@ -145,101 +144,100 @@ class StillGeometryAndProductLockTests(unittest.TestCase):
 class VlmReviewTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.film = Path(self.tmp.name)
         (self.film / "qa").mkdir()
-        (self.film / "shots").mkdir()
-        (self.film / "qa" / "REBEAT-PLAN.json").write_text(
-            json.dumps({"source_basis": "scene_merge", "shots": [{"id": "S01", "sec": 8}]})
-        )
-        _make_jpg(self.film / "first-frames" / "h3" / "S01-first.jpg", 576, 1024)
-        (self.film / "shots" / "S01.mp4").write_bytes(b"mp4-v1")
-        _make_jpg(self.film / "qa" / "h3-contact-sheets" / "S01.jpg", 1080, 480)
+        self.plan = self.film / "qa/REBEAT-PLAN.json"
+        self.plan.write_text(json.dumps({"shots": [{"id": "S01", "sec": 4, "t0": 0, "t1": 4}]}))
+        source = self.film / "source.mp4"
+        source.write_bytes(b"source")
+        from replica_pipeline.video_qa import file_sha256
 
-    def tearDown(self) -> None:
-        self.tmp.cleanup()
-
-    def test_vlm_still_review_pass_fail_and_forged_reviewer(self) -> None:
-        fake_fail = (
-            {
-                "verdict": "FAIL",
-                "size_match": False,
-                "identity_match": True,
-                "person_match": True,
-                "no_extra_tags": True,
-                "issues": ["Bag is 2x head height (oversized)"],
+        fixtures = {
+            "source.json": {"path": "source.mp4", "duration": 4},
+            "cuts.json": {"cuts": []},
+            "source-regions.json": {
+                "source_sha256": file_sha256(source),
+                "segments": [{"t0": 0, "t1": 4, "kind": "product_demo"}],
+                "text_regions": [], "product_regions": [{"t0": 0, "t1": 4, "box": [0, 0, 0.4, 0.5]}],
             },
-            "codex-cli",
-        )
-        with mock.patch("replica_pipeline.vlm_review.invoke_vlm", return_value=fake_fail):
+            "SIZE-LOCK.json": {"physical_cm": {"w": 20, "h": 30, "d": 10}},
+            "PRODUCT-REFS.json": {"clean": ["product.jpg"]},
+        }
+        for name, doc in fixtures.items():
+            (self.film / "qa" / name).write_text(json.dumps(doc))
+        self.still = self.film / "first-frames/h3/S01-first.jpg"
+        _make_jpg(self.still)
+        (self.film / "product.jpg").write_bytes(b"product")
+        self.passing = {
+            "size_match": True, "identity_match": True, "person_match": True, "no_extra_tags": True,
+            "product_box": [0, 0, 0.4, 0.5], "clean_refs_ok": [True], "issues": [],
+        }
+
+    def _review(self, response):
+        with mock.patch("replica_pipeline.vlm_review.invoke_vlm", return_value=(response, "codex:cli")) as mocked:
             entry = review_still_with_vlm(self.film, "S01")
+            self.assertNotIn("verdict", mocked.call_args.args[2]["properties"])
+        return entry
+
+    def _validate(self, doc=None):
+        if doc is None:
+            doc = json.loads((self.film / "qa/VLM-STILL-REVIEW.json").read_text())
+        return validate_vlm_still_review_data(doc, self.film, json.loads(self.plan.read_text())["shots"])
+
+    def test_still_verdict_is_computed_and_recomputed(self):
+        entry = self._review({**self.passing, "verdict": "PASS", "size_match": False})
         self.assertEqual(entry["verdict"], "FAIL")
+        self.assertIn("verdict!=PASS", self._validate()[0])
+        self.assertIn("differ from raw", self._validate({"shots": {"S01": {**entry, "verdict": "PASS"}}})[0])
+        self.assertIn("provider", self._validate({"shots": {"S01": {**entry, "provider": "vlm:user-eye"}}})[0])
+        self.assertEqual(self._review({**self.passing, "verdict": "FAIL"})["verdict"], "PASS")
+        self.assertEqual(self._validate(), [])
+        self.still.write_bytes(b"redrawn")
+        self.assertIn("still_sha256 mismatch", self._validate()[0])
 
-        doc = json.loads((self.film / "qa" / "VLM-STILL-REVIEW.json").read_text())
-        errs = validate_vlm_still_review_data(doc, self.film, [{"id": "S01"}])
-        self.assertTrue(any("verdict!=PASS" in e for e in errs), errs)
+    def test_still_review_rejects_changed_and_new_references(self):
+        self._review(self.passing)
+        self.assertEqual(self._validate(), [])
+        ref = self.film / "qa/worn-scale-ref.jpg"
+        ref.write_bytes(b"reference")
+        size = self.film / "qa/SIZE-LOCK.json"
+        data = json.loads(size.read_text())
+        size.write_text(json.dumps({**data, "worn_scale_ref": "qa/worn-scale-ref.jpg"}))
+        self.assertIn("reference sha256 mismatch", self._validate()[0])
+        self._review(self.passing)
+        self.assertEqual(self._validate(), [])
+        ref.write_bytes(b"changed")
+        self.assertIn("reference sha256 mismatch", self._validate()[0])
+        self.assertTrue(any("still-contact-sheet.jpg" in e for e in validate_stills(self.film)))
 
-        # Forged non-vlm reviewer is rejected
-        doc["shots"]["S01"].update(verdict="PASS", size_match=True, reviewer="self-signed")
-        errs_forged = validate_vlm_still_review_data(doc, self.film, [{"id": "S01"}])
-        self.assertTrue(any("must start with 'vlm:'" in e for e in errs_forged), errs_forged)
+    def test_unclean_reference_fails_still_gate(self):
+        entry = self._review({**self.passing, "clean_refs_ok": [False]})
+        self.assertEqual(entry["verdict"], "FAIL")
+        self.assertIn("clean reference 1", self._validate()[0])
 
-        # Genuine VLM PASS passes, and redrawing still invalidates it
-        fake_pass = (
-            {
-                "verdict": "PASS",
-                "size_match": True,
-                "identity_match": True,
-                "person_match": True,
-                "no_extra_tags": True,
-                "issues": [],
-            },
-            "codex-cli",
-        )
-        with mock.patch("replica_pipeline.vlm_review.invoke_vlm", return_value=fake_pass) as m_vlm:
-            entry2 = review_still_with_vlm(self.film, "S01")
-        self.assertEqual(entry2["verdict"], "PASS")
-        prompt_sent = m_vlm.call_args.args[1]
-        self.assertNotIn("2/3 of back width", prompt_sent)
-        doc2 = json.loads((self.film / "qa" / "VLM-STILL-REVIEW.json").read_text())
-        self.assertEqual(validate_vlm_still_review_data(doc2, self.film, [{"id": "S01"}]), [])
+    def test_large_gap_requires_a_reviewed_end_still(self):
+        response = {**self.passing, "product_box": [0, 0, 0.4, 0.2]}
+        entry = self._review(response)
+        self.assertEqual(entry["generation_mode"]["mode"], "first_frame")
+        self.assertEqual(entry["generation_mode"]["ratio"], 2.5)
+        self.assertTrue(entry["end_required"].endswith("S01-end.jpg"))
+        self.assertTrue(self._validate())
+        end = self.still.with_name("S01-end.jpg")
+        end.write_bytes(b"completion still")
 
-        # Changing a referenced scale image invalidates cached VLM pass via refs_sha256
-        ref = self.film / "qa" / "worn-scale-ref.jpg"
-        _make_jpg(ref, 576, 1024)
-        (self.film / "qa" / "SIZE-LOCK.json").write_text(
-            json.dumps({"source": "user_spec", "worn_scale_ref": "qa/worn-scale-ref.jpg"})
-        )
-        with mock.patch("replica_pipeline.vlm_review.invoke_vlm", return_value=fake_pass):
+        def frame(_source, _time, dest):
+            dest.write_bytes(b"original frame")
+            return dest
+
+        with mock.patch("replica_pipeline.vlm_review.extract_review_frame", side_effect=frame), mock.patch(
+            "replica_pipeline.vlm_review.invoke_vlm",
+            side_effect=[(response, "codex:cli"), ({**response, "completed_action_match": True}, "codex:cli")],
+        ):
             review_still_with_vlm(self.film, "S01")
-        doc3 = json.loads((self.film / "qa" / "VLM-STILL-REVIEW.json").read_text())
-        self.assertEqual(validate_vlm_still_review_data(doc3, self.film, [{"id": "S01"}]), [])
-        ref.write_bytes(b"changed-scale-diagram")
-        errs_ref = validate_vlm_still_review_data(doc3, self.film, [{"id": "S01"}])
-        self.assertTrue(any("worn_scale_ref" in e and "sha256 mismatch" in e for e in errs_ref), errs_ref)
-
-        # Validate that pipeline.validate_stills blocks when any of the 4 locks is missing
-        errs_stills = validate_stills(self.film)
-        self.assertTrue(any("still-contact-sheet.jpg" in e for e in errs_stills), errs_stills)
-
-    def test_vlm_video_review_writes_visual_lock(self) -> None:
-        fake_vpass = (
-            {
-                "verdict": "PASS",
-                "size_stable": True,
-                "size_vs_spec": "match",
-                "identity_intact": True,
-                "no_baked_captions": True,
-                "no_hallucinated_tags": True,
-                "person_consistent": True,
-                "issues": [],
-            },
-            "codex-cli",
-        )
-        with mock.patch("replica_pipeline.vlm_review.invoke_vlm", return_value=fake_vpass):
-            entry = review_video_with_vlm(self.film, "S01")
-        self.assertEqual(entry["status"], "PASS")
-        self.assertEqual(entry["reviewer"], "vlm:codex-cli")
-        self.assertTrue((self.film / "qa" / "H3-VISUAL-LOCK.json").is_file())
+        self.assertEqual(self._validate(), [])
+        end.write_bytes(b"redrawn")
+        self.assertIn("end still still_sha256 mismatch", self._validate()[0])
 
 
 if __name__ == "__main__":

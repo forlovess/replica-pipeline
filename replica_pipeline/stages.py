@@ -14,7 +14,7 @@ STAGE_ORDER = [
 STAGE_TITLE = {
     "1_read_source": "读源片（时长/切镜/人物场所/ASR）",
     "2_vo_adapt": "口播 extract-then-adapt（密度锁）",
-    "3_beat_plan": "拍表（源切点/意群 → 4–15s）",
+    "3_beat_plan": "拍表（源切点/意群 → 2–15s）",
     "4_stills": "静帧（几何校验 + 同框对比 + 独立VLM复审）",
     "5_h3": "H3 生成 + 听感 + 抽帧画面锁",
     "6_assemble": "口播去杂音 + ASR逐字字幕 + BGM",
@@ -26,6 +26,7 @@ STAGE_TITLE = {
 REQUIRED = {
     "1_read_source": [
         "qa/source.json",       # {path, duration, cuts_count, cuts_path, asr_chars, asr_path}
+        "qa/source-regions.json",
         "qa/cuts.json",         # cut times + merge plan basis
         "qa/presenter-place.md",
     ],
@@ -34,9 +35,10 @@ REQUIRED = {
         "qa/vo-density.json",   # {source_chars, remake_chars, ratio, facts_exhausted: bool}
     ],
     "3_beat_plan": [
-        "qa/REBEAT-PLAN.json",  # shots[] with sec in [4,15], source basis
+        "qa/REBEAT-PLAN.json",  # shots[] with sec in [2,15], source basis
     ],
     "4_stills": [
+        "qa/PRODUCT-REFS.json",
         "qa/STILL-PRODUCT-LOCK.json",  # structured product identity + geometry lock (still_sha256)
         "qa/VLM-STILL-REVIEW.json",    # independent VLM review bound to still_sha256
         "qa/still-contact-sheet.jpg",  # labeled side-by-side board (refs + S01..Sxx)
@@ -45,7 +47,7 @@ REQUIRED = {
         "qa/PERSON-LOCK.json",         # structured presenter continuity across shots
     ],
     "5_h3": [
-        "qa/H3-VISUAL-LOCK.json",  # per-shot 4-frame contact sheet review bound by shot_sha256
+        "qa/H3-VISUAL-LOCK.json",  # source-aligned visual review bound by shot_sha256
         # plus dynamically: accepted shots, H3-MEANING.json and role voice banks
     ],
     "6_assemble": [

@@ -21,6 +21,11 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
+try:
+    from .config import MAX_SHOT_SEC, MIN_SHOT_SEC
+except ImportError:
+    from config import MAX_SHOT_SEC, MIN_SHOT_SEC
+
 PACE_RATES_ZH = {
     "slow": 3.2,
     "normal": 4.4,
@@ -54,6 +59,7 @@ TAG_PREFIX_RE = re.compile(r"^\s*\[[^\]]+\]\s*")
 ROLE_RE = re.compile(r"<([A-Z][A-Z0-9_]{0,31})>")
 SHOT_RE = re.compile(r"S(?:0[1-9]|[1-9][0-9]+)")
 PICTURE_TAG_RE = re.compile(r"<\s*Picture\s+1\s*>", re.IGNORECASE)
+VIDEO_TAG_RE = re.compile(r"<\s*Video\s+1\s*>", re.IGNORECASE)
 AUDIO_TAG_RE = re.compile(r"<\s*Audio\s+1\s*>", re.IGNORECASE)
 
 # Phrases that forbid subtitles/tags are fine; bare calls to add on-screen captions are not.
@@ -225,6 +231,54 @@ def compile_remake_text(text: str) -> str:
     return compile_shot_text(ROLE_RE.sub("", vo_remake_text(text)))["spoken"]
 
 
+def beat_plan_sha256(path: Path) -> str:
+    plan = read_strict_json(path)
+    for row in plan["shots"]:
+        row.pop("generation_mode", None)
+    return hashlib.sha256(json.dumps(plan, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def validate_vo_coverage(film: Path) -> list[str]:
+    plan_path = film / "qa/REBEAT-PLAN.json"
+    shots = read_strict_json(plan_path)["shots"]
+    remake = (film / "qa/VO-REMAKE.md").read_text()
+    expected = {row["id"]: compile_shot_text(row.get("spoken") or row.get("vo") or "")["spoken"] for row in shots}
+    labeled: dict[str, list[str]] = {}
+    unlabeled = []
+    for line in remake.splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", "```")):
+            continue
+        match = re.match(r"(?:[-*]\s*)?\**(S\d+)\**\s*[:：|]\s*(.+)", line)
+        if match:
+            labeled.setdefault(match[1], []).append(match[2])
+        else:
+            unlabeled.append(line)
+    if labeled:
+        if (unlabeled or any(sid not in expected for sid in labeled)
+                or any(spoken_signature(compile_remake_text("\n".join(labeled.get(sid, [])))) != spoken_signature(text)
+                       for sid, text in expected.items())
+                or spoken_signature(compile_remake_text(remake)) != spoken_signature(" ".join(expected.values()))):
+            return ["VO-REMAKE.md has dialogue outside its assigned REBEAT-PLAN shot"]
+    else:
+        spoken = compile_remake_text(remake)
+        planned = [spoken_signature(text) for text in expected.values()]
+        if spoken_signature(spoken) != [word for words in planned for word in words]:
+            return ["VO-REMAKE.md has dialogue outside REBEAT-PLAN or missing from its shots"]
+        dialogue = DIALOGUE_RE.findall(remake)
+        script = "\n".join(dialogue or unlabeled)
+        boundaries, offset = {0}, 0
+        for sentence in re.split(r"(?<=[。！？!?])|(?<!\d)\.|\.(?!\d)|\n", script):
+            offset += len(spoken_signature(compile_remake_text(sentence)))
+            boundaries.add(offset)
+        offset = 0
+        for words in planned:
+            offset += len(words)
+            if offset not in boundaries:
+                return ["VO-REMAKE.md sentence spans multiple REBEAT-PLAN shots"]
+    return []
+
+
 def compile_script_contract(film: Path, *, write: bool = True) -> dict:
     film = Path(film)
     plan_path = film / "qa/REBEAT-PLAN.json"
@@ -236,12 +290,12 @@ def compile_script_contract(film: Path, *, write: bool = True) -> dict:
     ids = [row.get("id") for row in shots]
     if not all(isinstance(sid, str) and SHOT_RE.fullmatch(sid) for sid in ids) or len(set(ids)) != len(ids) or ids[0] != "S01":
         raise ValueError("REBEAT-PLAN: unique valid shot IDs starting at S01 required")
-    if any(type(row.get("sec")) not in (int, float) or not 4 <= row["sec"] <= 15 for row in shots):
-        raise ValueError("REBEAT-PLAN: shot sec must be in [4, 15]")
+    if any(type(row.get("sec")) not in (int, float) or not MIN_SHOT_SEC <= row["sec"] <= MAX_SHOT_SEC for row in shots):
+        raise ValueError(f"REBEAT-PLAN: shot sec must be in [{MIN_SHOT_SEC}, {MAX_SHOT_SEC}]")
     for row in shots:
         for key in ("audio_source_sec", "visual_sec"):
-            minimum = 4 if key == "audio_source_sec" else 0.001
-            if key in row and (type(row[key]) not in (int, float) or not minimum <= row[key] <= 15):
+            minimum = MIN_SHOT_SEC if key == "audio_source_sec" else 0.001
+            if key in row and (type(row[key]) not in (int, float) or not minimum <= row[key] <= MAX_SHOT_SEC):
                 raise ValueError(f"{row['id']}: invalid {key}")
         if row.get("audio_source_sec", row["sec"]) < row.get("visual_sec", row["sec"]):
             raise ValueError(f"{row['id']}: source duration shorter than its visual window")
@@ -250,7 +304,7 @@ def compile_script_contract(film: Path, *, write: bool = True) -> dict:
     rules = load_brief_rules(film)
     errors = lint_hook(shots[0], rules={**rules, **plan})
     result = {"shots": {}, "inputs": {}}
-    paths = [plan_path, vo_path, *brief_rule_paths(film)]
+    paths = [vo_path, *brief_rule_paths(film)]
     for row, (owner, _, _) in zip(shots, windows):
         sid = row["id"]
         raw = row.get("spoken") or row.get("vo") or ""
@@ -282,12 +336,11 @@ def compile_script_contract(film: Path, *, write: bool = True) -> dict:
                 errors.append(f"{sid}: prompt dialogue or role contradicts REBEAT-PLAN")
             errors.extend(lint_prompt(text, shot_id=sid, shot_sec=row.get("audio_source_sec", row["sec"]), is_first_shot=sid == "S01", rules=rules, silent=not spoken)["errors"])
         result["shots"][sid] = compiled
-    vo_spoken = compile_remake_text(vo_path.read_text())
-    if spoken_signature(vo_spoken) != spoken_signature(" ".join(row["spoken"] for row in result["shots"].values())):
-        errors.append("VO-REMAKE.md spoken text contradicts REBEAT-PLAN")
+    errors.extend(validate_vo_coverage(film))
     if errors:
         raise ValueError("; ".join(errors))
     result["inputs"] = {str(path.relative_to(film.parent)): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths if path.is_file()}
+    result["inputs"][str(plan_path.relative_to(film.parent))] = beat_plan_sha256(plan_path)
     if write:
         lock = film / "qa/SCRIPT-LOCK.json"
         temporary = lock.with_suffix(".tmp")
@@ -475,6 +528,7 @@ def lint_prompt(
     rules: dict[str, Any] | None = None,
     silent: bool = False,
     pace: str = "normal",
+    mode: str = "first_frame",
 ) -> dict[str, Any]:
     """Run all Hypit-inspired pre-flight checks on one shot's H3 prompt."""
     errors: list[str] = []
@@ -490,7 +544,10 @@ def lint_prompt(
         }
 
     if not PICTURE_TAG_RE.search(text):
-        errors.append(f"{shot_id}: prompt must anchor first frame with <Picture 1>")
+        anchor = "person, setting and scale" if mode == "motion" else "first frame"
+        errors.append(f"{shot_id}: prompt must anchor {anchor} with <Picture 1>")
+    if mode == "motion" and not VIDEO_TAG_RE.search(text):
+        errors.append(f"{shot_id}: motion prompt must reference <Video 1>")
 
     if not is_first_shot and not AUDIO_TAG_RE.search(text):
         warnings.append(
@@ -575,20 +632,34 @@ def lint_film_prompts(
     for s in target_shots:
         sid = s["id"]
         pfile = film / "prompts" / f"{sid}.txt"
-        if not pfile.is_file():
-            err = f"{sid}: missing prompt file prompts/{sid}.txt"
+        mode = (s.get("generation_mode") or {}).get("mode") or ("motion" if "t0" in s and "t1" in s else None)
+        try:
+            if mode:
+                try:
+                    from .h3_submit import shot_prompt
+                    from .vlm_review import product_refs
+                except ImportError:
+                    from h3_submit import shot_prompt
+                    from vlm_review import product_refs
+                images, _ = product_refs(film, read_strict_json(film / "qa/SIZE-LOCK.json"))
+                prompt = shot_prompt(film, s, mode, min(4, len(images) + (1 if mode == "motion" else 2)))
+            else:
+                prompt = pfile.read_text()
+        except (OSError, ValueError) as exc:
+            err = f"{sid}: {exc}"
             results[sid] = {"shot": sid, "ok": False, "errors": [err], "warnings": [], "speech": None}
             all_errors.append(err)
             continue
-        sec = float(s["sec"]) if s.get("sec") is not None else None
+        sec = float(s.get("audio_source_sec", s["sec"])) if s.get("sec") is not None else None
         res = lint_prompt(
-            pfile.read_text(),
+            prompt,
             shot_id=sid,
             shot_sec=sec,
             is_first_shot=(sid == first_id),
             rules=rules,
-            silent=bool(s.get("silent")),
+            silent=bool(s.get("silent") or s.get("audio_owner", sid) != sid),
             pace=pace,
+            mode=mode or "first_frame",
         )
         results[sid] = res
         all_errors.extend(res["errors"])

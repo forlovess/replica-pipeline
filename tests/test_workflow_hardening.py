@@ -49,12 +49,18 @@ class ScriptContractTests(unittest.TestCase):
             (film / 'source.mp4').write_bytes(b'source')
             write_json(qa / 'source.json', {'path': 'source.mp4', 'duration': 6, 'cuts_count': 2})
             write_json(qa / 'cuts.json', {'cuts': [{'t': 1}, {'t': 3}]})
+            write_json(qa / 'source-regions.json', {
+                'source_sha256': hashlib.sha256(b'source').hexdigest(),
+                'text_regions': [], 'product_regions': [],
+                'segments': [{'t0': start, 't1': end, 'kind': 'product_demo'}
+                             for start, end in ((0, 1), (1, 3), (3, 6))],
+            })
             (qa / 'presenter-place.md').write_text('Presenter and location')
             self.assertIn('silent_source', pipeline.validate_source(film)[0])
             write_json(qa / 'source-asr.json', {'segments': [{'text': '先看做工。'}]})
             (qa / 'VO-REMAKE.md').write_text('# VO\nS01: 先看做工。\n')
             write_json(qa / 'vo-density.json', {'source_chars': 4, 'remake_chars': 4, 'ratio': 1})
-            plan = {'source_basis': 'scene_merge', 'shots': [{'id': 'S01', 'sec': 4, 'spoken': '先看做工。'}]}
+            plan = {'source_basis': 'scene_merge', 'shots': [{'id': 'S01', 'sec': 4, 't0': 0, 't1': 4, 'spoken': '先看做工。'}]}
             write_json(qa / 'REBEAT-PLAN.json', plan)
             prompt = film / 'prompts/S01.txt'
             prompt.write_text('<Picture 1><d>先看做工。</d>')
@@ -98,10 +104,7 @@ class ScriptContractTests(unittest.TestCase):
             worn = film / 'worn.jpg'
             worn.write_bytes(b'worn')
             write_json(spec, {'size_diagram': diagram.name, 'worn_scale_ref': worn.name})
-            report = {'shots': {'S01': {'reviewer': 'vlm:codex', 'verdict': 'PASS', 'still_sha256': digest(still),
-                                       'size_match': True, 'identity_match': True, 'person_match': True,
-                                       'no_extra_tags': True, 'refs_sha256': {'size_diagram': digest(diagram)}}}}
-            self.assertTrue(any("new reference 'worn_scale_ref'" in msg for msg in vlm_review.validate_vlm_still_review_data(report, film, shots)))
+
 
 
 class ShotMeaningTests(unittest.TestCase):
@@ -137,13 +140,18 @@ class ShotMeaningTests(unittest.TestCase):
             write_json(task, {'task_id': 'same-id', 'state': 'NEEDS_ACCEPTANCE'})
             asr = film / 'qa/asr/S01.json'
             write_json(asr, {'text': '这个包好看。'})
-            with mock.patch.object(h3_submit, 'pipeline_require'), mock.patch.object(h3_submit, 'extract_shot_contact_sheet', side_effect=OSError('sheet failed')):
-                with self.assertRaisesRegex(OSError, 'sheet failed'):
+            with mock.patch.object(h3_submit, 'pipeline_require'), mock.patch.object(
+                h3_submit, 'review_shot', return_value={'status': 'FAIL', 'issues': ['wrong action']}
+            ):
+                with self.assertRaisesRegex(ValueError, 'wrong action'):
                     h3_submit.accept_downloaded_shot(film, 'S01')
             self.assertFalse(voice_lock.voice_meta_path(film).exists())
             self.assertEqual(json.loads(task.read_text())['state'], 'NEEDS_ACCEPTANCE')
-            with mock.patch.object(h3_submit, 'pipeline_require'):
+            with mock.patch.object(h3_submit, 'pipeline_require'), mock.patch.object(
+                h3_submit, 'review_shot', return_value={'status': 'PASS', 'issues': []}
+            ) as review:
                 result = h3_submit.accept_downloaded_shot(film, 'S01')
+                review.assert_called_once_with(film.resolve(), 'S01', provider='auto')
             self.assertTrue(result['ok'])
             self.assertTrue(voice_lock.voice_lock_path(film).is_file())
             self.assertEqual(json.loads(task.read_text())['task_id'], 'same-id')
@@ -367,27 +375,35 @@ class RoleVoiceTests(unittest.TestCase):
             film = Path(directory)
             for folder in ('shots', 'qa', 'prompts'):
                 (film / folder).mkdir()
-            specs = [{'id': 'S01', 'role': 'HOST'}, {'id': 'S02'}, {'id': 'S03', 'role': 'GUEST'}, {'id': 'S04', 'role': 'HOST'}]
+            specs = [{'id': 'S01', 'role': 'HOST'}, {'id': 'S02', 'vo': '<GUEST>只要<99元|九十九元>。'},
+                     {'id': 'S03', 'role': 'GUEST'}, {'id': 'S04', 'role': 'HOST'}]
+            frames = film / 'first-frames/h3'
+            frames.mkdir(parents=True)
+            for row in specs:
+                row['generation_mode'] = {'mode': 'first_frame'}
+                for kind in ('first', 'end'):
+                    (frames / f"{row['id']}-{kind}.jpg").write_bytes(b'image')
+            (film / 'product.jpg').write_bytes(b'product')
+            write_json(film / 'qa/PRODUCT-REFS.json', {'clean': ['product.jpg']})
+            write_json(film / 'qa/SIZE-LOCK.json', {})
             write_json(film / 'qa/REBEAT-PLAN.json', {'shots': specs})
             guest_prompt = '<Picture 1><GUEST><d>只要<99元|九十九元>。</d>'
             (film / 'prompts/S02.txt').write_text(guest_prompt)
             make_video(film / 'shots/S01.mp4', 1, 440)
             make_video(film / 'shots/S02.mp4', 1, 880)
-            frame = film / 'frame.jpg'
-            frame.write_bytes(b'image')
             host = voice_lock.extract_voice_from_shot(film)
             self.assertEqual(host['wav'], 'qa/voice-lock/S01-voice.wav')
-            guest_payload, guest_meta = h3_submit.build_payload(film, 'S02', guest_prompt, frame, 4)
-            self.assertEqual(guest_meta['mode'], 'i2v')
+            guest_payload, guest_meta = h3_submit.build_payload(film, 'S02', 4)
+            self.assertEqual(guest_meta['mode'], 'ref2v')
+            self.assertNotIn('referenceAudiosBase64', guest_payload)
             self.assertIn('九十九元', guest_payload['prompt'])
             self.assertNotIn('<GUEST>', guest_payload['prompt'])
-            self.assertNotEqual(guest_meta['prompt_sha256'], guest_meta['raw_prompt_sha256'])
             with self.assertRaisesRegex(ValueError, 'missing GUEST'):
-                h3_submit.build_payload(film, 'S03', guest_prompt, frame, 4)
+                h3_submit.build_payload(film, 'S03', 4)
             guest = voice_lock.extract_voice_from_shot(film, role='GUEST')
-            _, meta = h3_submit.build_payload(film, 'S03', guest_prompt, frame, 4)
+            _, meta = h3_submit.build_payload(film, 'S03', 4)
             self.assertEqual(meta['voice_sha256'], guest['wav_sha256'])
-            _, meta = h3_submit.build_payload(film, 'S04', '<Picture 1>', frame, 4)
+            _, meta = h3_submit.build_payload(film, 'S04', 4)
             self.assertEqual(meta['voice_sha256'], host['wav_sha256'])
             self.assertNotEqual(host['wav_sha256'], guest['wav_sha256'])
             self.assertEqual(json.loads(voice_lock.voice_meta_path(film).read_text())['source_shot'], 'S01')

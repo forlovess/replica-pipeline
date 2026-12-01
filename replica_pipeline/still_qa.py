@@ -551,3 +551,44 @@ def validate_product_lock_data(data: dict[str, Any], film: Path, shots: list) ->
                 f"STILL-PRODUCT-LOCK.json: {sid} still_sha256 mismatch — still changed since product-review"
             )
     return errs
+
+
+def extract_review_frame(video: Path, at: float, destination: Path) -> Path:
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-ss", f"{at:.6f}", "-i", str(video),
+         "-frames:v", "1", "-q:v", "3", str(destination)],
+        check=True,
+    )
+    if not destination.is_file():
+        raise ValueError(f"{video.name}: missing frame at {at:.3f}s")
+    return destination
+
+
+def build_review_sheet(
+    items: list[tuple[str, Path]], destination: Path, *, cols: int, work: Path,
+    bottom_row: list[tuple[str, Path]] | None = None,
+) -> Path:
+    cell_w, image_h, label_h = 240, 408, 24
+    inputs, filters, layout = [], [], []
+    for i, (label, source) in enumerate(items + (bottom_row or [])):
+        label_path = work / f"label-{i}.ppm"
+        label_path.write_bytes(render_label_ppm(label, cell_w, label_h))
+        inputs.extend(["-i", str(source), "-i", str(label_path)])
+        filters.extend([
+            f"[{2*i}:v]scale={cell_w}:{image_h}:force_original_aspect_ratio=decrease,"
+            f"pad={cell_w}:{image_h}:(ow-iw)/2:(oh-ih)/2:color={PAD_COLOR},setsar=1[p{i}]",
+            f"[p{i}][{2*i+1}:v]vstack[v{i}]",
+        ])
+        row, col = divmod(i if i < len(items) else cols + i - len(items), cols)
+        layout.append(f"{col * cell_w}_{row * (image_h + label_h)}")
+    count = len(layout)
+    if count > 1:
+        filters.append("".join(f"[v{i}]" for i in range(count))
+                       + f"xstack=inputs={count}:layout={'|'.join(layout)}:fill={PAD_COLOR}[out]")
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-filter_complex_threads", "1", *inputs, "-filter_complex",
+         ";".join(filters), "-map", "[out]" if count > 1 else "[v0]", "-frames:v", "1", "-q:v", "3",
+         str(destination)],
+        check=True,
+    )
+    return destination

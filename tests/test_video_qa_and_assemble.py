@@ -28,71 +28,8 @@ from replica_pipeline.size_lock import (  # noqa: E402
     validate_size_lock_data,
 )
 from replica_pipeline.video_qa import (  # noqa: E402
-    apply_video_review,
-    build_visual_lock,
     find_active_segments,
-    validate_visual_lock_data,
 )
-
-
-class VideoVisualLockTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.film = Path(self.tmp.name)
-        (self.film / "shots").mkdir()
-        (self.film / "qa" / "h3-contact-sheets").mkdir(parents=True)
-        (self.film / "shots" / "S01.mp4").write_bytes(b"video-v1")
-        (self.film / "qa" / "h3-contact-sheets" / "S01.jpg").write_bytes(b"sheet")
-        self.shots = [{"id": "S01", "sec": 8}]
-
-    def tearDown(self) -> None:
-        self.tmp.cleanup()
-
-    def test_visual_lock_pass_and_sha_invalidation(self) -> None:
-        data = build_visual_lock()
-        data = apply_video_review(
-            self.film,
-            data,
-            "S01",
-            size_stable=True,
-            size_vs_spec="match",
-            identity_intact=True,
-            no_baked_captions=True,
-            no_hallucinated_tags=True,
-            person_consistent=True,
-            reviewer="vlm:test",
-        )
-        self.assertEqual(validate_visual_lock_data(data, self.film, self.shots), [])
-
-        # Re-rendering S01.mp4 invalidates prior PASS automatically
-        (self.film / "shots" / "S01.mp4").write_bytes(b"video-v2-rerendered")
-        errs = validate_visual_lock_data(data, self.film, self.shots)
-        self.assertTrue(any("shot_sha256 mismatch" in e for e in errs), errs)
-
-    def test_manual_video_review_blocked_by_vlm_requirement(self) -> None:
-        data = build_visual_lock()
-        data = apply_video_review(
-            self.film,
-            data,
-            "S01",
-            size_stable=True,
-            size_vs_spec="match",
-            reviewer="manual",
-        )
-        errs = validate_visual_lock_data(data, self.film, self.shots)
-        self.assertTrue(any("reviewer must start with 'vlm:'" in e for e in errs), errs)
-        self.assertEqual(validate_visual_lock_data(data, self.film, self.shots, require_vlm_reviewer=False), [])
-
-    def test_visual_review_blocks_pass_on_bad_flag(self) -> None:
-        data = build_visual_lock()
-        with self.assertRaises(ValueError):
-            apply_video_review(
-                self.film,
-                data,
-                "S01",
-                size_stable=False,
-                size_vs_spec="match",
-            )
 
 
 class StillHashInvalidationTests(unittest.TestCase):
