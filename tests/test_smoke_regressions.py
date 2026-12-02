@@ -455,6 +455,42 @@ class SmokeRegressionTests(unittest.TestCase):
             self.assertNotIn(minor["evidence"], retry)
             self.assertEqual(evidence["attempts"][1]["minor_issues"][0]["check"], "cadence")
 
+    def test_script_vo_retry_includes_reviewer_details_for_failed_flags(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            source = film / "source.mp4"
+            source.write_bytes(b"source")
+            write_json(film / "qa/source.json", {"path": str(source), "duration": 6, "beat_sheet_required": True})
+            write_json(film / "qa/source-asr.json", {"text": "这款是浅粉白格，喜欢的拍一个"})
+            write_json(film / "qa/BRIEF-RULES.json", {"allowed_claims": ["浅粉白格"]})
+            rows, shots = [], []
+            for sid, start, line in (("S01", 0, "这款是浅粉白格"), ("S34", 3, "喜欢的拍一个")):
+                rows.append({"id": sid, "t0": start, "t1": start + 3, "sec": 3, "closeness": "other",
+                             "beat": {"t0": start, "t1": start + 3, "source_line": line}})
+                shots.append({"id": sid, "spoken": line + "。", "hook": line if sid == "S01" else "",
+                              "hook_reason": "", "role": "HOST", "clause_mapping": [
+                                  {"source_clause": line, "remake_clause": line, "status": "kept", "reason": ""}]})
+            draft = {"shots": shots, "facts_exhausted": False, "density_reason": ""}
+            detail = {"check": "structure", "severity": "minor", "evidence": "S34 把购买招呼改成了细节预告",
+                      "fix": "把 S34 改回购买招呼，例如‘喜欢的拍一个’。"}
+            passed = dict(structure_match=True, cta_kept=True, rhythm_match=True, facts_supported=True,
+                          hook_kept=True, own_changes_necessary=True, reason="", issues=[detail])
+            failed = {**passed, "structure_match": False, "cta_kept": False}
+            responses = [(response, "codex:test") for response in (draft, failed, draft, passed)]
+            with patch.object(automation.beats, "film_plan_base", return_value={"shots": rows, "closeness": "other"}), \
+                    patch.object(automation, "extract_review_frame", return_value=source), \
+                    patch.object(automation, "invoke_vlm", side_effect=responses) as invoke:
+                automation.vo_adapt(film)
+
+            first, second = json.loads((film / automation.VO_RUN).read_text())["attempts"]
+            self.assertEqual(first["verdict"], "FAIL")
+            self.assertEqual(first["failure_categories"], ["beat_structure", "cta_type"])
+            self.assertEqual(second["verdict"], "PASS")
+            self.assertEqual(second["minor_issues"], [detail])
+            retry_feedback = invoke.call_args_list[2].args[1].split("Fix these issues from the previous attempt: ", 1)[1]
+            self.assertIn(detail["evidence"], retry_feedback)
+            self.assertIn(detail["fix"], retry_feedback)
+
     def test_livestream_vo_mapping_preserves_beats_and_declares_substitutions(self):
         with TemporaryDirectory() as directory:
             film = Path(directory)

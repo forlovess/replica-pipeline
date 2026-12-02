@@ -245,13 +245,13 @@ def prepare_source(
     threshold: float = DEFAULT_CUT_THRESHOLD,
     use_hypit: bool = False,
     transcribe: bool = False,
-    extract_bgm: bool = False,
+    extract_bgm: bool = True,
     bgm_engine: str = "auto",
     vlm_provider: str = "auto",
     project_asr: bool = False,
     script: bool = False,
 ) -> dict[str, Any]:
-    """Run stage-1 source preparation: probe, optional stem split, cuts, ASR, overview tile."""
+    """Run stage-1 source preparation: probe, stem split, cuts, ASR, overview tile."""
     film = Path(film)
     source = Path(source).resolve()
     qa_dir = film / "qa"

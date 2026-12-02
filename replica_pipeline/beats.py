@@ -236,13 +236,18 @@ def evidence_paths(sheet: dict) -> list[str]:
 
 
 def load(film: Path) -> dict:
+    sheet, _ = _load_with_asr(film)
+    return sheet
+
+
+def _load_with_asr(film: Path) -> tuple[dict, dict]:
     try:
         from .vlm_review import bound_raw_path
     except ImportError:
         from vlm_review import bound_raw_path
 
     sheet = read_strict_json(film / SHEET)
-    _, inputs, rows, _ = _source_data(film)
+    _, inputs, rows, asr = _source_data(film)
     version = sheet.get("version")
     if version not in (1, 2) or sheet.get("closeness") != closeness(film) or sheet.get("source_sha256") != inputs["source_sha256"]:
         raise ValueError("BEAT-SHEET source or closeness changed; rerun beat-sheet")
@@ -262,28 +267,43 @@ def load(film: Path) -> dict:
     if (sheet["beats"] != checked or sheet["summary"] != _join_summaries(summaries)
             or (film / SHEET_MD).read_text() != markdown(sheet)):
         raise ValueError("BEAT-SHEET evidence changed or stale; rerun beat-sheet")
-    return sheet
+    return sheet, asr
 
 
-def plan_base(sheet: dict, selected: str | None = None) -> dict:
+def plan_base(sheet: dict, selected: str | None = None, *, asr: dict | None = None) -> dict:
+    try:
+        from .automation import source_lines
+    except ImportError:
+        from automation import source_lines
+
     value = check_closeness(sheet.get("closeness"))
     included = [b for b in sheet["beats"] if b["kind"] not in CARD_KINDS and selected in (None, b["id"])]
     if not included:
         raise ValueError("No eligible source beats")
     rows = []
-    for i, beat in enumerate(included, 1):
-        elapsed = round(beat["t1"] - beat["t0"], 9)
-        if not MIN_SEC <= elapsed <= MAX_SEC:
+    for beat in included:
+        start, end = beat["t0"], beat["t1"]
+        elapsed = round(end - start, 9)
+        if not MIN_SEC <= elapsed < math.inf:
             raise ValueError(f"{beat['id']}: {elapsed:g}s source beat exceeds H3 duration limits")
-        rows.append({"id": f"S{i:02d}", "t0": beat["t0"], "t1": beat["t1"], "sec": elapsed,
-                     "beat": beat, "closeness": value})
+        parts = [beat]
+        if elapsed > MAX_SEC:
+            count = math.ceil(elapsed / MAX_SEC)
+            edges = [start] + [start + (end - start) * i / count for i in range(1, count)] + [end]
+            parts = [{**beat, "t0": left, "t1": right} for left, right in zip(edges, edges[1:])]
+            for part, line in zip(parts, source_lines(asr or {}, parts)):
+                part["source_line"] = line
+        for part in parts:
+            left, right = part["t0"], part["t1"]
+            rows.append({"id": f"S{len(rows) + 1:02d}", "t0": left, "t1": right, "sec": round(right - left, 9),
+                         "beat": part, "closeness": value})
     return {"source_basis": "beat sheet", "closeness": value, "shots": rows}
 
 
 def film_plan_base(film: Path) -> dict:
-    sheet = load(film)
+    sheet, asr = _load_with_asr(film)
     state = read_strict_json(film / STATE) if (film / STATE).is_file() else {}
-    return plan_base(sheet, state.get("selected_beat"))
+    return plan_base(sheet, state.get("selected_beat"), asr=asr)
 
 
 def review_context(row: dict) -> dict:

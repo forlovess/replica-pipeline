@@ -49,7 +49,7 @@ H3 默认接收本方首帧、干净商品图和已锁定的角色音色。H3 �
 1. **人物** — `PERSON-LOCK.json`：定妆后跟本条复刻人物，以本方定妆为人物基准
 2. **体量** — `SIZE-LOCK.json`：`user_spec`（说了尺寸）或 `first_frame`（没说跟 S01）  
 3. **音色** — 每个角色首个口播镜验收后提取音色；同角色后续镜的 `ref2v` 增带该角色 WAV。默认 `HOST`，保留 `qa/voice-lock/S01-voice.wav`。
-4. **BGM** — 装配可通过 `--bgm` 加本方配乐，语音段自动压低音乐。
+4. **BGM** — 读原片时默认拆出原片配乐。伴奏够响才写入 `qa/bgm.wav`，装配时自动铺在新口播下并压低。`--no-extract-bgm` 可关掉；`--bgm` 可改用别的配乐。
 
 ### `user_spec` 体量证据（硬）
 
@@ -175,7 +175,7 @@ python3 -m replica_pipeline review-calibrate --labels LABELS.json
 
 ## 吸收自 Hypit 的工程能力
 
-- **原片人声 / BGM 剥离与自动接管（`audio_stem`）**：`extract-bgm`（或 `source-prepare --extract-bgm`）优先走 Demucs（`htdemucs --two-stems=vocals`）或 `audio-separator` 把原片拆成 `qa/source-vocals.wav` + `qa/bgm.wav`，实测伴奏有效响度（空人声干片不会硬留底噪），随后 `assemble` 自动用 H3 新配音并把原片 BGM 用 `sidechaincompress` 压在底下（无配音新片则直接铺原 BGM）。
+- **原片人声 / BGM 剥离与自动接管（`audio_stem`）**：`source-prepare`、`autorun` 和 `smoke` 默认拆原片配乐，可用 `--no-extract-bgm` 关掉。拆分优先走 Demucs（`htdemucs --two-stems=vocals`）或 `audio-separator`，得到 `qa/source-vocals.wav`；伴奏够响才留下 `qa/bgm.wav`，干口播不会硬留底噪。`assemble` 发现 `qa/bgm.wav` 就用 H3 新配音，并把原片 BGM 用 `sidechaincompress` 压在底下。
 - **语速预测 + 单一口径 + Prompt 预检（`script_lint`）**：支持 `<display|spoken>` Dual Text、中文/混合音节秒数测算、拦截半截话残句（如「再一个就是」）、`BRIEF-RULES.json` 禁宣称拦截、以及 `<Picture 1>` / `<Audio 1>` / 时长过载预检（并在 `h3_submit` 自动门控）。
 - **Run Candidates 归档与回切（`candidates`）**：重抽 H3（`--reroll` 或 `candidate-archive --clear`）自动把旧视频、任务记录、可用的诊断联系表与失败原因快照进 `shots/candidates/Sxx/attempt-NNN/`，随时 `candidate-select` 无损切回。
 - **历史候选复验（`recheck-candidates`）**：按镜头从最新候选开始，含历史 576×1024 等尺寸。复用该候选的 `asr.json` 或重新转写，再做完整验收和源片对照审核。首个通过的候选恢复为当前镜头，任务记录保留历史提示词的哈希。指定的镜头没有通过的候选时，更新 `qa/CANDIDATES.json` 中的失败原因并返回非零状态。省略 `--shot` 时复查拍表中有归档的镜头。复验不提交 H3 任务。

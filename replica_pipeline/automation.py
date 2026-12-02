@@ -132,8 +132,10 @@ def ask(film: Path, shot: str, kind: str, images: list[Path], prompt: str, schem
         inputs: dict | None = None) -> tuple[dict, dict]:
     binding = {"prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                "image_sha256": [file_sha256(p) for p in images], **(inputs or {})}
+    row_key = "rows" if kind == "vo-review" else "source_rows"
     try:
-        response, used = invoke_vlm(images, prompt, schema, provider=provider)
+        response, used = invoke_vlm(images, prompt, schema, provider=provider, kind=kind,
+                                    row_count=len(binding.get(row_key, ())))
         raw = save_raw(film, shot, uuid4().hex, kind, response, used, binding)
     except ERRORS as exc:
         raise StageFailure(f"{kind}: {exc}", "tool_error") from exc
@@ -635,9 +637,13 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                     else:
                         record.update(review_policy.policy_stamp(), blocking_issues=[
                             review_policy.issue(categories[0], str(exc), str(exc), "blocking")])
-                feedback = json.dumps({"blocking_issues": record["blocking_issues"],
-                                       "deterministic_gate_failures": [] if "review" in record else [str(exc)]},
-                                      ensure_ascii=False)
+                feedback_data = {"blocking_issues": record["blocking_issues"],
+                                 "deterministic_gate_failures": [] if "review" in record else [str(exc)]}
+                if script and "review" in record and (not reviewed["structure_match"] or not reviewed["cta_kept"]):
+                    details = [item for item in record["minor_issues"] if item["check"] == "structure"]
+                    if details:
+                        feedback_data["reviewer_details"] = details
+                feedback = json.dumps(feedback_data, ensure_ascii=False)
                 record.update(status="fail", reason=str(exc), failure_categories=categories)
                 write_json(run_path, {"attempts": history})
                 if len(attempts) == VO_ATTEMPTS or "tool_error" in categories:
@@ -719,7 +725,7 @@ def validate_beat_jobs(film: Path, plan: dict) -> None:
     rows = plan["shots"]
     if (plan.get("source_basis") != base["source_basis"] or plan.get("closeness") != base["closeness"]
             or len(rows) != len(base["shots"])):
-        raise ValueError("beat-plan: every eligible beat requires exactly one shot")
+        raise ValueError("beat-plan: shot coverage differs from the source beat plan")
     for expected, row in zip(base["shots"], rows):
         timing = dict(expected)
         set_beat_duration(timing, compile_shot_text(row["spoken"])["spoken"])

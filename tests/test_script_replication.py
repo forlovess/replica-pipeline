@@ -27,6 +27,63 @@ class ScriptReplicationTests(unittest.TestCase):
         ]}
         self.assertEqual([row["beat"] for row in beats.plan_base(sheet)["shots"]], [primary])
 
+    def test_beat_at_h3_duration_limit_stays_one_shot(self):
+        beat = {"id": "B01", "kind": "content", "t0": 37.403737, "t1": 52.403737, "source_line": "先看背带"}
+        shots = beats.plan_base({"beats": [beat]})["shots"]
+        self.assertEqual(shots, [{"id": "S01", "t0": beat["t0"], "t1": beat["t1"], "sec": 15.0,
+                                  "beat": beat, "closeness": "other"}])
+
+    def test_existing_beat_sheet_splits_overlong_content_with_timed_vo(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from replica_pipeline import pipeline, vlm_review
+
+        start, end, next_end = 37.403737, 53.219737, 55
+        words = [{"word": word, "start": left, "end": right} for word, left, right in [
+            ("先看", 38, 39), ("背带", 45.0, 45.5), ("还能", 45.2, 45.6), ("调节", 53.0, 53.4),
+            ("看这里", 53.7, 54.2),
+        ]]
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            (film / "source.mp4").write_bytes(b"source fixture")
+            vlm_review.write_json(film / "qa/source.json", {"path": "source.mp4", "duration": 57,
+                                  "cuts_path": "qa/cuts.json", "asr_path": "qa/timed-asr.json"})
+            vlm_review.write_json(film / "qa/cuts.json", {"cuts": [start, end, next_end]})
+            vlm_review.write_json(film / "qa/timed-asr.json", {"segments": [{"words": words}]})
+            _, inputs, source_rows, _ = beats._source_data(film)
+            details = {**dict.fromkeys(beats.DETAILS["properties"], "展示"), "shot_size": "close_up",
+                       "presenter_visible": False, "product_visible": True}
+            response = {"beats": [{**details, "kind": kind} for kind in
+                                  ("title_card", "content", "content", "platform_endcard")],
+                        "summary": dict.fromkeys(beats.DIMENSIONS, "展示")}
+            provider = "codex:test"
+            raw = vlm_review.save_raw(film, "FILM", inputs["source_sha256"], "beat-sheet", response, provider, inputs)
+            sheet = {"version": 2, "closeness": "other", "source_sha256": inputs["source_sha256"],
+                     "beats": beats._materialize(response, source_rows), "summary": response["summary"],
+                     "reviews": [{"provider": provider, "raw": raw}]}
+            vlm_review.write_json(film / beats.SHEET, sheet)
+            (film / beats.SHEET_MD).write_text(beats.markdown(sheet))
+            self.assertEqual(pipeline.validate_source(film), [])
+
+            shots = beats.film_plan_base(film)["shots"]
+            self.assertEqual(beats.load(film), sheet)
+
+        self.assertEqual([row["id"] for row in shots], ["S01", "S02", "S03"])
+        self.assertEqual([row["beat"]["id"] for row in shots], ["B02", "B02", "B03"])
+        first, second = shots[:2]
+        self.assertEqual((first["t0"], first["t1"], second["t1"]), (start, second["t0"], end))
+        self.assertAlmostEqual(first["t1"], (start + end) / 2)
+        lines = [row["beat"]["source_line"] for row in (first, second)]
+        self.assertEqual(lines, ["先看背带", "还能调节"])
+        self.assertEqual("".join(lines), sheet["beats"][1]["source_line"])
+        self.assertEqual(shots[2]["beat"]["source_line"], "看这里")
+        for row in shots:
+            self.assertEqual((row["beat"]["t0"], row["beat"]["t1"]), (row["t0"], row["t1"]))
+            self.assertAlmostEqual(row["sec"], row["t1"] - row["t0"])
+            self.assertLessEqual(beats.MIN_SEC, row["sec"])
+            self.assertLessEqual(row["sec"], 15.0)
+
     def test_hook_check_is_stricter_for_own(self):
         self.assertFalse(beats.strict_hook({"closeness": "other", "beat": {"t0": 0}}))
         self.assertTrue(beats.strict_hook({"closeness": "own", "beat": {"t0": 2.9}}))

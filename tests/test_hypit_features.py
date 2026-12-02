@@ -229,7 +229,7 @@ class HypitBridgeTests(unittest.TestCase):
                 mock.patch("replica_pipeline.hypit_bridge._run_json", side_effect=fake_run_json),
                 mock.patch("replica_pipeline.hypit_bridge.subprocess.run", side_effect=fake_subproc_run),
             ):
-                res = prepare_source(film, src, language="zh", use_hypit=True, transcribe=True)
+                res = prepare_source(film, src, language="zh", use_hypit=True, transcribe=True, extract_bgm=False)
 
             self.assertEqual(res["duration"], 14.5)
             self.assertEqual(res["cuts_count"], 2)

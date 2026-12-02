@@ -171,6 +171,45 @@ class ReviewPolicyTests(unittest.TestCase):
                 vlm_review.invoke_vlm([], "prompt", {}, provider="codex")
             self.assertEqual(call.call_count, 3)
 
+    def test_vlm_timeout_scales_with_review_rows(self):
+        cases = (
+            ("vo-adapt", "source_rows", 39, 352),
+            ("vo-review", "rows", 39, 352),
+            ("beat-sheet", "source_rows", 20, 200),
+            ("vo-adapt", "source_rows", 500, 600),
+            ("vo-adapt", "source_rows", 3, 120),
+            ("still-locks", "source_rows", 1, 120),
+        )
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", clear=True), \
+                patch.object(vlm_review, "_call_codex_vlm", return_value=({}, "codex:cli")) as call:
+            for kind, key, count, expected in cases:
+                with self.subTest(kind=kind, count=count):
+                    rows = [{"id": f"S{i + 1:02d}"} for i in range(count)]
+                    automation.ask(Path(directory), "FILM", kind, [], "prompt", vlm_review.object_schema(),
+                                   "codex", {key: rows})
+                    self.assertEqual(call.call_args.kwargs.get("timeout", 120), expected)
+
+    def test_openai_vlm_uses_scaled_timeout_and_environment_override(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", clear=True), \
+                patch.object(vlm_review, "_call_openai_vlm", return_value=({}, "openai:test")) as call:
+            for override, expected in (({}, 352), ({"REPLICA_VLM_TIMEOUT_SEC": "240"}, 240),
+                                       ({"REPLICA_VLM_TIMEOUT_SEC": "1000"}, 600)):
+                with self.subTest(override=override), patch.dict("os.environ", override):
+                    automation.ask(Path(directory), "FILM", "vo-review", [], "prompt", vlm_review.object_schema(),
+                                   "openai", {"rows": [{}] * 39})
+                    self.assertEqual(call.call_args.kwargs.get("timeout", 120), expected)
+
+    def test_exhausted_vlm_timeout_is_a_tool_error(self):
+        timeout = subprocess.TimeoutExpired("codex", 352)
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", clear=True), \
+                patch.object(vlm_review, "_call_codex_vlm", side_effect=timeout) as call:
+            with self.assertRaises(automation.StageFailure) as failure:
+                automation.ask(Path(directory), "FILM", "vo-adapt", [], "prompt", vlm_review.object_schema(),
+                               "codex", {"source_rows": [{}] * 39})
+        self.assertEqual(failure.exception.categories, ["tool_error"])
+        self.assertIs(failure.exception.__cause__, timeout)
+        self.assertEqual(call.call_count, 3)
+
     def test_codex_vlm_can_select_and_audit_a_responsive_model(self):
         def run(args, **kwargs):
             Path(args[args.index("-o") + 1]).write_text('{"ok": true}')

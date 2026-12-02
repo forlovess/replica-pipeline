@@ -367,7 +367,7 @@ class AutorunTests(unittest.TestCase):
             from replica_pipeline.product_kit import install_product_kit, load_product_kit
 
             pipeline.save(film, pipeline.blank_state(film.name))
-            prepare_source(film, source, transcribe=True, project_asr=True)
+            prepare_source(film, source, transcribe=True, project_asr=True, extract_bgm=False)
             automation.describe_source(film, "auto")
             automation._gate_stage(film, "1_read_source", "pass")
             install_product_kit(film, load_product_kit(kit))
@@ -483,7 +483,7 @@ class AutorunTests(unittest.TestCase):
                         {"segment_kinds": ["product_demo"] * 2, "text_regions": [], "product_regions": []},
                         "codex:test")), patch.object(automation, "describe_source") as describe:
                 from replica_pipeline.hypit_bridge import prepare_source
-                prepare_source(film, source, use_hypit=True, transcribe=True, project_asr=True)
+                prepare_source(film, source, use_hypit=True, transcribe=True, project_asr=True, extract_bgm=False)
                 with self.assertRaises(automation.StageFailure) as failure:
                     automation._check_expected_cuts(film, 1)
             self.assertEqual(failure.exception.categories, ["source_cut_drift"])

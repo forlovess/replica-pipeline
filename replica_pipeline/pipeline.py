@@ -1204,7 +1204,7 @@ def cmd_automation(args: argparse.Namespace) -> int:
 
 
 def cmd_source_prepare(args: argparse.Namespace) -> int:
-    """Prepare stage-1 source artifacts (probe, optional BGM stem split, cuts, ASR, overview)."""
+    """Prepare stage-1 source artifacts (probe, BGM stem split, cuts, ASR, overview)."""
     try:
         from .hypit_bridge import prepare_source, prepare_source_excerpt
     except ImportError:
@@ -1584,7 +1584,7 @@ def main() -> int:
     p.add_argument("--threshold", type=float, default=DEFAULT_CUT_THRESHOLD)
     p.add_argument("--use-hypit", action="store_true")
     p.add_argument("--transcribe", action="store_true")
-    p.add_argument("--extract-bgm", action="store_true")
+    p.add_argument("--extract-bgm", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--bgm-engine", default="auto", choices=["auto", "demucs", "audio-separator", "center-cancel"])
     p.add_argument("--provider", choices=("auto", "codex", "openai"), default="auto")
     p.add_argument("--first-seconds", type=float)

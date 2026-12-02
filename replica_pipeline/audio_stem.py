@@ -65,17 +65,20 @@ def _demucs_command() -> list[str] | None:
         return ["demucs"]
     uvx = shutil.which("uvx")
     if uvx:
+        # Demucs imports NumPy, so include it in the uvx tool environment.
+        args = ["--from", "demucs", "--with", "numpy", "demucs"]
+        offline_command = [uvx, "--offline", *args]
         try:
             subprocess.run(
-                [uvx, "--offline", "--from", "demucs", "demucs", "--help"],
+                [*offline_command, "--help"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=True,
                 timeout=15,
             )
-            return [uvx, "--offline", "--from", "demucs", "demucs"]
+            return offline_command
         except Exception:
-            return [uvx, "--from", "demucs", "demucs"]
+            return [uvx, *args]
     return None
 
 

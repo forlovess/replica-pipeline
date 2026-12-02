@@ -32,6 +32,8 @@ VLM_STILL_LOCK_NAME = "qa/VLM-STILL-REVIEW.json"
 PRODUCT_REFS_NAME = "qa/PRODUCT-REFS.json"
 STILL_REVIEW_VERSION = 3
 RAW_DIR = "qa/vlm-raw"
+VLM_BASE_TIMEOUT_SEC = 120
+VLM_MAX_TIMEOUT_SEC = 600
 STILL_FLAGS = ("identity_match", "person_match", "no_extra_tags", "no_captions")
 PRODUCT_IDENTITY_RULE = (
     "Product identity means matching the pattern, colour, appliqué, fixed trims, shape and pocket layout. "
@@ -63,7 +65,8 @@ def _resolve_provider(provider: str) -> str:
     return "codex"
 
 
-def _call_codex_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *, timeout: int = 120) -> tuple[dict[str, Any], str]:
+def _call_codex_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *,
+                    timeout: int = VLM_BASE_TIMEOUT_SEC) -> tuple[dict[str, Any], str]:
     cli = shutil.which("codex")
     if not cli:
         raise RuntimeError("codex CLI not found on PATH for VLM review")
@@ -94,7 +97,8 @@ def _call_codex_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *, 
         return json.loads(op.read_text()), f"codex:cli:{model}" if model else "codex:cli"
 
 
-def _call_openai_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *, timeout: int = 120) -> tuple[dict[str, Any], str]:
+def _call_openai_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *,
+                     timeout: int = VLM_BASE_TIMEOUT_SEC) -> tuple[dict[str, Any], str]:
     url = os.environ.get("REPLICA_VLM_URL", "").strip()
     key = os.environ.get("REPLICA_VLM_KEY", "").strip()
     model = os.environ.get("REPLICA_VLM_MODEL", "gpt-4o").strip()
@@ -128,17 +132,35 @@ def _call_openai_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *,
     return json.loads(raw_txt), f"openai:{model}"
 
 
-def invoke_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *, provider: str = "auto") -> tuple[dict[str, Any], str]:
+def _vlm_timeout(kind: str | None, row_count: int) -> int:
+    override = os.environ.get("REPLICA_VLM_TIMEOUT_SEC", "").strip()
+    if override:
+        try:
+            timeout = int(override)
+        except ValueError as exc:
+            raise ValueError("REPLICA_VLM_TIMEOUT_SEC must be a positive integer") from exc
+        if timeout <= 0:
+            raise ValueError("REPLICA_VLM_TIMEOUT_SEC must be a positive integer")
+    else:
+        timeout = VLM_BASE_TIMEOUT_SEC
+        if kind in {"vo-adapt", "vo-review", "beat-sheet"}:
+            timeout += 8 * max(0, row_count - 10)
+    return min(timeout, VLM_MAX_TIMEOUT_SEC)
+
+
+def invoke_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *, provider: str = "auto",
+               kind: str | None = None, row_count: int = 0) -> tuple[dict[str, Any], str]:
     chosen = _resolve_provider(provider)
+    timeout = _vlm_timeout(kind, row_count)
     if chosen == "codex":
         for attempt in range(3):
             try:
-                return _call_codex_vlm(images, prompt, schema)
+                return _call_codex_vlm(images, prompt, schema, timeout=timeout)
             except (RuntimeError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
                 if attempt == 2:
                     raise
     if chosen == "openai":
-        return _call_openai_vlm(images, prompt, schema)
+        return _call_openai_vlm(images, prompt, schema, timeout=timeout)
     raise ValueError(f"Unsupported VLM provider: {chosen!r}")
 
 

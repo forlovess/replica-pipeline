@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from replica_pipeline.assemble_tools import assemble_film  # noqa: E402
-from replica_pipeline.audio_stem import extract_source_stems  # noqa: E402
+from replica_pipeline.audio_stem import extract_source_stems, resolve_stem_engine  # noqa: E402
 from replica_pipeline.hypit_bridge import prepare_source  # noqa: E402
 
 
@@ -44,6 +44,39 @@ def _make_wav_from_expr(path: Path, expr: str, *, channels: int = 2, dur: float 
 
 
 class AudioStemTests(unittest.TestCase):
+    def test_uvx_demucs_includes_numpy_in_probe_and_command(self) -> None:
+        uvx = "/mock/bin/uvx"
+        uvx_command = [uvx, "--from", "demucs", "--with", "numpy", "demucs"]
+        offline_command = [uvx, "--offline", *uvx_command[1:]]
+        probe_command = [*offline_command, "--help"]
+
+        for engine in ("auto", "demucs"):
+            for offline_available in (True, False):
+                with self.subTest(engine=engine, offline_available=offline_available):
+                    probe_error = None if offline_available else subprocess.CalledProcessError(1, probe_command)
+                    with (
+                        mock.patch("replica_pipeline.audio_stem.shutil.which", side_effect={"uvx": uvx}.get),
+                        mock.patch("replica_pipeline.audio_stem.subprocess.run", side_effect=probe_error) as run,
+                    ):
+                        resolved = resolve_stem_engine(engine)
+
+                    expected_command = offline_command if offline_available else uvx_command
+                    self.assertEqual(resolved, ("demucs", expected_command))
+                    run.assert_called_once_with(
+                        probe_command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=15
+                    )
+
+    def test_installed_demucs_takes_priority_over_uvx(self) -> None:
+        installed = {"demucs": "/mock/bin/demucs", "uvx": "/mock/bin/uvx"}
+        with (
+            mock.patch("replica_pipeline.audio_stem.shutil.which", side_effect=installed.get),
+            mock.patch("replica_pipeline.audio_stem.subprocess.run") as run,
+        ):
+            for engine in ("auto", "demucs"):
+                with self.subTest(engine=engine):
+                    self.assertEqual(resolve_stem_engine(engine), ("demucs", ["demucs"]))
+        run.assert_not_called()
+
     def test_dry_center_speech_marks_no_usable_bgm(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             film = Path(td)
@@ -295,6 +328,8 @@ class AudioStemTests(unittest.TestCase):
 
             self.assertTrue(prep["stem_split"]["usable_bgm"])
             self.assertEqual(prep["stem_split"]["bgm"], "qa/bgm.wav")
+            import inspect
+            self.assertIs(inspect.signature(prepare_source).parameters["extract_bgm"].default, True)
             # WhisperX transcription should receive clean isolated vocals WAV, not raw mixed video
             self.assertEqual(len(transcribe_inputs), 1)
             self.assertTrue(transcribe_inputs[0].endswith("qa/source-vocals.wav"), transcribe_inputs)
