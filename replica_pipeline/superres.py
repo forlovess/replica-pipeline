@@ -124,9 +124,10 @@ def _verify_video(source: Path, output: Path) -> dict:
     return upscaled
 
 
-def _assembly_overrides(film: Path) -> list:
+def _assembly_evidence(film: Path) -> dict:
     report = film / "qa/assemble-check.json"
-    return read_strict_json(report).get("human_override", []) if report.is_file() else []
+    assembly = read_strict_json(report) if report.is_file() else {}
+    return {"action_adaptations": assembly.get("action_adaptations", {})}
 
 
 def validate_superres_data(film: Path) -> list[str]:
@@ -137,8 +138,9 @@ def validate_superres_data(film: Path) -> list[str]:
         if (evidence["status"] != "PASS" or evidence["scale"] != 2 or evidence["input_sha256"] != file_sha256(source)
                 or evidence["output_sha256"] != file_sha256(final) or evidence["output_bytes"] != final.stat().st_size):
             raise ValueError("SUPERRES.json: stale or incomplete output evidence")
-        if evidence.get("human_override", []) != _assembly_overrides(film):
-            raise ValueError("SUPERRES.json: stale human override evidence")
+        assembly = _assembly_evidence(film)
+        if evidence.get("action_adaptations", {}) != assembly["action_adaptations"]:
+            raise ValueError("SUPERRES.json: stale assembly review evidence")
         _verify_video(source, final)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         return [str(exc)]
@@ -250,7 +252,7 @@ def run_superres(film: Path, *, base_url: str | None = None, resume: bool = Fals
             part.unlink(missing_ok=True)
         evidence = {"status": "PASS", "task_id": task["task_id"], "scale": 2, "input_sha256": digest,
                     "download_sha256": actual.hexdigest(), "download_bytes": downloaded,
-                    "human_override": _assembly_overrides(film),
+                    **_assembly_evidence(film),
                     "audio_remuxed": remuxed, "output_sha256": file_sha256(final),
                     "output_bytes": final.stat().st_size, "output": final.name, **video}
         _write_json(lock_path, evidence)

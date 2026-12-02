@@ -1,20 +1,23 @@
 """Detect source regions, select shot reference mode, and render motion clips."""
 from __future__ import annotations
 
+import json
 import math
+from decimal import Decimal
 import statistics
 import subprocess
 import tempfile
+from uuid import uuid4
 from pathlib import Path
 
 try:
-    from .config import MAX_SHOT_SEC, MIN_SHOT_SEC, VIDEO_HEIGHT, VIDEO_WIDTH, motion_config
-    from .script_lint import read_strict_json
+    from .config import MAX_SHOT_SEC, MIN_SHOT_SEC, motion_config
+    from .script_lint import read_strict_json, validate_action_adaptations
     from .still_qa import build_review_sheet, extract_review_frame
     from .video_qa import file_sha256
 except ImportError:
-    from config import MAX_SHOT_SEC, MIN_SHOT_SEC, VIDEO_HEIGHT, VIDEO_WIDTH, motion_config
-    from script_lint import read_strict_json
+    from config import MAX_SHOT_SEC, MIN_SHOT_SEC, motion_config
+    from script_lint import read_strict_json, validate_action_adaptations
     from still_qa import build_review_sheet, extract_review_frame
     from video_qa import file_sha256
 
@@ -22,6 +25,10 @@ SOURCE_REGIONS_NAME = "qa/source-regions.json"
 PLAN_NAME = "qa/REBEAT-PLAN.json"
 SEGMENT_KINDS = ("product_demo", "platform_endcard", "title_card", "other")
 FPS = 24
+TEXT_MASK_TIME_PADDING = 0.25
+REGION_BOX_TOLERANCE = Decimal("0.005")
+REGION_TIME_TOLERANCE = 0.005
+REGION_REVIEW_ATTEMPTS = 3
 
 
 def object_schema(**fields: dict) -> dict:
@@ -36,6 +43,17 @@ REGIONS_SCHEMA = object_schema(
     product_regions={"type": "array", "items": REGION_SCHEMA},
     segment_kinds={"type": "array", "items": {"type": "string", "enum": list(SEGMENT_KINDS)}},
 )
+CONTINUITY_RULE = (
+    "Ignore burned-in subtitles, captions, stickers, and watermark changes. Judge camera and action continuity "
+    "using background, presenter, hand motion and product state. An instantaneous physical state change can be "
+    "a jump cut even against the same background. A dissolve between two takes is also a cut. "
+    "Normal movement into view or gradual motion within one take is continuous. "
+    "Choose uncertain if the visible evidence does not establish either conclusion."
+)
+CONTINUITY_SCHEMA = object_schema(
+    decision={"type": "string", "enum": ["continuous", "cut", "uncertain"]}, reason={"type": "string"},
+)
+CUT_REVIEW_SCHEMA = object_schema(reviews={"type": "array", "items": CONTINUITY_SCHEMA})
 
 
 def source_info(film: Path) -> tuple[Path, float]:
@@ -90,6 +108,61 @@ def _validate_regions(data: dict, intervals: list[tuple[float, float]], duration
                 raise ValueError(f"source-regions.json: invalid region in {key}")
 
 
+def _normalize_region_box(box: object, label: str) -> list | None:
+    if valid_box(box):
+        return box
+    tolerance = REGION_BOX_TOLERANCE
+    if (not isinstance(box, list) or len(box) != 4
+            or any(type(n) not in (int, float) or not -float(tolerance) <= n <= 1 + float(tolerance) for n in box)):
+        raise ValueError(f"{label}: invalid box; expected normalized [x, y, width, height]")
+    x, y, width, height = (Decimal(str(value)) for value in box)
+    right, bottom = x + width, y + height
+    if width < 0 or height < 0 or right > 1 + tolerance or bottom > 1 + tolerance:
+        raise ValueError(f"{label}: invalid box extent; keep the box within the image")
+    left, top = min(1, max(0, x)), min(1, max(0, y))
+    width, height = min(1, right) - left, min(1, bottom) - top
+    if width <= 0 or height <= 0:
+        return None
+    return [float(n) for n in (left, top, width, height)]
+
+
+def _region_fields(response: object, spans: list[tuple[float, float]], duration: float) -> dict:
+    if not isinstance(response, dict) or response.keys() != REGIONS_SCHEMA["properties"].keys():
+        raise ValueError("expected a structured response with text_regions, product_regions and segment_kinds")
+    kinds = response["segment_kinds"]
+    if not isinstance(kinds, list) or len(kinds) != len(spans) or any(kind not in SEGMENT_KINDS for kind in kinds):
+        raise ValueError("segment_kinds must classify every source cut")
+    fields = {"segments": [{"t0": start, "t1": end, "kind": kind} for (start, end), kind in zip(spans, kinds)]}
+    notes = []
+    for key in ("text_regions", "product_regions"):
+        regions = response[key]
+        if not isinstance(regions, list):
+            raise ValueError(f"{key} must be an array")
+        normalized = []
+        for index, region in enumerate(regions):
+            label = f"{key}[{index}]"
+            if not isinstance(region, dict) or region.keys() != REGION_SCHEMA["properties"].keys():
+                raise ValueError(f"{label}: region must contain t0, t1 and box")
+            start, end = region.get("t0"), region.get("t1")
+            if (type(start) not in (int, float) or type(end) not in (int, float)
+                    or not -REGION_TIME_TOLERANCE <= start < end <= duration + REGION_TIME_TOLERANCE
+                    or not max(0, start) < min(duration, end)):
+                raise ValueError(f"{label}: invalid time span; expected 0 <= t0 < t1 <= {duration:g}")
+            box = _normalize_region_box(region.get("box"), label)
+            if box is None:
+                notes.append(f"{label}: dropped zero-area box")
+                continue
+            item = {**region, "t0": max(0, start), "t1": min(duration, end), "box": box}
+            if item != region:
+                notes.append(f"{label}: clamped rounding overflow")
+            normalized.append(item)
+        fields[key] = normalized
+    if notes:
+        fields["normalization_notes"] = notes
+    _validate_regions(fields, spans, duration)
+    return fields
+
+
 def load_source_regions(film: Path, source_sha256: str | None = None) -> dict:
     source, duration = source_info(film)
     spec = read_strict_json(film / "qa/source.json")
@@ -97,15 +170,27 @@ def load_source_regions(film: Path, source_sha256: str | None = None) -> dict:
     data = read_strict_json(film / SOURCE_REGIONS_NAME)
     if data.get("source_sha256") != (source_sha256 or file_sha256(source)):
         raise ValueError("source-regions.json: source_sha256 mismatch; rerun source-prepare")
-    _validate_regions(data, source_intervals(cuts, duration), duration)
+    spans = source_intervals(cuts, duration)
+    _validate_regions(data, spans, duration)
+    if "raw" in data:
+        try:
+            from .vlm_review import bound_raw_path
+        except ImportError:
+            from vlm_review import bound_raw_path
+        raw = read_strict_json(bound_raw_path(film, data))
+        fields = _region_fields(raw.get("response"), spans, duration)
+        if (raw.get("inputs") != {"source_sha256": data["source_sha256"], "cuts": [list(span) for span in spans]}
+                or any(data.get(key) != fields.get(key)
+                       for key in ("segments", "text_regions", "product_regions", "normalization_notes"))):
+            raise ValueError("source-regions.json differs from raw VLM response")
     return data
 
 
 def detect_source_regions(film: Path, source: Path, duration: float, cuts: list, *, provider: str = "auto") -> dict:
     try:
-        from .vlm_review import invoke_vlm, require_provider, write_json
+        from .vlm_review import invoke_vlm, save_raw, write_json
     except ImportError:
-        from vlm_review import invoke_vlm, require_provider, write_json
+        from vlm_review import invoke_vlm, save_raw, write_json
 
     digest = file_sha256(source)
     spans = source_intervals(cuts, duration)
@@ -122,27 +207,35 @@ def detect_source_regions(film: Path, source: Path, duration: float, cuts: list,
         page_size = 12
         sheets = [build_review_sheet(items[i:i + page_size], work / f"sheet-{i}.jpg", cols=6, work=work)
                   for i in range(0, len(items), page_size)]
-        result, provider_id = invoke_vlm(
-            sheets,
+        prompt = (
             "Frame labels are source seconds. Return timed text regions for every caption, watermark, or platform text, "
             "and timed product regions for the source product. Boxes are [x, y, width, height] normalized to the full "
-            "image excluding sheet padding and labels. Track moving regions with separate time spans, covering their "
+            "image excluding sheet padding and labels. Include the full text, outlines and shadows. "
+            "Track moving regions with separate time spans, covering their "
             "entire visible interval without crossing source cuts unnecessarily. Return one segment kind per cut in the "
-            f"listed order. A platform search or follow end card is platform_endcard. Cuts [start, end]: {spans}.",
-            REGIONS_SCHEMA, provider=provider,
+            f"listed order. A platform search or follow end card is platform_endcard. A pure-text card with no live action is title_card. Cuts [start, end]: {spans}."
         )
-    require_provider(provider_id)
-    kinds = result.get("segment_kinds")
-    if not isinstance(kinds, list) or len(kinds) != len(spans):
-        raise ValueError("source-regions.json: missing segment classifications")
-    data = {
-        "source_sha256": digest, "provider": provider_id,
-        "text_regions": result.get("text_regions"), "product_regions": result.get("product_regions"),
-        "segments": [{"t0": start, "t1": end, "kind": kind} for (start, end), kind in zip(spans, kinds)],
-    }
-    _validate_regions(data, spans, duration)
+        inputs = {"source_sha256": digest, "cuts": [list(span) for span in spans]}
+        feedback = ""
+        for attempt in range(1, REGION_REVIEW_ATTEMPTS + 1):
+            try:
+                result, provider_id = invoke_vlm(sheets, prompt + feedback, REGIONS_SCHEMA, provider=provider)
+            except json.JSONDecodeError as exc:
+                error = f"invalid JSON ({exc.msg})"
+            else:
+                raw = save_raw(film, "SOURCE", uuid4().hex, "regions", result, provider_id, inputs)
+                try:
+                    fields = _region_fields(result, spans, duration)
+                except ValueError as exc:
+                    error = str(exc)
+                else:
+                    break
+            if attempt == REGION_REVIEW_ATTEMPTS:
+                raise ValueError(f"source-regions.json: validation failed after {attempt} attempts: {error}")
+            feedback = f" Previous response failed validation: {error}. Return a complete corrected response."
     if file_sha256(source) != digest:
         raise ValueError("Source changed during region detection")
+    data = {"source_sha256": digest, "provider": provider_id, **fields, "raw": raw}
     write_json(film / SOURCE_REGIONS_NAME, data)
     return data
 
@@ -152,6 +245,53 @@ def shot_interval(row: dict, source_duration: float) -> tuple[float, float]:
     if any(type(n) not in (int, float) for n in (start, end)) or not 0 <= start < end <= source_duration:
         raise ValueError(f"{row['id']}: expected 0 <= t0 < t1 <= source duration")
     return start, end
+
+
+def replacement_action_at(row: dict, at: float) -> str | None:
+    offset = Decimal(str(at)) - Decimal(str(row["t0"]))
+    return next((item["replacement_action"] for item in validate_action_adaptations(row)
+                 if Decimal(str(item["t0"])) <= offset < Decimal(str(item["t1"]))), None)
+
+
+def internal_cut_times(shot: str, response: dict, start: float, end: float) -> list[float]:
+    times = response.get("source_internal_cut_times")
+    if (not isinstance(times, list) or response.get("source_internal_cut") is not bool(times)
+            or any(type(at) not in (int, float) or not start < at < end for at in times)):
+        raise ValueError(f"{shot}: invalid source_internal_cut evidence")
+    return times
+
+
+def cut_review_inputs(film: Path, row: dict, start: float, end: float, digest: str) -> dict:
+    sid = row["id"]
+    claims = internal_cut_times(sid, row, start, end)
+    spec = read_strict_json(film / "qa/source.json")
+    configured = spec.get("cuts_path")
+    path = film / (configured or "qa/cuts.json")
+    cuts = read_strict_json(path) if configured or path.is_file() else {}
+    detected = [item.get("t", item.get("time")) if isinstance(item, dict) else item for item in cuts.get("cuts", [])]
+    found = [at for at in detected if start < at < end]
+    if found:
+        raise ValueError(f"{sid}: hard cut inside planned shot at {', '.join(f'{t:g}' for t in found)}s")
+    local = sorted({item["t"] for item in cuts.get("candidates", [])
+                    if item["decision"] == "ambiguous" and start < item["t"] < end})
+    times = sorted(set(local + [at for at in claims if not any(abs(at - t) <= .04 for t in local)]))
+    return {"source_sha256": digest, "span": [start, end], "beat_evidence": row.get("beat_evidence"),
+            "cuts_sha256": file_sha256(path) if cuts else None, "times": times}
+
+
+def continuity_decision(response: object) -> str:
+    if (not isinstance(response, dict) or set(response) != {"decision", "reason"}
+            or response["decision"] not in CONTINUITY_SCHEMA["properties"]["decision"]["enum"]
+            or not isinstance(response["reason"], str) or not response["reason"].strip()):
+        raise ValueError("invalid continuity verdict")
+    return response["decision"]
+
+
+def unresolved_cut_times(response: object, times: list[float]) -> list[float]:
+    reviews = response["reviews"] if isinstance(response, dict) and set(response) == {"reviews"} else None
+    if not isinstance(reviews, list) or len(reviews) != len(times):
+        raise ValueError("cut review must give one continuity verdict per timestamp")
+    return [at for at, review in zip(times, reviews) if continuity_decision(review) != "continuous"]
 
 
 def motion_timing(row: dict, span: float) -> tuple[float, float]:
@@ -172,30 +312,44 @@ def overlap(start: float, end: float, region: dict) -> float:
     return max(0, min(end, region["t1"]) - max(start, region["t0"]))
 
 
-def select_generation_mode(film: Path, row: dict, target_box: list, regions: dict | None = None) -> dict:
+def select_generation_mode(film: Path, row: dict, target_box: list | None, regions: dict | None = None) -> dict:
     _, duration = source_info(film)
     start, end = shot_interval(row, duration)
     regions = load_source_regions(film) if regions is None else regions
     heights = [r["box"][3] for r in regions["product_regions"] if overlap(start, end, r)]
     source_height = statistics.median(heights) if heights else None
-    if not valid_box(target_box):
+    if target_box is not None and not valid_box(target_box):
         raise ValueError(f"{row['id']}: still review requires a normalized product_box")
-    target_height = target_box[3]
-    ratio = source_height / target_height if source_height is not None else None
+    target_height = target_box[3] if target_box is not None else None
+    ratio = source_height / target_height if source_height is not None and target_height is not None else None
     threshold = motion_config(film)["large_gap_ratio"]
     fallback = ratio is not None and not 1 / threshold <= ratio <= threshold
     return {"mode": "first_frame" if fallback else "motion", "ratio": ratio,
             "source_height": source_height, "target_height": target_height, "threshold": threshold}
 
 
-def prepare_reference_clip(film: Path, row: dict, destination: Path) -> Path:
+def text_mask_bounds(box: list) -> tuple[float, float, float, float]:
+    x, y, width, height = box
+    right, bottom = x + width, y + height
+    padding = 0.02
+    center_y = y + height / 2
+    subtitle_band = (center_y <= 1 / 3 or center_y >= 2 / 3) and (
+        (width >= 2 * height and x <= 0.5 <= right)
+        or (width >= 0.2 and height <= 0.08)
+    )
+    return (0 if subtitle_band else max(0, x - padding), max(0, y - padding),
+            1 if subtitle_band else min(1, right + padding), min(1, bottom + padding))
+
+
+def prepare_reference_clip(film: Path, row: dict, destination: Path, *, config: dict | None = None) -> Path:
+    config = motion_config(film) if config is None else config
+    size = config["h3_size"]
+    width, height = size["width"], size["height"]
     source, duration = source_info(film)
     start, end = shot_interval(row, duration)
     speed, length = motion_timing(row, end - start)
     regions = load_source_regions(film)
-    boxes = list(regions["text_regions"])
-    if motion_config(film)["source_product_blur"] == "box":
-        boxes.extend(regions["product_regions"])
+    boxes = regions["product_regions"] if config["source_product_blur"] == "box" else []
     filters = []
     current = "[0:v]"
     for i, item in enumerate(r for r in boxes if overlap(start, end, r)):
@@ -209,10 +363,20 @@ def prepare_reference_clip(film: Path, row: dict, destination: Path) -> Path:
             f"enable='gte(t,{t0:.6f})*lt(t,{t1:.6f})'[v{i}]",
         ])
         current = f"[v{i}]"
+    for i, item in enumerate(r for r in regions["text_regions"] if overlap(start, end, r)):
+        left, top, right, bottom = text_mask_bounds(item["box"])
+        t0 = max(start, item["t0"] - TEXT_MASK_TIME_PADDING) - start
+        t1 = min(end, item["t1"] + TEXT_MASK_TIME_PADDING) - start
+        x, y = f"floor(iw*{left:.9f})", f"floor(ih*{top:.9f})"
+        filters.append(
+            f"{current}drawbox=x={x}:y={y}:w=ceil(iw*{right:.9f})-{x}:h=ceil(ih*{bottom:.9f})-{y}:"
+            f"color=black:t=fill:enable='gte(t,{t0:.6f})*lt(t,{t1:.6f})'[text{i}]"
+        )
+        current = f"[text{i}]"
     filters.append(
         f"{current}trim=duration={end - start:.9f},setpts=(PTS-STARTPTS)/{speed},"
-        f"scale={VIDEO_WIDTH}:{VIDEO_HEIGHT}:force_original_aspect_ratio=increase,"
-        f"crop={VIDEO_WIDTH}:{VIDEO_HEIGHT},setsar=1,fps={FPS}[out]"
+        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height},setsar=1,fps={FPS}[out]"
     )
     destination.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(

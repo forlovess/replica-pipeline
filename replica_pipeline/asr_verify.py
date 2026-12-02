@@ -1,37 +1,99 @@
 """Ordered spoken-text verification and hash-bound shot evidence."""
 from __future__ import annotations
 
+import atexit
 import json
+import math
+import os
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
+import time
 import unicodedata
 from decimal import Decimal
-from difflib import SequenceMatcher
+from functools import lru_cache
+from itertools import groupby
 from pathlib import Path
 
+from pypinyin import Style, pinyin
+
 try:
+    from . import review_policy
     from .script_lint import DIALOGUE_RE, SHOT_RE, compile_shot_text, read_strict_json
-    from .video_qa import file_sha256
+    from .video_qa import audio_db_bins, file_sha256, has_audio_stream
 except ImportError:
+    import review_policy
     from script_lint import DIALOGUE_RE, SHOT_RE, compile_shot_text, read_strict_json
-    from video_qa import file_sha256
+    from video_qa import audio_db_bins, file_sha256, has_audio_stream
+
+
+class ASRToolError(ValueError):
+    pass
 
 
 def transcript_text(data: dict) -> str:
+    def words(items):
+        return " ".join(item.get("word") or item.get("text") or "" for item in items if isinstance(item, dict))
+
+    if "passages" in data:
+        passages = data["passages"]
+        if not isinstance(passages, list) or not all(isinstance(row, dict) for row in passages):
+            raise ValueError("ASR: expected passages array of objects")
+        parts = []
+        for passage in passages:
+            text = passage.get("text")
+            if text is not None and not isinstance(text, str):
+                raise ValueError("ASR: expected passage text to be a string")
+            part = (text or "").strip() or words(passage.get("words") or []).strip()
+            if part:
+                parts.append(part)
+        if parts:
+            return " ".join(parts)
+        if passages:
+            raise ValueError("ASR: nonempty passages contain no readable text or words")
+
     segments = data.get("segments") or []
     if not isinstance(segments, list) or not all(isinstance(row, dict) for row in segments):
         raise ValueError("ASR: expected segments array")
-    def words(items):
-        return " ".join(item.get("word") or item.get("text") or "" for item in items if isinstance(item, dict))
     return (" ".join(row.get("text") or words(row.get("words") or []) for row in segments).strip()
             or data.get("text") or words(data.get("word_segments") or data.get("words") or []))
+
+
+def _read_transcript(path: Path, shot: str, *, video_sha: str | None = None) -> str:
+    try:
+        data = read_strict_json(path)
+        if video_sha is not None and data.get("video_sha256", video_sha) != video_sha:
+            raise ValueError("ASR belongs to a previous video")
+        recognized = transcript_text(data)
+        if not isinstance(recognized, str):
+            raise ValueError("ASR: expected transcript text to be a string")
+        return recognized
+    except (TypeError, ValueError) as exc:
+        raise ASRToolError(f"{shot}: invalid ASR transcript {path}: {exc}") from exc
 
 
 DIGITS = dict(zip("零一二三四五六七八九〇两", (*range(10), 0, 2)))
 UNITS = {"十": 10, "百": 100, "千": 1000, "万": 10000, "亿": 100000000}
 NUMBER = r"\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万亿]+(?:点[零〇一二两三四五六七八九]+)?"
-TOKEN_RE = re.compile(rf"{NUMBER}|没有|不能|不用|不是|不会|[\u3400-\u9fff]|[a-z]+(?:'[a-z]+)?")
+CJK = r"[\u3007\u3400-\u9fff\uf900-\ufaff\U00020000-\U0002ee5f\U0002f800-\U0002fa1f\U00030000-\U000323af]"
+TOKEN_RE = re.compile(rf"{NUMBER}|{CJK}|[a-z]+(?:'[a-z]+)?")
+GLYPH_RE = re.compile(rf"{CJK}|[a-z]|\d")
+CRITICAL = re.compile(r"#.*|不|没|未|别|无|非|no|not|never|without|[a-z]+n't")
+TRADITIONAL_SPEECH_FOLD = str.maketrans({
+    "個": "个", "們": "们", "來": "来", "內": "内", "兩": "两", "關": "关", "別": "别", "剛": "刚",
+    "動": "动", "區": "区", "單": "单", "賣": "卖", "買": "买", "問": "问", "圖": "图", "圓": "圆",
+    "實": "实", "對": "对", "層": "层", "帶": "带", "廣": "广", "庫": "库", "張": "张", "從": "从",
+    "總": "总", "愛": "爱", "應": "应", "換": "换", "時": "时", "會": "会", "樣": "样", "樂": "乐",
+    "歡": "欢", "沒": "没", "滿": "满", "無": "无", "點": "点", "現": "现", "產": "产", "當": "当",
+    "發": "发", "簡": "简", "紙": "纸", "線": "线", "細": "细", "給": "给", "經": "经", "節": "节",
+    "緊": "紧", "聽": "听", "萬": "万", "億": "亿", "號": "号", "裡": "里", "裏": "里", "裝": "装",
+    "褲": "裤", "見": "见", "觀": "观", "說": "说", "話": "话", "請": "请", "識": "识", "認": "认",
+    "試": "试", "讓": "让", "賺": "赚", "這": "这", "過": "过", "運": "运", "還": "还", "選": "选",
+    "鍋": "锅", "鏈": "链", "長": "长", "門": "门", "開": "开", "間": "间", "隻": "只", "雙": "双",
+    "顆": "颗", "顏": "颜", "預": "预", "風": "风", "體": "体", "麼": "么", "輕": "轻", "轉": "转",
+})
 
 
 def _number(value: str) -> str:
@@ -60,66 +122,143 @@ def _number(value: str) -> str:
 
 
 def timed_tokens(text: str) -> list[tuple[str, int, int]]:
-    normalized = "".join(unicodedata.normalize("NFKC", char).casefold() for char in text)
-    indices = [idx for idx, char in enumerate(text) for _ in unicodedata.normalize("NFKC", char).casefold()]
-    normalized = re.sub(r"(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])", lambda match: "\0" * len(match[0]), normalized)
+    chars = [unicodedata.normalize("NFKC", char).casefold() for char in text]
+    normalized = "".join(chars)
+    indices = [idx for idx, char in enumerate(chars) for _ in char]
+    normalized = re.sub(rf"(?<={CJK})\s+(?={CJK})", lambda match: "\0" * len(match[0]), normalized)
     kept = [idx for idx, char in enumerate(normalized) if char != "\0"]
     normalized = "".join(normalized[idx] for idx in kept)
-    return [("#" + _number(match[0]) if re.fullmatch(NUMBER, match[0]) else match[0],
-             indices[kept[match.start()]], indices[kept[match.end() - 1]] + 1) for match in TOKEN_RE.finditer(normalized)]
+    folded = normalized.translate(TRADITIONAL_SPEECH_FOLD)
+    return [("#" + _number(match[0]) if re.fullmatch(NUMBER, match[0]) else normalized[match.start():match.end()],
+             indices[kept[match.start()]], indices[kept[match.end() - 1]] + 1) for match in TOKEN_RE.finditer(folded)]
 
 
 def _tokens(text: str) -> list[str]:
     return [token for token, _, _ in timed_tokens(text)]
 
 
-def _distance(expected: list, recognized: list) -> int:
+@lru_cache(maxsize=4096)
+def _readings(token: str) -> frozenset[str]:
+    if not re.fullmatch(CJK, token):
+        return frozenset()
+    return frozenset(reading for group in pinyin(token, style=Style.NORMAL, heteronym=True, errors="ignore")
+                     for reading in group)
+
+
+def _same_token(left: str, right: str) -> bool:
+    return left == right or not _readings(left).isdisjoint(_readings(right))
+
+
+def _contextual_syllables(tokens: list[str]) -> list[str]:
+    syllables = []
+    for chinese, group in groupby(tokens, key=lambda token: bool(re.fullmatch(CJK, token))):
+        if chinese:
+            readings = pinyin("".join(group), style=Style.NORMAL, heteronym=False, errors=list)
+            syllables.extend(reading[0] for reading in readings)
+        else:
+            syllables.extend(group)
+    return syllables
+
+
+def contains_spoken_phrase(text: str, phrase: str, *, contextual: bool = False) -> bool:
+    tokens, expected = _tokens(text), _tokens(phrase)
+    if contextual:
+        tokens, expected = _contextual_syllables(tokens), _contextual_syllables(expected)
+        return bool(expected) and any(tokens[i:i + len(expected)] == expected
+                                      for i in range(len(tokens) - len(expected) + 1))
+    return bool(expected) and any(
+        all(_same_token(left, right) for left, right in zip(tokens[i:i + len(expected)], expected))
+        for i in range(len(tokens) - len(expected) + 1)
+    )
+
+
+def align_tokens(left: list[str], right: list[str]) -> list[tuple[int, int]]:
+    # Prefer exact glyphs when two ordered alignments match the same number of tokens.
+    weight = min(len(left), len(right)) + 1
+    scores = [[0] * (len(right) + 1) for _ in range(len(left) + 1)]
+    for i in range(len(left) - 1, -1, -1):
+        for j in range(len(right) - 1, -1, -1):
+            best = max(scores[i + 1][j], scores[i][j + 1])
+            if _same_token(left[i], right[j]):
+                best = max(best, scores[i + 1][j + 1] + weight + (left[i] == right[j]))
+            scores[i][j] = best
+    matches = []
+    i = j = 0
+    while i < len(left) and j < len(right):
+        if _same_token(left[i], right[j]) and scores[i][j] == scores[i + 1][j + 1] + weight + (left[i] == right[j]):
+            matches.append((i, j))
+            i += 1
+            j += 1
+        elif scores[i][j] == scores[i + 1][j]:
+            i += 1
+        else:
+            j += 1
+    return matches
+
+
+def _distance(expected: list, recognized: list, *, equals=str.__eq__) -> int:
     previous = list(range(len(recognized) + 1))
     for index, token in enumerate(expected, 1):
         current = [index]
         for pos, other in enumerate(recognized, 1):
-            current.append(min(previous[pos] + 1, current[-1] + 1, previous[pos - 1] + (token != other)))
+            current.append(min(previous[pos] + 1, current[-1] + 1, previous[pos - 1] + (not equals(token, other))))
         previous = current
     return previous[-1]
 
 
-def compare_meaning(expected: str, recognized: str, *, min_coverage: float = 0.80, max_cer: float = 0.35) -> dict:
-    left, right = _tokens(expected), _tokens(recognized)
-    edits = SequenceMatcher(None, left, right, autojunk=False)
-    coverage = sum(match.size for match in edits.get_matching_blocks()) / len(left) if left else float(not right)
-    cer = _distance(left, right) / max(1, len(left))
+def compare_meaning(expected: str, recognized: str, *, min_coverage: float = 0.80, max_cer: float = 0.35,
+                    strict_additions: bool = False) -> dict:
+    spoken, heard = expected, recognized
+    if strict_additions:
+        # 哪儿 is one syllable. ASR may write its same interrogative reading as 哪.
+        spoken, heard = (re.sub(r"哪\s*[儿兒]", "哪", text) for text in (expected, recognized))
+    left, right = _tokens(spoken), _tokens(heard)
+    matches = align_tokens(left, right)
+    coverage = len(matches) / len(left) if left else float(not right)
+    cer = _distance(left, right, equals=_same_token) / max(1, len(left))
+    glyphs, heard_glyphs = (GLYPH_RE.findall(unicodedata.normalize("NFKC", text).casefold())
+                           for text in (expected, recognized))
+    glyph_cer = _distance(glyphs, heard_glyphs) / max(1, len(glyphs))
+    homophones = list(dict.fromkeys(f"{left[i]}→{right[j]}" for i, j in matches if left[i] != right[j]))
     issues = []
     if coverage < min_coverage:
         issues.append("low ordered speech coverage")
     if cer > max_cer:
         issues.append("excessive speech edit distance")
-    critical = re.compile(r"#.*|没有|不能|不用|不是|不会|不|没|未|别|无|no|not|never|without|[a-z]+n't")
-    if [token for token in left if critical.fullmatch(token)] != [token for token in right if critical.fullmatch(token)]:
+    unmatched = [token for tokens, paired in ((left, {i for i, _ in matches}), (right, {j for _, j in matches}))
+                 for pos, token in enumerate(tokens) if pos not in paired]
+    if any(CRITICAL.fullmatch(token.translate(TRADITIONAL_SPEECH_FOLD)) for token in unmatched):
         issues.append("number or negation changed")
     removed, inserted = set(), set()
-    for operation, start, end, other_start, other_end in edits.get_opcodes():
-        if operation == "replace":
-            issues.append(f"changed words: {' '.join(left[start:end])} → {' '.join(right[other_start:other_end])}")
-        elif operation == "delete" and end - start >= 2:
-            issues.append(f"omitted phrase: {' '.join(left[start:end])}")
-        if operation == "delete":
-            removed.update(left[start:end])
-        if operation == "insert":
-            inserted.update(right[other_start:other_end])
-    if removed & inserted:
+    start = other_start = 0
+    for end, other_end in [*matches, (len(left), len(right))]:
+        missing, extra = left[start:end], right[other_start:other_end]
+        if missing and extra:
+            issues.append(f"changed words: {' '.join(missing)} → {' '.join(extra)}")
+        elif missing:
+            if len(missing) >= 2:
+                issues.append(f"omitted phrase: {' '.join(missing)}")
+            removed.update(missing)
+        else:
+            if left and strict_additions and extra:
+                issues.append(f"added spoken words: {' '.join(extra)}")
+            inserted.update(extra)
+        start, other_start = end + 1, other_end + 1
+    if any(_same_token(token, other) for token in removed for other in inserted):
         issues.append("spoken words reordered")
-    for clause in re.split(r"[，。！？；,.!?;]", expected):
+    for clause in re.split(r"[，。！？；,!?;]|(?<!\d)\.|\.(?!\d)", spoken):
         tokens = _tokens(clause)
-        if len(tokens) >= 2 and not any(right[pos:pos + len(tokens)] == tokens for pos in range(len(right))):
-            ratio = SequenceMatcher(None, tokens, right, autojunk=False)
-            if sum(match.size for match in ratio.get_matching_blocks()) < len(tokens) * min_coverage:
+        if len(tokens) >= 2 and not any(all(_same_token(token, other) for token, other in zip(tokens, right[pos:pos + len(tokens)]))
+                                       for pos in range(len(right) - len(tokens) + 1)):
+            if len(align_tokens(tokens, right)) < len(tokens) * min_coverage:
                 issues.append(f"missing or altered clause: {clause.strip()}")
     if not left and right:
         issues.append("unexpected speech on silent shot")
-    return {"coverage": coverage, "cer": cer, "issues": issues, "verdict": "FAIL" if issues else "PASS"}
+    return {"coverage": coverage, "cer": cer, "glyph_cer": glyph_cer, "homophones_accepted": homophones,
+            "issues": issues, "verdict": "FAIL" if issues else "PASS"}
 
 
-def _inputs(film: Path, shot: str) -> tuple[Path, Path, str]:
+def _inputs(film: Path, shot: str) -> tuple[Path, Path, str, bool]:
     if not SHOT_RE.fullmatch(shot):
         raise ValueError(f"invalid shot ID: {shot}")
     prompt = film / "prompts" / f"{shot}.txt"
@@ -128,17 +267,170 @@ def _inputs(film: Path, shot: str) -> tuple[Path, Path, str]:
         row = next((row for row in read_strict_json(plan)["shots"] if row["id"] == shot), {})
         if any(key in row for key in ("vo", "spoken", "silent", "audio_owner")):
             raw = row.get("spoken") or row.get("vo") or ""
-            return film / "shots" / f"{shot}.mp4", plan, compile_shot_text(raw)["spoken"]
+            return film / "shots" / f"{shot}.mp4", plan, compile_shot_text(raw)["spoken"], "beat" in row
     raw = prompt.read_text()
     expected = compile_shot_text(raw)["spoken"] if DIALOGUE_RE.search(raw) else ""
-    return film / "shots" / f"{shot}.mp4", prompt, expected
+    return film / "shots" / f"{shot}.mp4", prompt, expected, False
 
 
-def verify_shot_meaning(film: Path, shot: str, *, asr_path=None, language="zh", min_coverage=0.80, max_cer=0.35) -> dict:
+def _is_hypit_project(directory: Path) -> bool:
+    try:
+        config = read_strict_json(directory / "package.json").get("hypit")
+    except ValueError:
+        return False
+    return isinstance(config, dict) and config.get("project") is True
+
+
+def _hypit_project(film: Path, shot: str) -> Path:
+    configured = os.environ.get("REPLICA_HYPIT_PROJECT")
+    if configured:
+        try:
+            project = Path(configured).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ASRToolError(f"{shot}: invalid REPLICA_HYPIT_PROJECT {configured!r}: {exc}") from exc
+        if not _is_hypit_project(project):
+            raise ASRToolError(f"{shot}: REPLICA_HYPIT_PROJECT={configured!r} is not a Hypit project; "
+                               "expected package.json with hypit.project set to true")
+        return project
+    for start in (film, Path.cwd()):
+        for directory in (start, *start.parents):
+            if _is_hypit_project(directory):
+                return directory
+    raise ASRToolError(f"{shot}: No Hypit project found for ASR; set REPLICA_HYPIT_PROJECT "
+                       "to a directory with package.json and hypit.project set to true, or supply --asr-path")
+
+
+def _transcribe(film: Path, shot: str, video: Path, asr: Path, language: str) -> None:
+    hypit = shutil.which("hypit")
+    if not hypit:
+        raise ASRToolError(f"{shot}: hypit executable not found on PATH; install hypit or supply --asr-path")
+    project = _hypit_project(film, shot)
+    asr.parent.mkdir(parents=True, exist_ok=True)
+    temporary = asr.with_suffix(".transcribing.json")
+    try:
+        for attempt in range(5):
+            try:
+                subprocess.run([hypit, "transcribe", str(video), "--project", str(project),
+                                "--language", language, "--to", str(temporary)],
+                               check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, timeout=600)
+            except subprocess.CalledProcessError as exc:
+                detail = (exc.stdout or exc.stderr or "").strip() or f"exit code {exc.returncode}"
+                if attempt < 4 and "HTTP 503" in detail and re.search(r'"code"\s*:\s*"BUSY"', detail):
+                    time.sleep(3 * (attempt + 1))
+                    continue
+                raise ASRToolError(f"{shot}: hypit transcribe failed for project {project}: {detail}") from exc
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise ASRToolError(f"{shot}: could not run hypit: {exc}") from exc
+            break
+        _read_transcript(temporary, shot)
+        temporary.replace(asr)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+@lru_cache(maxsize=1)
+def _sound_classifier() -> Path:
+    swiftc = shutil.which("swiftc") if sys.platform == "darwin" else None
+    if swiftc is None:
+        raise ASRToolError("Silent-shot audio with signal requires local macOS SoundAnalysis and Swift")
+    directory = tempfile.TemporaryDirectory(prefix="replica-speech-tool-")
+    work = Path(directory.name)
+    executable = work / "sound-classifier"
+    source = Path(__file__).with_name("speech_presence.swift")
+    try:
+        subprocess.run([swiftc, "-module-cache-path", str(work / "modules"), str(source), "-o", str(executable)],
+                       check=True, capture_output=True, timeout=90)
+    except (OSError, subprocess.SubprocessError) as exc:
+        directory.cleanup()
+        raise ASRToolError(f"Could not build local silent-shot classifier: {exc}") from exc
+    atexit.register(directory.cleanup)
+    return executable
+
+
+@lru_cache(maxsize=32)
+def speech_activity(video: Path, video_sha: str) -> dict:
+    if not has_audio_stream(video):
+        return {"method": "no_audio", "peak_50ms_rms_dbfs": None, "mean_rms_dbfs": None, "windows": []}
+    levels = audio_db_bins(video)
+    if not levels:
+        raise ASRToolError("Silent-shot audio could not be measured")
+    peak = max(levels)
+    mean = 10 * math.log10(sum(10 ** (db / 10) for db in levels) / len(levels))
+    evidence = {"peak_50ms_rms_dbfs": round(peak, 3), "mean_rms_dbfs": round(mean, 3), "windows": []}
+    if peak < -62:
+        return {**evidence, "method": "below_noise_floor"}
+    executable = _sound_classifier()
+    try:
+        with tempfile.TemporaryDirectory(prefix="replica-speech-") as directory:
+            work = Path(directory)
+            wav = work / "audio.wav"
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(video),
+                            "-vn", "-af", "apad=pad_dur=1.5,apad=whole_dur=3.1", "-ac", "1", "-c:a", "pcm_s16le", str(wav)],
+                           check=True, capture_output=True, timeout=30)
+            result = subprocess.run([str(executable), str(wav)], check=True, capture_output=True, timeout=30)
+            windows = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise ASRToolError(f"Local silent-shot audio classification failed: {exc}") from exc
+    keys = ("start", "duration", "speech", "whispering", "singing", "shout", "music")
+    if (not isinstance(windows, list) or not windows
+            or any(not isinstance(row, dict) or any(type(row.get(k)) not in (int, float)
+                       or not math.isfinite(row[k]) for k in keys)
+                   or not all(0 <= row[k] <= 1 for k in keys[2:]) for row in windows)
+            or windows[0]["start"] > .05
+            or max(row["start"] + row["duration"] for row in windows) < len(levels) * .05 - .05):
+        raise ASRToolError("Local silent-shot audio classification did not cover the take")
+    return {**evidence, "method": "soundanalysis_v1",
+            "windows": [{key: round(row[key], 5) for key in keys} for row in windows]}
+
+
+def _meaning_comparison(expected: str, recognized: str, asr: Path, video: Path, video_sha: str,
+                        *, language: str = "zh", min_coverage: float = .80, max_cer: float = .35,
+                        strict_additions: bool = False) -> dict:
+    if expected:
+        result = compare_meaning(expected, recognized, min_coverage=min_coverage, max_cer=max_cer,
+                                 strict_additions=strict_additions)
+        decision = review_policy.evaluate([], [review_policy.issue("asr_meaning", reason,
+                                                                   "Say the planned line clearly.")
+                                                for reason in result["issues"]])
+        return {**result, **decision, "issues": [item["evidence"] for item in decision["blocking_issues"]]}
+    data = read_strict_json(asr)
+    words = [word for part in data.get("passages") or data.get("segments") or [data]
+             for word in part.get("word_segments") or part.get("words") or [] if isinstance(word, dict)]
+    scores = [score for word in words
+              if type(score := word.get("score", word.get("probability"))) in (int, float) and 0 <= score <= 1]
+    confidence = sum(scores) / len(scores) if scores else None
+    compact = "".join(char for char in recognized.casefold() if char.isalnum())
+    known = compact in {"andseeyouinthenextvideo", "seeyouinthenextvideo", "thanksforwatching",
+                        "谢谢观看", "謝謝觀看", "字幕by索兰娅", "字幕by索蘭婭"}
+    audio = speech_activity(video, video_sha)
+    windows = audio["windows"]
+    speech = max((max(row["speech"], row["whispering"], row["shout"]) for row in windows), default=0)
+    voice = max((row["singing"] for row in windows), default=0)
+    heard = review_policy.silent_speech(recognized, language, speech, confidence)
+    computed = [review_policy.issue("unexpected_speech", "unexpected speech on silent shot",
+                                    "Use ambient sound only.")] if heard else []
+    decision = review_policy.evaluate([], computed)
+    result = {**compare_meaning("", ""), **decision,
+              "issues": [item["evidence"] for item in decision["blocking_issues"]]}
+    result["speech_evidence"] = {**audio, "speech_confidence": speech, "singing_confidence": voice,
+                                 "asr_mean_word_confidence": round(confidence, 4) if scores else None,
+                                 "asr_scored_words": len(scores), "known_hallucination": known,
+                                 "expected_language": language, "thresholds": review_policy.load_policy()["silent"],
+                                 "speech_detected": heard}
+    return result
+
+
+def verify_shot_meaning(film: Path, shot: str, *, asr_path=None, language="zh", min_coverage=0.80, max_cer=0.35,
+                        candidate_video: Path | None = None) -> dict:
     film = Path(film).resolve()
     if not 0 < min_coverage <= 1 or not 0 <= max_cer <= 1:
         raise ValueError("invalid ASR verification thresholds")
-    video, prompt, expected = _inputs(film, shot)
+    video, prompt, expected, strict_additions = _inputs(film, shot)
+    if candidate_video is not None:
+        if asr_path is None:
+            raise ValueError(f"{shot}: candidate ASR path required")
+        video = candidate_video
     video_sha, prompt_sha = file_sha256(video), file_sha256(prompt)
     lock = film / "qa/H3-MEANING.json"
     data = read_strict_json(lock) if lock.is_file() else {"shots": {}}
@@ -147,29 +439,39 @@ def verify_shot_meaning(film: Path, shot: str, *, asr_path=None, language="zh", 
     if asr_path is not None and not asr.is_file() and not Path(asr_path).is_absolute():
         asr = film / Path(asr_path)
     stale = asr.is_file() and previous.get("video_sha256", video_sha) != video_sha and previous.get("asr_sha256") == file_sha256(asr)
-    if stale and asr_path is not None:
+    if stale and asr_path is not None and candidate_video is None:
         raise ValueError(f"{shot}: supplied ASR belongs to a previous video")
-    if (stale or not asr.is_file()) and asr_path is None:
-        if not shutil.which("hypit"):
-            raise ValueError(f"{shot}: missing ASR; install hypit or supply --asr-path")
-        asr.parent.mkdir(parents=True, exist_ok=True)
-        temporary = asr.with_suffix(".transcribing.json")
-        try:
-            subprocess.run(["hypit", "transcribe", str(video), "--language", language, "--to", str(temporary)], check=True)
-            read_strict_json(temporary)
-            temporary.replace(asr)
-        finally:
-            temporary.unlink(missing_ok=True)
-    asr_sha = file_sha256(asr)
-    recognized = transcript_text(read_strict_json(asr))
+    if ((stale or not asr.is_file()) and asr_path is None) or (candidate_video is not None and not asr.is_file()):
+        _transcribe(film, shot, video, asr, language)
+    try:
+        asr_sha = file_sha256(asr)
+    except OSError as exc:
+        raise ASRToolError(f"{shot}: could not read ASR transcript {asr}: {exc}") from exc
+    recognized = _read_transcript(asr, shot, video_sha=video_sha)
+    comparison = _meaning_comparison(expected, recognized, asr, video, video_sha,
+                                     language=language, min_coverage=min_coverage, max_cer=max_cer,
+                                     strict_additions=strict_additions)
     if (file_sha256(video), file_sha256(prompt)) != (video_sha, prompt_sha):
         raise ValueError(f"{shot}: video or prompt changed during ASR verification")
     if file_sha256(asr) != asr_sha:
         raise ValueError(f"{shot}: ASR changed during verification")
     entry = {"video_sha256": video_sha, "prompt_sha256": prompt_sha, "asr_sha256": asr_sha,
              "asr_path": str(asr.relative_to(film)) if asr.is_relative_to(film) else str(asr),
-             "expected_spoken": expected, "recognized": recognized, "min_coverage": min_coverage, "max_cer": max_cer,
-             **compare_meaning(expected, recognized, min_coverage=min_coverage, max_cer=max_cer)}
+             "expected_spoken": expected, "recognized": recognized, "language": language,
+             "min_coverage": min_coverage, "max_cer": max_cer,
+             **comparison}
+    if candidate_video is None:
+        write_meaning(film, shot, entry)
+    return entry
+
+
+def write_meaning(film: Path, shot: str, entry: dict) -> None:
+    lock = film / "qa/H3-MEANING.json"
+    data = read_strict_json(lock) if lock.is_file() else {"shots": {}}
+    if "speech_evidence" in entry:
+        attempts = data.setdefault("silent_attempts", {}).setdefault(shot, {})
+        attempts[entry["video_sha256"]] = {key: entry[key] for key in ("verdict", "recognized", "speech_evidence",
+                                                                   "policy_version", "policy_sha256")}
     data["shots"][shot] = entry
     tmp = lock.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
@@ -177,12 +479,13 @@ def verify_shot_meaning(film: Path, shot: str, *, asr_path=None, language="zh", 
     report = ["# H3 Meaning", ""]
     for sid, row in sorted(data["shots"].items()):
         report.append(f"- {sid} {row['verdict']} — coverage {row['coverage']:.1%}, CER {row['cer']:.1%}"
+                      + (f", glyph CER {row['glyph_cer']:.1%}" if "glyph_cer" in row else "")
+                      + (" — accepted homophones " + ", ".join(row["homophones_accepted"]) if row.get("homophones_accepted") else "")
                       + (": " + "; ".join(row["issues"]) if row["issues"] else ""))
     lock.with_suffix(".md").write_text("\n".join(report) + "\n")
-    return entry
 
 
-def validate_meaning_lock_data(film: Path, shots: list) -> list[str]:
+def validate_meaning_lock_data(film: Path, shots: list, *, language: str = "zh") -> list[str]:
     film = Path(film)
     try:
         rows = read_strict_json(film / "qa/H3-MEANING.json")["shots"]
@@ -193,17 +496,24 @@ def validate_meaning_lock_data(film: Path, shots: list) -> list[str]:
         sid = shot if isinstance(shot, str) else shot["id"]
         try:
             row = rows[sid]
-            video, prompt, expected = _inputs(film, sid)
+            video, prompt, expected, strict_additions = _inputs(film, sid)
             asr = film / row["asr_path"]
             if row["verdict"] != "PASS" or row.get("issues") != []:
                 raise ValueError("meaning PASS required")
             if row["expected_spoken"] != expected or any(row.get(key) != file_sha256(path) for key, path in
                     (("video_sha256", video), ("prompt_sha256", prompt), ("asr_sha256", asr))):
                 raise ValueError("meaning evidence stale (video, prompt or ASR changed)")
-            recognized = transcript_text(read_strict_json(asr))
-            comparison = compare_meaning(expected, recognized)
-            if row.get("recognized") != recognized or comparison["verdict"] != "PASS" or any(row.get(key) != comparison[key] for key in ("cer", "coverage")):
+            recognized = _read_transcript(asr, sid, video_sha=row["video_sha256"])
+            comparison = _meaning_comparison(expected, recognized, asr, video, row["video_sha256"],
+                                             language=language, strict_additions=strict_additions)
+            if any(row.get(key) != comparison[key] for key in ("policy_version", "policy_sha256", "blocking_issues",
+                                                               "minor_issues", "unknown_checks")):
+                raise ValueError("meaning policy evidence stale; rerun ASR verification")
+            if not expected and row.get("speech_evidence") != comparison["speech_evidence"]:
+                raise ValueError("silent-shot acoustic evidence changed or missing; rerun ASR verification")
+            metrics = ("cer", "coverage", *(key for key in ("glyph_cer", "homophones_accepted") if key in row))
+            if row.get("recognized") != recognized or comparison["verdict"] != "PASS" or any(row.get(key) != comparison[key] for key in metrics):
                 raise ValueError("meaning PASS does not match current ASR")
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             errors.append(f"{sid}: {exc}")
     return errors

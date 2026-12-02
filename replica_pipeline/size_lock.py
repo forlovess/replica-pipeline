@@ -28,7 +28,8 @@ VALID_SOURCES = {SOURCE_USER, SOURCE_FRAME}
 
 # Structured evidence required when source=user_spec (stops paper PASS).
 VALID_MODES = {"worn", "handheld", "open", "detail", "other"}
-VALID_VS_SOURCE = {"smaller", "n/a", "na", "not_applicable"}
+VALID_VS_SOURCE = {"smaller", "same", "larger", "n/a"}
+SOURCE_SIZE_RELATIONS = {"larger", "similar", "smaller", "unknown"}
 VALID_VS_SPEC = {"match"}
 SIZE_DIAGRAM_NEEDLES = (
     "front-with-size",
@@ -149,6 +150,22 @@ def _normalize_vs_source(raw: Any) -> str:
     return s
 
 
+def source_occupancy_error(occupancy: str, relative: str | None) -> str | None:
+    occupancy = _normalize_vs_source(occupancy)
+    allowed = {
+        None: {"smaller", "n/a"},
+        "larger": {"smaller"},
+        "similar": {"smaller", "same", "n/a"},
+        "smaller": {"larger", "same", "n/a"},
+        "unknown": VALID_VS_SOURCE,
+    }
+    if relative is not None and (not isinstance(relative, str) or relative not in SOURCE_SIZE_RELATIONS):
+        return f"invalid source_size_relative={relative!r}"
+    if occupancy not in allowed[relative]:
+        return f"vs_source_occupancy={occupancy!r} requires one of {sorted(allowed[relative])} for source size {relative or 'unspecified'}"
+    return None
+
+
 def _file_sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -207,46 +224,32 @@ def validate_shot_size_evidence(
             f"(got {mode!r})"
         )
 
-    vs_spec = str(entry.get("vs_user_spec") or entry.get("vs_spec") or "").strip().lower()
-    if vs_spec not in VALID_VS_SPEC:
-        errs.append(
-            f"SIZE-LOCK.json: {sid} vs_user_spec must be 'match' "
-            f"(got {vs_spec!r}) — confirm still follows physical_cm / worn_rule"
-        )
+    if entry.get("review_measurement") != "numeric":
+        vs_spec = str(entry.get("vs_user_spec") or entry.get("vs_spec") or "").strip().lower()
+        if vs_spec not in VALID_VS_SPEC:
+            errs.append(
+                f"SIZE-LOCK.json: {sid} vs_user_spec must be 'match' "
+                f"(got {vs_spec!r}) — confirm still follows physical_cm / worn_rule"
+            )
 
-    vs_src = _normalize_vs_source(
-        entry.get("vs_source_occupancy") or entry.get("vs_source")
-    )
-    if not vs_src:
-        errs.append(
-            f"SIZE-LOCK.json: {sid} missing vs_source_occupancy "
-            "('smaller' when source product was larger; 'n/a' if no source product scale)"
-        )
-    elif vs_src in {"same", "larger", "equal", "bigger"}:
-        errs.append(
-            f"SIZE-LOCK.json: {sid} vs_source_occupancy={vs_src!r} forbidden under "
-            "user_spec — must not inherit source product bbox / travel-bag occupancy "
-            "(use 'smaller' or 'n/a')"
-        )
-    elif vs_src not in VALID_VS_SOURCE:
-        errs.append(
-            f"SIZE-LOCK.json: {sid} vs_source_occupancy must be "
-            f"'smaller' or 'n/a' (got {vs_src!r})"
-        )
+        error = source_occupancy_error(
+            entry.get("vs_source_occupancy") or entry.get("vs_source"), entry.get("source_size_relative"))
+        if error:
+            errs.append(f"SIZE-LOCK.json: {sid} {error}")
 
-    blob = _refs_blob(data, entry)
-    if not _has_needle(blob, SIZE_DIAGRAM_NEEDLES):
-        errs.append(
-            f"SIZE-LOCK.json: {sid} refs_used must include size diagram "
-            "(e.g. front-with-size.jpg) when source=user_spec"
-        )
-    if mode == "worn" and not (
-        _has_needle(blob, WORN_REF_NEEDLES) or data.get("worn_scale_ref")
-    ):
-        errs.append(
-            f"SIZE-LOCK.json: {sid} mode=worn requires worn-scale-ref "
-            "(film worn_scale_ref or refs_used)"
-        )
+        blob = _refs_blob(data, entry)
+        if not _has_needle(blob, SIZE_DIAGRAM_NEEDLES):
+            errs.append(
+                f"SIZE-LOCK.json: {sid} refs_used must include size diagram "
+                "(e.g. front-with-size.jpg) when source=user_spec"
+            )
+        if mode == "worn" and not (
+            _has_needle(blob, WORN_REF_NEEDLES) or data.get("worn_scale_ref")
+        ):
+            errs.append(
+                f"SIZE-LOCK.json: {sid} mode=worn requires worn-scale-ref "
+                "(film worn_scale_ref or refs_used)"
+            )
 
     recorded_hash = entry.get("still_sha256")
     if film is not None and (recorded_hash or require_still_hash):
@@ -345,10 +348,12 @@ def apply_size_review(
     mode: str,
     vs_user_spec: str = "match",
     vs_source_occupancy: str = "smaller",
+    source_size_relative: str | None = None,
     refs_used: list[str] | None = None,
     note: str = "",
     status: str = "PASS",
     film: Path | None = None,
+    numeric: bool = False,
 ) -> dict:
     """Write structured evidence for one shot; returns updated SIZE-LOCK dict."""
     mode = mode.strip().lower()
@@ -358,22 +363,21 @@ def apply_size_review(
     if vs_spec not in VALID_VS_SPEC:
         raise ValueError("vs_user_spec must be 'match'")
     vs_src = _normalize_vs_source(vs_source_occupancy)
-    if vs_src in {"same", "larger", "equal", "bigger"}:
-        raise ValueError(
-            "vs_source_occupancy cannot be same/larger under size-review "
-            "(would inherit source product scale)"
-        )
-    if vs_src not in VALID_VS_SOURCE:
-        raise ValueError("vs_source_occupancy must be 'smaller' or 'n/a'")
+    if not numeric and (error := source_occupancy_error(vs_src, source_size_relative)):
+        raise ValueError(error)
 
     shots = dict(data.get("shots") or {})
     entry: dict[str, Any] = {
         "status": status.upper(),
         "mode": mode,
-        "vs_user_spec": vs_spec,
-        "vs_source_occupancy": vs_src,
         "refs_used": list(refs_used or []),
     }
+    if numeric:
+        entry["review_measurement"] = "numeric"
+    else:
+        entry.update(vs_user_spec=vs_spec, vs_source_occupancy=vs_src)
+    if source_size_relative is not None:
+        entry["source_size_relative"] = source_size_relative
     if film is not None:
         still = Path(film) / "first-frames" / "h3" / f"{shot}-first.jpg"
         if still.is_file():

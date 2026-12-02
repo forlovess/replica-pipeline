@@ -7,9 +7,11 @@ import re
 from pathlib import Path
 
 try:
+    from .action_adaptations import adaptation_report
     from .script_lint import compile_shot_text, read_strict_json, speech_chars, vo_remake_text
     from .video_qa import file_sha256
 except ImportError:
+    from action_adaptations import adaptation_report
     from script_lint import compile_shot_text, read_strict_json, speech_chars, vo_remake_text
     from video_qa import file_sha256
 
@@ -48,7 +50,8 @@ def _film_evidence(film: Path) -> dict:
     bgm = film / bgm_ref if bgm_ref else next((path for folder in (qa, film) for path in sorted(folder.glob("bgm.*"))
                                                               if path.is_file() and path.suffix.lower() in {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus"}), None)
     return {"bgm": file_sha256(bgm) if bgm and bgm.is_file() else None,
-            "canon_still": file_sha256(canon) if canon else None, "vo": spoken, "hook": hook}
+            "canon_still": file_sha256(canon) if canon else None, "vo": spoken, "hook": hook,
+            "action_adaptations": adaptation_report(shots)}
 
 
 def audit_matrix(batch_dirs, *, out_dir=None, policy_path=None) -> dict:
@@ -79,12 +82,21 @@ def audit_matrix(batch_dirs, *, out_dir=None, policy_path=None) -> dict:
             score = _similarity(first[kind], second[kind])
             if score >= threshold:
                 findings.append({"type": kind, "films": pair, "similarity": round(score, 4), "allowed": False})
-    result = {"ok": all(row["allowed"] for row in findings), "threshold": threshold, "films": list(map(str, films)), "findings": findings}
+    adaptations = {str(film): item["action_adaptations"] for film, item in evidence.items() if item["action_adaptations"]}
+    result = {"ok": all(row["allowed"] for row in findings), "threshold": threshold, "films": list(map(str, films)),
+              "findings": findings, "action_adaptations": adaptations}
     dest = Path(out_dir) if out_dir else roots[0]
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "MATRIX-AUDIT.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     report = ["# Matrix Audit", "", f"{'PASS' if result['ok'] else 'FAIL'} — {len(films)} films", ""]
     for row in findings:
         report.append(f"- {'Allowed' if row['allowed'] else 'High risk'}: {row['type']} — {' vs '.join(row['films'])} ({row.get('similarity', row.get('sha256'))})")
+    if adaptations:
+        report.extend(["", "## Declared action adaptations", ""])
+        for film, shots in adaptations.items():
+            for sid, items in shots.items():
+                for item in items:
+                    report.append(f"- {Path(film).name} {sid} ({item['t0']}–{item['t1']} s) "
+                                  f"{item['source_action']} → {item['replacement_action']} ({item['reason']})")
     (dest / "MATRIX-AUDIT.md").write_text("\n".join(report) + "\n")
     return result

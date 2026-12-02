@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "forlovess" }]
+dependencies = ["pypinyin>=0.55,<0.56"]
 
 [project.scripts]
 replica-pipeline = "replica_pipeline.pipeline:main"
@@ -16,3 +17,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["replica_pipeline*"]
+
+[tool.setuptools.package-data]
+replica_pipeline = ["speech_presence.swift", "review_policy.json"]

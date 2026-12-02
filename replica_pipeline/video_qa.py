@@ -14,12 +14,18 @@ import json
 import math
 import struct
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
 VISUAL_LOCK_NAME = "qa/H3-VISUAL-LOCK.json"
 CONTACT_DIR_NAME = "qa/h3-contact-sheets"
 FRAME_FRACTIONS = (0.10, 0.35, 0.65, 0.90)
+JPEG_FULL_RANGE = "scale=out_range=full,format=yuvj420p"
+
+
+class _EmptyJPEG(ValueError):
+    pass
 
 
 def file_sha256(path: Path) -> str:
@@ -28,6 +34,61 @@ def file_sha256(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _write_jpeg(destination: Path, args: list[str], *, quality: int = 3, context: str = "",
+               last_frame: bool = False) -> Path:
+    with tempfile.TemporaryDirectory(prefix=".jpeg-", dir=destination.parent) as directory:
+        temporary = Path(directory) / "frame.jpg"
+        frames = ["-fps_mode", "passthrough", "-update", "1"] if last_frame else ["-frames:v", "1"]
+        result = subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-abort_on", "empty_output", *args,
+             *frames, "-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-color_range", "pc",
+             "-q:v", str(quality), str(temporary)], capture_output=True, text=True, timeout=120,
+        )
+        if result.returncode or not temporary.is_file() or not temporary.stat().st_size:
+            detail = result.stderr.strip() or "no image was written"
+            error = _EmptyJPEG if (
+                (not temporary.is_file() or not temporary.stat().st_size) and any(text in detail for text in (
+                    "Output file is empty", "Nothing was written into output file", "no image was written"))
+            ) else ValueError
+            raise error(f"{context or destination}: FFmpeg JPEG extraction failed: {detail}")
+        temporary.replace(destination)
+    return destination
+
+
+def write_jpeg(destination: Path, args: list[str], *, quality: int = 3, context: str = "",
+               last_frame: bool = False) -> Path:
+    for attempt in range(3):
+        try:
+            return _write_jpeg(destination, args, quality=quality, context=context, last_frame=last_frame)
+        except _EmptyJPEG:
+            raise
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            if attempt == 2:
+                raise
+
+
+def extract_video_jpeg(source: Path, destination: Path, *, at: float | None = None, filters: str = "",
+                       quality: int = 3) -> Path:
+    seek = [] if at is None else ["-ss", f"{at:.6f}"]
+    vf = f"{filters},{JPEG_FULL_RANGE}" if filters else JPEG_FULL_RANGE
+    context = str(source) if at is None else f"{source} at {at:.3f}s"
+    args = ["-i", str(source), "-map", "0:v:0", "-vf", vf]
+    try:
+        return write_jpeg(destination, [*seek, *args], quality=quality, context=context)
+    except _EmptyJPEG:
+        if at is None or at <= 0 or not at <= ffprobe_duration(source) + .001:
+            raise
+        # Decode the tail after an empty seek, preserving the last actual video frame even with VFR or audio padding.
+        tail = max(0, at - 1)
+        try:
+            return write_jpeg(destination, ["-ss", f"{tail:.6f}", *args], quality=quality, context=context,
+                              last_frame=True)
+        except _EmptyJPEG:
+            if tail == 0:
+                raise
+            return write_jpeg(destination, args, quality=quality, context=context, last_frame=True)
 
 
 def ffprobe_duration(path: Path) -> float:
@@ -188,7 +249,10 @@ def extract_shot_contact_sheet(
     src = film / "shots" / f"{shot}.mp4"
     if not src.is_file():
         raise FileNotFoundError(f"missing shot video: {src}")
-    dur = max(0.2, ffprobe_duration(src))
+    dur = ffprobe_duration(src)
+    if not math.isfinite(dur) or dur <= 0:
+        raise ValueError(f"{src}: invalid video duration")
+    margin = min(0.05, dur / 2)
     out_dir = film / CONTACT_DIR_NAME
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{shot}.jpg"
@@ -196,45 +260,23 @@ def extract_shot_contact_sheet(
     tmp_frames: list[Path] = []
     try:
         for idx, frac in enumerate(fractions):
-            t = min(max(0.05, dur * frac), max(0.05, dur - 0.05))
+            t = min(max(margin, dur * frac), dur - margin)
             fp = out_dir / f".tmp_{shot}_{idx}.jpg"
-            subprocess.run(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-ss",
-                    f"{t:.3f}",
-                    "-i",
-                    str(src),
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    f"scale={scale_width}:-2",
-                    "-q:v",
-                    "3",
-                    str(fp),
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
+            extract_video_jpeg(src, fp, at=t, filters=f"scale={scale_width}:-2")
             tmp_frames.append(fp)
 
-        cmd = ["ffmpeg", "-y"]
+        cmd = []
         for fp in tmp_frames:
             cmd.extend(["-i", str(fp)])
         cmd.extend(
             [
                 "-filter_complex",
-                f"hstack=inputs={len(tmp_frames)}[out]",
+                f"hstack=inputs={len(tmp_frames)},{JPEG_FULL_RANGE}[out]",
                 "-map",
                 "[out]",
-                "-q:v",
-                "3",
-                str(out_path),
             ]
         )
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        write_jpeg(out_path, cmd)
     finally:
         for fp in tmp_frames:
             fp.unlink(missing_ok=True)
@@ -272,9 +314,9 @@ def inspect_film_shots(film: Path, shot_id: str | None = None) -> list[dict[str,
     return results
 
 
-def validate_visual_lock_data(data: dict, film: Path, shots: list, *, overrides: list | None = None) -> list[str]:
+def validate_visual_lock_data(data: dict, film: Path, shots: list) -> list[str]:
     try:
         from .shot_review import validate_visual_lock_data as validate
     except ImportError:
         from shot_review import validate_visual_lock_data as validate
-    return validate(data, film, shots, overrides=overrides)
+    return validate(data, film, shots)

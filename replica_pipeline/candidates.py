@@ -16,8 +16,10 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from .script_lint import read_strict_json
     from .video_qa import file_sha256
 except ImportError:
+    from script_lint import read_strict_json
     from video_qa import file_sha256
 
 CANDIDATES_NAME = "qa/CANDIDATES.json"
@@ -72,6 +74,20 @@ def _current_visual_status(film: Path, shot: str, video_sha: str | None) -> str:
     return str(entry.get("status") or "UNREVIEWED").upper()
 
 
+def cache_candidate_asr(film: Path, shot: str, video_sha: str, dest: Path) -> None:
+    if dest.is_file():
+        return
+    lock = film / "qa/H3-MEANING.json"
+    if not lock.is_file():
+        return
+    row = read_strict_json(lock)["shots"].get(shot, {})
+    if row.get("video_sha256") != video_sha:
+        return
+    asr = film / row["asr_path"]
+    if asr.is_file() and file_sha256(asr) == row.get("asr_sha256"):
+        shutil.copy2(asr, dest)
+
+
 def archive_current_shot(
     film: Path,
     shot: str,
@@ -106,10 +122,17 @@ def archive_current_shot(
         same_video = vid_sha and existing.get("video_sha256") == vid_sha and existing.get("task_id") == task_meta.get("task_id")
         same_failure = (issues and existing.get("issues") == issues and task_meta.get("generation")
                         and existing.get("generation") == task_meta["generation"]
+                        and existing.get("h3_size") == task_meta.get("h3_size")
                         and existing.get("task_id") == task_meta.get("task_id")
                         and (not vid_sha or same_video))
-        if same_failure or (same_video and not clear_active):
+        if same_failure or same_video:
+            if same_video and existing.get("video"):
+                cache_candidate_asr(film, shot, vid_sha, (film / existing["video"]).with_name("asr.json"))
             if clear_active:
+                if issues is not None:
+                    existing["issues"] = list(issues)
+                if "failure_categories" in task_meta:
+                    existing["failure_categories"] = task_meta["failure_categories"]
                 shot_rec["active"] = None
                 save_candidates(film, data)
                 vid.unlink(missing_ok=True)
@@ -145,11 +168,18 @@ def archive_current_shot(
         "note": note,
         "archived_at": _now(),
     }
+    if "failure_categories" in task_meta:
+        entry["failure_categories"] = task_meta["failure_categories"]
+    if "review_observations" in task_meta:
+        entry["review_observations"] = task_meta["review_observations"]
+    if "h3_size" in task_meta:
+        entry["h3_size"] = task_meta["h3_size"]
 
     if vid.is_file():
         dest_vid = dest_dir / f"{shot}.mp4"
         shutil.copy2(vid, dest_vid)
         entry["video"] = str(dest_vid.relative_to(film))
+        cache_candidate_asr(film, shot, vid_sha, dest_dir / "asr.json")
     if sheet.is_file():
         dest_sheet = dest_dir / "contact-sheet.jpg"
         shutil.copy2(sheet, dest_sheet)

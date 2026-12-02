@@ -20,9 +20,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from .video_qa import file_sha256
+    from .video_qa import JPEG_FULL_RANGE, extract_video_jpeg, file_sha256, write_jpeg
 except ImportError:
-    from video_qa import file_sha256
+    from video_qa import JPEG_FULL_RANGE, extract_video_jpeg, file_sha256, write_jpeg
 
 PRODUCT_LOCK_NAME = "qa/STILL-PRODUCT-LOCK.json"
 STILL_SHEET_NAME = "qa/still-contact-sheet.jpg"
@@ -243,30 +243,10 @@ def build_still_comparison_sheet(
             vf = (
                 f"[0:v]scale={cell_w}:{img_h}:force_original_aspect_ratio=decrease,"
                 f"pad={cell_w}:{img_h}:(ow-iw)/2:(oh-ih)/2:color={PAD_COLOR}[img];"
-                f"[img][1:v]vstack=inputs=2[out]"
+                f"[img][1:v]vstack=inputs=2,{JPEG_FULL_RANGE}[out]"
             )
-            subprocess.run(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-i",
-                    str(src),
-                    "-i",
-                    str(lbl),
-                    "-filter_complex",
-                    vf,
-                    "-map",
-                    "[out]",
-                    "-frames:v",
-                    "1",
-                    "-q:v",
-                    "3",
-                    str(cell),
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
+            write_jpeg(cell, ["-i", str(src), "-i", str(lbl), "-filter_complex_threads", "1",
+                              "-filter_complex", vf, "-map", "[out]"], context=str(src))
             cells.append(cell)
             row_i, col_i = divmod(idx, cols)
             manifest_cells.append(
@@ -285,22 +265,8 @@ def build_still_comparison_sheet(
         if rem != 0:
             for k in range(cols - rem):
                 blank = tmp_dir / f"blank_{k}.jpg"
-                subprocess.run(
-                    [
-                        "ffmpeg",
-                        "-y",
-                        "-f",
-                        "lavfi",
-                        "-i",
-                        f"color=c={PAD_COLOR}:s={cell_w}x{cell_h}:d=1",
-                        "-frames:v",
-                        "1",
-                        str(blank),
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=True,
-                )
+                write_jpeg(blank, ["-f", "lavfi", "-i", f"color=c={PAD_COLOR}:s={cell_w}x{cell_h}:d=1",
+                                   "-map", "0:v:0", "-vf", JPEG_FULL_RANGE])
                 cells.append(blank)
 
         for r_idx in range(0, len(cells), cols):
@@ -309,31 +275,25 @@ def build_still_comparison_sheet(
                 rows.append(chunk[0])
             else:
                 row_p = tmp_dir / f"row_{r_idx}.jpg"
-                cmd = ["ffmpeg", "-y"] + sum([["-i", str(c)] for c in chunk], []) + [
+                cmd = sum([["-i", str(c)] for c in chunk], []) + [
                     "-filter_complex",
-                    f"hstack=inputs={len(chunk)}[out]",
+                    f"hstack=inputs={len(chunk)},{JPEG_FULL_RANGE}[out]",
                     "-map",
                     "[out]",
-                    "-q:v",
-                    "3",
-                    str(row_p),
                 ]
-                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                write_jpeg(row_p, cmd)
                 rows.append(row_p)
 
         if len(rows) == 1:
             rows[0].replace(out_path)
         else:
-            cmd = ["ffmpeg", "-y"] + sum([["-i", str(r)] for r in rows], []) + [
+            cmd = sum([["-i", str(r)] for r in rows], []) + [
                 "-filter_complex",
-                f"vstack=inputs={len(rows)}[out]",
+                f"vstack=inputs={len(rows)},{JPEG_FULL_RANGE}[out]",
                 "-map",
                 "[out]",
-                "-q:v",
-                "3",
-                str(out_path),
             ]
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            write_jpeg(out_path, cmd)
     finally:
         for p in tmp_dir.glob("*"):
             p.unlink(missing_ok=True)
@@ -539,7 +499,9 @@ def validate_product_lock_data(data: dict[str, Any], film: Path, shots: list) ->
         if str(entry.get("status") or "").upper() != "PASS":
             errs.append(f"STILL-PRODUCT-LOCK.json: {sid} not PASS")
             continue
-        for flag in ("geometry_ok", "features_intact", "no_wrong_variant", "no_hallucinated_tags"):
+        flags = ("geometry_ok",) if "policy_sha256" in entry.get("evidence", {}) else (
+            "geometry_ok", "features_intact", "no_wrong_variant", "no_hallucinated_tags")
+        for flag in flags:
             if entry.get(flag) is not True:
                 errs.append(f"STILL-PRODUCT-LOCK.json: {sid} {flag} must be true")
         still = film / "first-frames" / "h3" / f"{sid}-first.jpg"
@@ -554,14 +516,7 @@ def validate_product_lock_data(data: dict[str, Any], film: Path, shots: list) ->
 
 
 def extract_review_frame(video: Path, at: float, destination: Path) -> Path:
-    subprocess.run(
-        ["ffmpeg", "-v", "error", "-y", "-ss", f"{at:.6f}", "-i", str(video),
-         "-frames:v", "1", "-q:v", "3", str(destination)],
-        check=True,
-    )
-    if not destination.is_file():
-        raise ValueError(f"{video.name}: missing frame at {at:.3f}s")
-    return destination
+    return extract_video_jpeg(video, destination, at=at)
 
 
 def build_review_sheet(
@@ -585,10 +540,7 @@ def build_review_sheet(
     if count > 1:
         filters.append("".join(f"[v{i}]" for i in range(count))
                        + f"xstack=inputs={count}:layout={'|'.join(layout)}:fill={PAD_COLOR}[out]")
-    subprocess.run(
-        ["ffmpeg", "-v", "error", "-y", "-filter_complex_threads", "1", *inputs, "-filter_complex",
-         ";".join(filters), "-map", "[out]" if count > 1 else "[v0]", "-frames:v", "1", "-q:v", "3",
-         str(destination)],
-        check=True,
-    )
-    return destination
+    filtered = "[out]" if count > 1 else "[v0]"
+    filters.append(f"{filtered}{JPEG_FULL_RANGE}[jpeg]")
+    return write_jpeg(destination, ["-filter_complex_threads", "1", *inputs, "-filter_complex",
+                                    ";".join(filters), "-map", "[jpeg]"])

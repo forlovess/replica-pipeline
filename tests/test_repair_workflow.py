@@ -2,6 +2,7 @@ import argparse
 import base64
 import contextlib
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -9,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from replica_pipeline import assemble_tools, h3_submit, pipeline, reference_clip, script_lint, shot_review, still_qa, video_qa, vlm_review
+from replica_pipeline import automation, asr_verify, assemble_tools, candidates, config, h3_submit, pipeline, reference_clip, review_gallery, script_lint, shot_review, still_qa, video_qa, vlm_review
 
 
 def write_json(path, value):
@@ -19,16 +20,18 @@ def write_json(path, value):
 
 def pair_response(count, *, good=True):
     return {
-        "action_match": [{"match": good or i != 2, "reason": "Hand position"} for i in range(count)],
+        "action_match": [{"aligned": good or i != 2, "earlier": False, "later": False, "reason": "Hand position"}
+                         for i in range(count)],
         "framing_match": True,
         "source_product_frames": [],
-        "source_text_frames": [],
+        "source_text_frames": [], "issues": [],
     }
 
 
 def product_response(count):
     return {
-        "identity_ok": [True] * count, "size_vs_spec": ["match"] * count,
+        "identity_ok": [True] * count, "issues": [],
+        "scale": [{"mode": "detail", "carry": "not_worn", "measurements": [], "bottom_above_waist": None} for _ in range(count)],
         "person_consistent": True, "no_baked_captions": True, "no_hallucinated_tags": True,
     }
 
@@ -99,7 +102,7 @@ class RepairWorkflowTests(unittest.TestCase):
         video.write_bytes(b"video")
         return video
 
-    def _review(self, *, good=False):
+    def _review(self, *, good=False, pair=None, product=None, malformed_pairs=()):
         count = max(6, int(self.row["sec"]))
 
         def frame(_path, at, dest):
@@ -115,21 +118,168 @@ class RepairWorkflowTests(unittest.TestCase):
             mock.patch.object(shot_review, "build_review_sheet", side_effect=sheet),
             mock.patch.object(shot_review, "ffprobe_duration", return_value=self.row["sec"]),
             mock.patch.object(shot_review, "invoke_vlm", side_effect=[
-                ({**pair_response(count, good=good), "verdict": "PASS"}, "codex:cli"),
-                ({**product_response(count), "verdict": "FAIL"}, "codex:cli"),
+                *((item, "codex:cli") for item in malformed_pairs),
+                ({**(pair or pair_response(count, good=good)), "verdict": "PASS"}, "codex:cli"),
+                ({**(product or product_response(count)), "verdict": "FAIL"}, "codex:cli"),
             ]) as invoke,
         ):
             entry = shot_review.review_shot(self.film, "S01")
-        self.assertEqual(extract.call_count, count * 2)
-        self.assertEqual(invoke.call_count, 2)
+        self.assertGreater(extract.call_count, count * 2)
+        self.assertEqual(invoke.call_count, len(malformed_pairs) + 2)
         for call in invoke.call_args_list:
             self.assertEqual(len(call.args[0]), 1)
             self.assertNotIn("verdict", call.args[2]["properties"])
+        self.pair_prompt = invoke.call_args_list[0].args[1]
         return entry
 
-    def _visual_errors(self, *, overrides=None):
+    def test_malformed_action_response_retries_on_same_video_and_retains_evidence(self):
+        video = self._assets()
+        malformed = pair_response(6)
+        malformed["action_match"][0]["earlier"] = True
+        entry = self._review(malformed_pairs=[malformed])
+        self.assertEqual(entry["status"], "FAIL")
+        self.assertIn("frame 3: action_match failed", entry["issues"][0])
+        self.assertEqual(entry["shot_sha256"], video_qa.file_sha256(video))
+        binding, = entry["invalid_pair_attempts"]
+        receipt = self.film / binding["path"]
+        self.assertEqual(binding["sha256"], video_qa.file_sha256(receipt))
+        evidence = json.loads(receipt.read_text())
+        self.assertEqual(evidence["response"], malformed)
+        self.assertEqual(evidence["inputs"]["pair_sheet_sha256"], entry["pair_sheet_sha256"])
+        self.assertIn("earlier", evidence["inputs"]["validation_error"])
+
+    def test_persistent_malformed_action_response_cannot_write_visual_review(self):
+        self._assets()
+        malformed = pair_response(6)
+        malformed["action_match"][0]["earlier"] = True
+        with self.assertRaisesRegex(ValueError, "return false for SKIP: earlier"):
+            self._review(malformed_pairs=[malformed] * shot_review.PAIR_REVIEW_ATTEMPTS)
+        self.assertFalse((self.film / video_qa.VISUAL_LOCK_NAME).exists())
+        receipts = list((self.film / vlm_review.RAW_DIR).glob("*-pair-invalid-*.json"))
+        self.assertEqual(len(receipts), shot_review.PAIR_REVIEW_ATTEMPTS)
+
+    def _propose(self, adaptations, *shots, provider="codex:cli"):
+        with (
+            mock.patch("replica_pipeline.action_adaptations.extract_review_frame", side_effect=lambda *args: args[-1]),
+            mock.patch("replica_pipeline.action_adaptations.build_review_sheet", side_effect=lambda _, path, **kw: path),
+            mock.patch("replica_pipeline.action_adaptations.invoke_vlm",
+                       return_value=({"action_adaptations": adaptations}, provider)) as invoke,
+        ):
+            with mock.patch("sys.argv", ["replica_pipeline", "propose-adaptations", str(self.film), "--provider", "codex",
+                                         *sum((["--shot", sid] for sid in shots), [])]):
+                code = pipeline.main()
+        return code, invoke
+
+    def test_proposals_bind_raw_output_to_current_plan_and_invalidate_stages(self):
+        self._assets()
+        state = pipeline.blank_state("test")
+        for stage in pipeline.STAGE_ORDER:
+            state["stages"][stage].update(status="pass", inputs={"old": True})
+        pipeline.save(self.film, state)
+        self.assertIn("propose-adaptations", " ".join(pipeline.artifacts_present(self.film, "3_beat_plan")[1]))
+        self.row["product_conflict_note"] = "The structured bag cannot fold."
+        write_json(self.plan, {"source_basis": "scene_merge", "shots": [self.row]})
+        adaptation = {"t0": 0, "t1": .5, "source_action": "Fold the soft bag",
+                      "replacement_action": "Hold the backpack upright", "reason": "Rigid shell"}
+        code, invoke = self._propose([adaptation], "S01")
+        self.assertEqual(code, 0)
+        self.assertIn(self.row["product_conflict_note"], invoke.call_args.args[1])
+        self.assertIn((self.film / "product.jpg").resolve(), invoke.call_args.args[0])
+        self.assertEqual(pipeline.artifacts_present(self.film, "3_beat_plan"), (True, []))
+        self.assertTrue(all(pipeline.load(self.film)["stages"][stage]["status"] == "pending"
+                            for stage in pipeline.STAGE_ORDER[2:]))
+        plan = script_lint.read_strict_json(self.plan)
+        row = plan["shots"][0]
+        self.assertEqual(row["action_adaptations"], [adaptation])
+        proposal = row["action_adaptation_proposal"]
+        self.assertEqual(proposal["proposed_by"], "codex:cli")
+        self.assertTrue(proposal["raw"]["path"].startswith("qa/vlm-raw/"))
+        row["generation_mode"] = {"mode": "motion"}
+        write_json(self.plan, plan)
+        self.assertEqual(pipeline.artifacts_present(self.film, "3_beat_plan"), (True, []))
+        row["job"] = "Lift the product"
+        write_json(self.plan, plan)
+        self.assertIn("propose-adaptations", " ".join(pipeline.artifacts_present(self.film, "3_beat_plan")[1]))
+        row["job"] = self.row["job"]
+        write_json(self.plan, plan)
+        raw = self.film / proposal["raw"]["path"]
+        raw.write_bytes(raw.read_bytes() + b"\n")
+        self.assertIn("raw response sha256 mismatch", " ".join(pipeline.artifacts_present(self.film, "3_beat_plan")[1]))
+
+    def test_stage_three_requires_proposal_for_each_shot(self):
+        self._assets()
+        write_json(self.plan, {"source_basis": "scene_merge", "shots": [
+            {**self.row, "sec": 2, "t1": 2},
+            {**self.row, "id": "S02", "sec": 2, "t0": 2},
+        ]})
+        self.assertEqual(self._propose([], "S01")[0], 0)
+        self.assertFalse(pipeline.artifacts_present(self.film, "3_beat_plan")[0])
+        self.assertEqual(self._propose([], "S02")[0], 0)
+        self.assertEqual(pipeline.artifacts_present(self.film, "3_beat_plan"), (True, []))
+
+    def test_proposal_rejects_malformed_ranges_and_provider(self):
+        self._assets()
+        adaptation = {"t0": 0, "t1": 0.8, "source_action": "Fold the soft bag",
+                      "replacement_action": "Hold the backpack upright", "reason": "Rigid shell"}
+        for invalid in ([{**adaptation, "t0": -0.1}], [{**adaptation, "t1": 4.1}],
+                        [{**adaptation, "t1": 1.61}], [adaptation, {**adaptation, "t0": 0.7, "t1": 1.5}],
+                        [adaptation, {**adaptation, "t0": 0.85, "t1": 1.7}],
+                        [{**adaptation, "reason": " "}]):
+            with self.subTest(invalid=invalid):
+                self.assertNotEqual(self._propose(invalid)[0], 0)
+        self.assertNotEqual(self._propose([], provider="fake:cli")[0], 0)
+        self.assertNotIn("action_adaptations", script_lint.read_strict_json(self.plan)["shots"][0])
+        self.assertEqual(self._propose([adaptation, {**adaptation, "t0": 0.8, "t1": 1.6}])[0], 0)
+        self.assertEqual(pipeline.artifacts_present(self.film, "3_beat_plan"), (True, []))
+
+    def test_declared_adaptation_is_in_prompt_and_limited_to_its_source_range(self):
+        self._assets()
+        self.row.update(t0=0.25, t1=4.25, generation_mode={"mode": "motion"})
+        write_json(self.plan, {"source_basis": "scene_merge", "shots": [self.row]})
+        adaptation = {"t0": 0, "t1": 0.5, "source_action": "Fold the soft bag",
+                      "replacement_action": "Hold the backpack upright", "reason": "Rigid shell"}
+        self.assertEqual(self._propose([adaptation])[0], 0)
+        self.row = script_lint.read_strict_json(self.plan)["shots"][0]
+        prompt = h3_submit.shot_prompt(self.film, self.row, "motion", 2)
+        self.assertIn("From 0–0.5 s follow <Video 1>'s timing and camera but perform: Hold the backpack upright instead of Fold the soft bag.", prompt)
+        self.assertIn("No on-screen text or subtitles of any kind.", prompt)
+        self.assertIn("Product-specific content focus: Show the product", prompt)
+        self.assertTrue(script_lint.lint_film_prompts(self.film)["ok"])
+        with mock.patch.object(h3_submit, "shot_prompt", return_value="<Video 1> <Picture 1>"):
+            self.assertFalse(script_lint.lint_film_prompts(self.film)["ok"])
+            self.assertFalse(pipeline.artifacts_present(self.film, "3_beat_plan")[0])
+        entry = self._review(good=True)
+        self.assertIn("Hold the backpack upright", self.pair_prompt)
+        self.assertEqual(entry["review_version"], shot_review.REVIEW_VERSION)
+        self.assertEqual([frame["adapted"] for frame in entry["frames"]], [True, False, False, False, False, False])
+        self.assertEqual(self._visual_errors(), [])
+        report = review_gallery.collect_film_review(self.film, out_dir=self.film)
+        self.assertEqual(report["shots"][0]["action_adaptations"], [adaptation])
+        self.assertIn("Hold the backpack upright", review_gallery.render_review_html([report]))
+        pair = pair_response(6)
+        pair["action_match"][1].update(aligned=False, earlier=True)
+        with self.assertRaisesRegex(ValueError, "invalid per-frame action_match"):
+            self._review(malformed_pairs=[pair] * shot_review.PAIR_REVIEW_ATTEMPTS)
+        product = {**product_response(6), "no_baked_captions": False}
+        self.assertIn("no_baked_captions=false", self._review(good=True, product=product)["issues"])
+
+    def test_temporal_review_finds_neighbor_matches_and_rejects_reordering(self):
+        self._assets()
+        pair = pair_response(6)
+        pair["action_match"][2].update(aligned=False, earlier=True)
+        entry = self._review(pair=pair)
+        self.assertEqual(entry["status"], "PASS")
+        self.assertAlmostEqual(entry["frames"][2]["matched_source"], entry["frame_times"][2]["source"] - 0.5)
+        self.assertEqual(self._visual_errors(), [])
+        pair["action_match"][1].update(aligned=False, later=True)
+        self.assertIn("out of source order", " ".join(self._review(pair=pair)["issues"]))
+        self.assertTrue(self._visual_errors())
+        pair["action_match"][1]["aligned"] = True
+        self.assertEqual(self._review(pair=pair)["status"], "PASS")
+
+    def _visual_errors(self):
         report = json.loads((self.film / video_qa.VISUAL_LOCK_NAME).read_text())
-        return video_qa.validate_visual_lock_data(report, self.film, [self.row], overrides=overrides)
+        return video_qa.validate_visual_lock_data(report, self.film, [self.row])
 
     def test_visual_gate_recomputes_after_status_edit_and_binds_provider_and_raw(self):
         self._assets()
@@ -160,7 +310,7 @@ class RepairWorkflowTests(unittest.TestCase):
         video.write_bytes(b"different")
         self.assertIn("shot_sha256 mismatch", self._visual_errors()[0])
         video.write_bytes(b"video")
-        sheet = self.film / video_qa.CONTACT_DIR_NAME / f"S01-{entry['shot_sha256'][:12]}-pair.jpg"
+        sheet = self.film / video_qa.CONTACT_DIR_NAME / f"S01-{entry['review_id']}-pair.jpg"
         sheet.write_bytes(b"different")
         self.assertIn("pair_sheet_sha256 mismatch", self._visual_errors()[0])
 
@@ -177,21 +327,26 @@ class RepairWorkflowTests(unittest.TestCase):
 
     def test_shot_review_fails_for_each_required_check(self):
         pair, product = pair_response(6), product_response(6)
+        windows = shot_review.action_windows(self.row, shot_review.frame_times(self.row, 8))
         for name, value in (
             ("framing_match", False), ("source_product_frames", [4]), ("source_text_frames", [3]),
             ("action_match", pair_response(6, good=False)["action_match"]),
         ):
             with self.subTest(name=name):
-                status, _ = shot_review.shot_result({**pair, name: value}, product, 6)
-                self.assertEqual(status, "FAIL")
+                decision = shot_review.shot_decision({**pair, name: value}, product, windows, {})
+                self.assertEqual(decision["verdict"], "FAIL")
         for name, value in (
-            ("identity_ok", [True] * 5), ("identity_ok", [True, False] + [True] * 4),
-            ("size_vs_spec", ["match"] * 5 + ["too_small"]), ("person_consistent", False),
+            ("identity_ok", [True, False] + [True] * 4),
+            ("scale", [{**product["scale"][0], "measurements": [{"dimension": "height", "cue": "hand_width", "ratio": 1}]}] * 6),
+            ("scale", [{**product["scale"][0], "carry": "unnatural"}] + product["scale"][1:]),
+            ("person_consistent", False),
             ("no_baked_captions", False), ("no_hallucinated_tags", False),
         ):
             with self.subTest(name=name, value=value):
-                status, _ = shot_review.shot_result(pair, {**product, name: value}, 6)
-                self.assertEqual(status, "FAIL")
+                decision = shot_review.shot_decision(pair, {**product, name: value}, windows, {"physical_cm": {"h": 27}})
+                self.assertEqual(decision["verdict"], "FAIL")
+        with self.assertRaisesRegex(ValueError, "per-frame identity_ok"):
+            shot_review.shot_decision(pair, {**product, "identity_ok": [True] * 5}, windows, {})
 
     def test_source_detection_samples_and_classifies_in_one_call(self):
         source = self.film / "source.mp4"
@@ -214,6 +369,55 @@ class RepairWorkflowTests(unittest.TestCase):
         source.write_bytes(b"other film")
         with self.assertRaisesRegex(ValueError, "source_sha256 mismatch"):
             reference_clip.load_source_regions(self.film)
+
+    def test_source_regions_clamp_rounding_and_record_dropped_zero_area(self):
+        source = self.film / "source.mp4"
+        response = {"segment_kinds": ["product_demo", "platform_endcard"], "product_regions": [],
+                    "text_regions": [{"t0": 7, "t1": 8.002, "box": [-0.001, 0.9, 0.5, 0.102]},
+                                     {"t0": 1, "t1": 2, "box": [0.2, 0.2, 0, 0.1]}]}
+        with (
+            mock.patch.object(reference_clip, "extract_review_frame", side_effect=lambda _src, _at, path: path),
+            mock.patch.object(reference_clip, "build_review_sheet", side_effect=lambda _cells, path, **_: path),
+            mock.patch.object(vlm_review, "invoke_vlm", return_value=(response, "codex:cli")) as model,
+        ):
+            data = reference_clip.detect_source_regions(self.film, source, 8, [{"t": 4}])
+        model.assert_called_once()
+        self.assertEqual(data["text_regions"], [{"t0": 7, "t1": 8, "box": [0, 0.9, 0.499, 0.1]}])
+        self.assertTrue(any("zero-area" in note for note in data["normalization_notes"]))
+        raw = vlm_review.bound_raw_path(self.film, data)
+        self.assertEqual(json.loads(raw.read_text())["response"], response)
+        self.assertEqual(reference_clip.load_source_regions(self.film), data)
+        data["normalization_notes"] = []
+        write_json(self.film / reference_clip.SOURCE_REGIONS_NAME, data)
+        with self.assertRaisesRegex(ValueError, "differs from raw VLM response"):
+            reference_clip.load_source_regions(self.film)
+
+    def test_source_regions_retry_with_validation_feedback_and_fail_closed(self):
+        source = self.film / "source.mp4"
+        good = {"segment_kinds": ["product_demo", "platform_endcard"], "product_regions": [], "text_regions": []}
+        bad = {**good, "text_regions": [{"t0": 0, "t1": 2, "box": [0.9, 0.2, 0.3, 0.1]}]}
+        malformed = {**good, "text_regions": [{"t0": 2, "t1": 1, "box": [0.1, 0.2, 0, 0.1]}]}
+        path = self.film / reference_clip.SOURCE_REGIONS_NAME
+        for responses in ((bad, malformed, good), (bad, malformed, bad)):
+            with (
+                self.subTest(recovered=responses[-1] is good),
+                mock.patch.object(reference_clip, "extract_review_frame", side_effect=lambda _src, _at, path: path),
+                mock.patch.object(reference_clip, "build_review_sheet", side_effect=lambda _cells, path, **_: path),
+                mock.patch.object(vlm_review, "invoke_vlm",
+                                  side_effect=[(r, "codex:cli") for r in responses]) as model,
+            ):
+                previous = path.read_bytes()
+                if responses[-1] is good:
+                    data = reference_clip.detect_source_regions(self.film, source, 8, [{"t": 4}])
+                    self.assertEqual(reference_clip.load_source_regions(self.film), data)
+                    self.assertEqual(data["text_regions"], [])
+                else:
+                    with self.assertRaisesRegex(ValueError, r"3 attempts.*text_regions\[0\].*box"):
+                        reference_clip.detect_source_regions(self.film, source, 8, [{"t": 4}])
+                    self.assertEqual(path.read_bytes(), previous)
+                self.assertEqual(model.call_count, 3)
+                self.assertRegex(model.call_args_list[1].args[1], r"text_regions\[0\].*box")
+                self.assertRegex(model.call_args_list[2].args[1], r"text_regions\[0\].*time")
 
     def test_stage_two_rejects_endcard_and_unassigned_dialogue(self):
         self.row = {**self.row, "silent": False, "vo": "Show how it works."}
@@ -239,6 +443,34 @@ class RepairWorkflowTests(unittest.TestCase):
         self.row = {**self.row, "generation_mode": {"mode": mode}}
         write_json(self.plan, {"source_basis": "scene_merge", "shots": [self.row]})
 
+    def test_h3_size_precedence(self):
+        with mock.patch.dict(os.environ, clear=True):
+            self.assertEqual(config.motion_config(self.film).get("h3_size"), {"width": 576, "height": 1024})
+            os.environ["REPLICA_H3_SIZE"] = "480x864"
+            self.assertEqual(config.motion_config(self.film).get("h3_size"), {"width": 480, "height": 864})
+            path = self.film / config.MOTION_CONFIG_NAME
+            size = {"width": 640, "height": 1152}
+            for value in ("640x1152", size):
+                with self.subTest(value=value):
+                    write_json(path, {"h3_size": value})
+                    self.assertEqual(config.motion_config(self.film).get("h3_size"), size)
+            os.environ["REPLICA_H3_SIZE"] = "invalid"
+            self.assertEqual(config.motion_config(self.film).get("h3_size"), size)
+
+    def test_h3_size_rejects_invalid_overrides(self):
+        path = self.film / config.MOTION_CONFIG_NAME
+        with mock.patch.dict(os.environ, {"REPLICA_H3_SIZE": "576x1024"}):
+            for value in ("", "480x853", "0x864", "480x2080", "864x480", "480x480", None,
+                          {"width": 480}, {"width": "480", "height": 864}, {"width": 480.0, "height": 864},
+                          {"width": True, "height": 864}, {"width": 480, "height": 864, "other": 1}):
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "h3_size"):
+                    write_json(path, {"h3_size": value})
+                    config.motion_config(self.film)
+        path.unlink()
+        with mock.patch.dict(os.environ, {"REPLICA_H3_SIZE": ""}):
+            with self.assertRaisesRegex(ValueError, "REPLICA_H3_SIZE"):
+                config.motion_config(self.film)
+
     def test_motion_payload_separates_sources_from_product_and_limits_pictures(self):
         self._assets()
         self._mode("motion")
@@ -249,12 +481,15 @@ class RepairWorkflowTests(unittest.TestCase):
             clean.append(name)
         write_json(self.film / "qa/PRODUCT-REFS.json", {"clean": clean, "size_diagram": "diagram.jpg"})
 
-        def clip(_film, _row, path):
+        def clip(_film, _row, path, **kwargs):
             path.write_bytes(b"motion")
             return path
 
+        write_json(self.film / config.MOTION_CONFIG_NAME, {"h3_size": "640x1152"})
         with mock.patch.object(h3_submit, "prepare_reference_clip", side_effect=clip):
-            payload, _ = h3_submit.build_payload(self.film, "S01", 4)
+            payload, meta = h3_submit.build_payload(self.film, "S01", 4)
+        self.assertEqual((payload["width"], payload["height"]), (640, 1152))
+        self.assertEqual(meta["h3_size"], {"width": 640, "height": 1152})
         self.assertEqual([base64.b64decode(p) for p in payload["referenceImagesBase64"]],
                          [b"first", *[name.encode() for name in clean[:3]]])
         self.assertEqual([base64.b64decode(v) for v in payload["referenceVideosBase64"]], [b"motion"])
@@ -276,7 +511,7 @@ class RepairWorkflowTests(unittest.TestCase):
         self.assertIn("<Picture 2> shows the completed action", payload["prompt"])
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
-    def test_reference_clip_blurs_only_detected_regions_at_their_times(self):
+    def test_reference_clip_masks_full_caption_bands_and_local_logos_at_their_times(self):
         source = self.film / "source.mp4"
         subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=144x256:r=24:d=8",
                         "-f", "lavfi", "-i", "sine=frequency=440:duration=8",
@@ -284,9 +519,14 @@ class RepairWorkflowTests(unittest.TestCase):
         regions_path = self.film / "qa/source-regions.json"
         regions = json.loads(regions_path.read_text())
         regions["source_sha256"] = video_qa.file_sha256(source)
+        regions["text_regions"].extend([
+            {"t0": 1, "t1": 2, "box": [0.25, 0.78, 0.5, 0.05]},
+            {"t0": 1, "t1": 2, "box": [0.01, 0.52, 0.12, 0.08]},
+        ])
         write_json(regions_path, regions)
+        write_json(self.film / config.MOTION_CONFIG_NAME, {"h3_size": "576x1024"})
         text = reference_clip.prepare_reference_clip(self.film, self.row, self.film / "text.mp4")
-        write_json(self.film / "qa/MOTION-CONFIG.json", {"source_product_blur": "box"})
+        write_json(self.film / config.MOTION_CONFIG_NAME, {"h3_size": "576x1024", "source_product_blur": "box"})
         both = reference_clip.prepare_reference_clip(self.film, self.row, self.film / "both.mp4")
         write_json(regions_path, {**regions, "text_regions": [], "product_regions": []})
         plain = reference_clip.prepare_reference_clip(self.film, self.row, self.film / "plain.mp4")
@@ -308,10 +548,36 @@ class RepairWorkflowTests(unittest.TestCase):
             return sum(abs(a - b) for a, b in zip(*frames)) / len(frames[0])
 
         text_box = "crop=200:150:62:118"
-        product_box = "crop=310:450:65:342"
+        product_box = "crop=310:350:85:342"
         self.assertGreater(pixel_distance(plain, text, 1.5, text_box), 5)
         self.assertLess(pixel_distance(plain, text, 0.5, text_box), 3)
+        self.assertGreater(pixel_distance(plain, text, 0.9, text_box), 5)
+        self.assertGreater(pixel_distance(plain, text, 2.1, text_box), 5)
         self.assertGreater(pixel_distance(text, both, 1.5, product_box), 5)
+        for band in ("crop=576:24:0:109", "crop=576:24:0:786", "crop=576:24:0:840"):
+            pixels = subprocess.check_output(["ffmpeg", "-v", "error", "-ss", "1.5", "-i", str(text),
+                                              "-frames:v", "1", "-vf", band, "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+            self.assertLessEqual(max(pixels), 5, band)
+        self.assertGreater(pixel_distance(plain, text, 1.5, "crop=55:75:0:533"), 5)
+        self.assertLess(pixel_distance(plain, text, 1.5, "crop=90:75:470:533"), 3)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
+    def test_motion_payload_embeds_reference_at_request_size(self):
+        self._assets()
+        self._mode("motion")
+        source = self.film / "source.mp4"
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=s=144x256:r=24:d=8",
+                        "-c:v", "libx264", str(source)], check=True)
+        path = self.film / reference_clip.SOURCE_REGIONS_NAME
+        write_json(path, {**json.loads(path.read_text()), "source_sha256": video_qa.file_sha256(source)})
+        with mock.patch.dict(os.environ, {"REPLICA_H3_SIZE": "480x864"}):
+            payload, _ = h3_submit.build_payload(self.film, "S01", 4)
+        clip = self.film / "sent-reference.mp4"
+        clip.write_bytes(base64.b64decode(payload["referenceVideosBase64"][0]))
+        dimensions = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                             "stream=width,height", "-of", "csv=p=0", str(clip)], text=True).strip()
+        self.assertEqual(dimensions, "480,864")
+        self.assertEqual((payload["width"], payload["height"]), (480, 864))
 
     def _mock_generation_media(self):
         stack = contextlib.ExitStack()
@@ -325,7 +591,7 @@ class RepairWorkflowTests(unittest.TestCase):
             dest.write_bytes(b"sheet")
             return dest
 
-        def clip(_film, _row, dest):
+        def clip(_film, _row, dest, **kwargs):
             dest.write_bytes(b"reference")
             return dest
 
@@ -334,6 +600,7 @@ class RepairWorkflowTests(unittest.TestCase):
         stack.enter_context(mock.patch.object(h3_submit, "prepare_reference_clip", side_effect=clip))
         stack.enter_context(mock.patch.object(h3_submit, "ffprobe_duration", return_value=4))
         stack.enter_context(mock.patch.object(h3_submit, "has_audio_stream", return_value=False))
+        stack.enter_context(mock.patch.object(asr_verify, "has_audio_stream", return_value=False))
         stack.enter_context(mock.patch.object(h3_submit.subprocess, "run"))
         stack.enter_context(mock.patch.object(shot_review, "ffprobe_duration", return_value=4))
         stack.enter_context(mock.patch.object(shot_review, "extract_review_frame", side_effect=create))
@@ -390,6 +657,176 @@ class RepairWorkflowTests(unittest.TestCase):
         self.assertEqual(h3_submit.generate(self.film)["skipped"], ["S01"])
         self.assertEqual(request.call_count, 3)
 
+    def test_generation_size_change_requires_archiving_active_task(self):
+        self._assets()
+        self._mode("motion")
+        stack = self._mock_generation_media()
+        request = stack.enter_context(mock.patch.object(h3_submit, "req"))
+        with mock.patch.dict(os.environ, {"REPLICA_H3_SIZE": "576x1024"}):
+            self._archive_attempt(b"old movie", 0, clear=False)
+        with mock.patch.dict(os.environ, {"REPLICA_H3_SIZE": "480x864"}):
+            with self.assertRaisesRegex(ValueError, "generation inputs changed"):
+                h3_submit.run(self.film, "S01")
+        request.assert_not_called()
+
+    def _archive_attempt(self, content, attempt, *, clear=True, legacy=False):
+        video = self.film / "shots/S01.mp4"
+        video.write_bytes(content)
+        meta = h3_submit._generation_inputs(self.film, self.row)[3]
+        if legacy:
+            meta.pop("generation_version", None)
+            meta.pop("h3_size", None)
+            meta["prompt_sha256"] = "0" * 64
+        write_json(self.film / "tasks/S01.task.json", {
+            **meta, "state": "NEEDS_ACCEPTANCE", "task_id": f"old-{attempt}",
+            "download_sha256": video_qa.file_sha256(video), "duration_requested": 4,
+            "seed": 83 + 1000 * attempt, "generation": {"base_seed": 83, "attempt": attempt},
+        })
+        return candidates.archive_current_shot(self.film, "S01", clear_active=clear, issues=["old issue"])
+
+    def test_recheck_accepts_candidates_at_historical_sizes(self):
+        self._assets()
+        self._mode("motion")
+        stack = self._mock_generation_media()
+        request = stack.enter_context(mock.patch.object(h3_submit, "req"))
+        stack.enter_context(mock.patch.object(shot_review, "invoke_vlm", side_effect=[
+            (pair_response(6), "codex:cli"), (product_response(6), "codex:cli"),
+        ] * 2))
+        for old_task in (False, True):
+            with self.subTest(old_task=old_task):
+                with mock.patch.dict(os.environ, {"REPLICA_H3_SIZE": "576x1024"}):
+                    candidate = self._archive_attempt(f"old movie {old_task}".encode(), int(old_task))
+                task_path = self.film / candidate["task"]
+                if old_task:
+                    task = json.loads(task_path.read_text())
+                    task.pop("h3_size", None)
+                    write_json(task_path, {**task, "generation_version": 2})
+                    index = candidates.load_candidates(self.film)
+                    index["shots"]["S01"]["items"][-1].pop("h3_size", None)
+                    candidates.save_candidates(self.film, index)
+                with mock.patch.dict(os.environ, {"REPLICA_H3_SIZE": "480x864"}):
+                    result = h3_submit.recheck_candidates(self.film)
+                    self.assertTrue(result["complete"], result)
+                    self.assertEqual(result["shots"]["S01"]["candidate_id"], candidate["candidate_id"])
+                active = json.loads((self.film / "tasks/S01.task.json").read_text())
+                self.assertEqual(active.get("h3_size"), None if old_task else {"width": 576, "height": 1024})
+                self.assertEqual(active["rechecked_h3_size"], {"width": 480, "height": 864})
+                self.assertTrue((self.film / candidate["video"]).is_file())
+        self.still.write_bytes(b"changed still")
+        with mock.patch.dict(os.environ, {"REPLICA_H3_SIZE": "480x864"}):
+            result = h3_submit.recheck_candidates(self.film)
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(result["shots"]["S01"]["failures"]), 2)
+        for issues in result["shots"]["S01"]["failures"].values():
+            self.assertIn("generation inputs changed", issues[0])
+        request.assert_not_called()
+
+    def test_generate_starts_fresh_attempts_after_size_change(self):
+        self._assets()
+        self._mode("motion")
+        stack = self._mock_generation_media()
+        request = stack.enter_context(mock.patch.object(h3_submit, "req", side_effect=[
+            b'{"taskId":"new-size"}', b'{"status":"SUCCEEDED"}', b'new movie',
+        ]))
+        stack.enter_context(mock.patch.object(shot_review, "invoke_vlm", side_effect=[
+            (pair_response(6), "codex:cli"), (product_response(6), "codex:cli"),
+        ]))
+        with mock.patch.dict(os.environ, {"REPLICA_H3_SIZE": "576x1024"}):
+            for attempt in range(4):
+                self._archive_attempt(f"old movie {attempt}".encode(), attempt)
+        with mock.patch.dict(os.environ, {"REPLICA_H3_SIZE": "480x864"}):
+            result = h3_submit.generate(self.film)
+        self.assertTrue(result["complete"])
+        payload = request.call_args_list[0].args[3]
+        self.assertEqual((payload["seed"], payload["width"], payload["height"]), (83, 480, 864))
+        task = json.loads((self.film / "tasks/S01.task.json").read_text())
+        self.assertEqual(task["h3_size"], {"width": 480, "height": 864})
+
+    def test_recheck_promotes_first_passing_candidate_through_normal_gates(self):
+        video = self._assets()
+        self._mode("motion")
+        self.row.update(silent=False, spoken="看中这一只。")
+        write_json(self.plan, {"shots": [self.row]})
+        older = self._archive_attempt(b"older", 0, legacy=True)
+        newer = self._archive_attempt(b"newer", 1)
+        latest = self._archive_attempt(b"latest", 2)
+        write_json((self.film / newer["video"]).with_name("asr.json"), {"text": "看重这一纸。"})
+        write_json((self.film / latest["video"]).with_name("asr.json"), {"text": "看中这两只。"})
+        stack = self._mock_generation_media()
+        stack.enter_context(mock.patch.object(h3_submit, "has_audio_stream", return_value=True))
+        stack.enter_context(mock.patch.object(h3_submit, "scan_audio_glitches", return_value={"segments": [1]}))
+        bank = stack.enter_context(mock.patch.object(h3_submit, "ensure_voice_lock", return_value={}))
+        stack.enter_context(mock.patch.object(h3_submit, "voice_requirements", return_value=("HOST", "S01", Path("bank.wav"))))
+        request = stack.enter_context(mock.patch.object(h3_submit, "req"))
+
+        def transcribe(_film, _shot, archived_video, dest, _language):
+            self.assertEqual(archived_video, (self.film / older["video"]).resolve())
+            write_json(dest, {"text": "看重这一纸。"})
+
+        transcriber = stack.enter_context(mock.patch.object(asr_verify, "_transcribe", side_effect=transcribe))
+        model = stack.enter_context(mock.patch.object(shot_review, "invoke_vlm", side_effect=[
+            (pair_response(6, good=False), "codex:cli"), (product_response(6), "codex:cli"),
+            (pair_response(6), "codex:cli"), (product_response(6), "codex:cli"),
+        ]))
+        stage = stack.enter_context(mock.patch.object(pipeline, "cmd_set", return_value=0))
+        stack.enter_context(mock.patch("sys.argv", ["replica_pipeline", "recheck-candidates", str(self.film), "--shot", "S01"]))
+        self.assertEqual(pipeline.main(), 0)
+        self.assertEqual(video.read_bytes(), b"older")
+        self.assertEqual(pipeline.validate_h3(self.film), [])
+        self.assertTrue((self.film / older["video"]).with_name("asr.json").is_file())
+        task = json.loads((self.film / "tasks/S01.task.json").read_text())
+        self.assertEqual((task["state"], task["task_id"]), ("DOWNLOADED", "old-0"))
+        self.assertEqual(task["prompt_sha256"], "0" * 64)
+        self.assertEqual(json.loads((self.film / older["task"]).read_text()), task)
+        index = candidates.load_candidates(self.film)["shots"]["S01"]
+        self.assertEqual(index["active"], older["candidate_id"])
+        self.assertEqual(index["items"][0]["issues"], [])
+        self.assertIn("frame 3", index["items"][1]["issues"][0])
+        self.assertIn("number or negation changed", index["items"][2]["issues"][0])
+        self.assertEqual(model.call_count, 4)
+        transcriber.assert_called_once()
+        bank.assert_called_once()
+        request.assert_not_called()
+        self.assertEqual(stage.call_args.args[0].stage, "5_h3")
+
+    def test_generate_reuses_candidate_from_another_seed_before_submitting(self):
+        self._assets()
+        self._mode("motion")
+        archived = self._archive_attempt(b"reuse", 0, clear=False)
+        stack = self._mock_generation_media()
+        request = stack.enter_context(mock.patch.object(h3_submit, "req"))
+        stack.enter_context(mock.patch.object(shot_review, "invoke_vlm", side_effect=[
+            (pair_response(6), "codex:cli"), (product_response(6), "codex:cli"),
+        ]))
+        self.assertTrue(h3_submit.generate(self.film, base_seed=31)["complete"])
+        self.assertEqual(candidates.load_candidates(self.film)["shots"]["S01"]["active"], archived["candidate_id"])
+        request.assert_not_called()
+
+    def test_failed_recheck_updates_issues_and_generate_continues_attempts(self):
+        video = self._assets()
+        self._mode("motion")
+        first = self._archive_attempt(b"rejected", 0, clear=False)
+        stack = self._mock_generation_media()
+        model = stack.enter_context(mock.patch.object(shot_review, "invoke_vlm", side_effect=[
+            (pair_response(6, good=False), "codex:cli"), (product_response(6), "codex:cli"),
+        ] * 2 + [(pair_response(6), "codex:cli"), (product_response(6), "codex:cli")]))
+        request = stack.enter_context(mock.patch.object(h3_submit, "req", side_effect=[
+            b'{"taskId":"next"}', b'{"status":"SUCCEEDED"}', b'new movie',
+        ]))
+        with mock.patch("sys.argv", ["replica_pipeline", "recheck-candidates", str(self.film)]):
+            self.assertEqual(pipeline.main(), 2)
+        entry = candidates.load_candidates(self.film)["shots"]["S01"]["items"][0]
+        self.assertIn("frame 3", entry["issues"][0])
+        self.assertEqual(video.read_bytes(), b"rejected")
+        self.assertFalse((self.film / "qa/H3-VISUAL-LOCK.json").exists())
+        self.assertTrue(h3_submit.generate(self.film)["complete"])
+        index = candidates.load_candidates(self.film)["shots"]["S01"]
+        self.assertEqual([row["attempt"] for row in index["items"]], [1, 2])
+        self.assertEqual(index["items"][0]["candidate_id"], first["candidate_id"])
+        self.assertEqual(index["active"], "S01-attempt002")
+        self.assertEqual(request.call_args_list[0].args[3]["seed"], 1083)
+        self.assertEqual(model.call_count, 6)
+
     def test_recovered_comfy_output_enters_normal_acceptance(self):
         video = self._assets()
         video.unlink()
@@ -399,7 +836,7 @@ class RepairWorkflowTests(unittest.TestCase):
             b'{"taskId":"job"}',
             b'{"status":"FAILED","engineTaskId":"engine","error":{"message":"reference_video_abc.mp4"}}',
         ]))
-        history = {"engine": {"outputs": {"node": {"gifs": [
+        history = {"engine": {"status": {"status_str": "success"}, "outputs": {"node": {"gifs": [
             {"filename": "reference.mp4", "type": "input"},
             {"filename": "render.mp4", "type": "output", "subfolder": "jobs"},
         ]}}}}
@@ -414,7 +851,9 @@ class RepairWorkflowTests(unittest.TestCase):
         stack.enter_context(mock.patch.object(shot_review, "invoke_vlm", side_effect=[
             (pair_response(6), "codex:cli"), (product_response(6), "codex:cli")
         ]))
-        self.assertTrue(h3_submit.generate(self.film)["complete"])
+        with mock.patch.object(h3_submit, "log") as log:
+            self.assertTrue(h3_submit.generate(self.film)["complete"])
+        log.assert_any_call("S01", "recovered job from ComfyUI")
         self.assertEqual(req.call_count, 2)
         self.assertTrue(comfy.call_args_list[0].args[0].endswith("/history/engine"))
         self.assertIn("filename=render.mp4&subfolder=jobs&type=output", comfy.call_args_list[1].args[0])
@@ -423,34 +862,44 @@ class RepairWorkflowTests(unittest.TestCase):
         self.assertTrue(state["recovered_from_comfy"])
         self.assertEqual(state["acceptance"], "PASS")
 
-    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
-    def test_override_leaves_failed_review_intact_and_is_in_stage_and_assembly(self):
+    def test_missing_hypit_project_does_not_resubmit_motion_shot(self):
         video = self._assets()
-        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=144x256:r=24:d=4",
-                        "-c:v", "libx264", str(video)], check=True)
-        self._review()
-        lock = self.film / video_qa.VISUAL_LOCK_NAME
-        original = lock.read_bytes()
-        with mock.patch.object(h3_submit, "pipeline_require"), mock.patch.object(
-            h3_submit, "review_shot", side_effect=AssertionError("override reran VLM")
-        ):
-            outcome = pipeline.cmd_override_shot(argparse.Namespace(film=self.film, shot="S01", reason="Reviewed the action"))
-            self.assertEqual(outcome, 0)
-            self.assertTrue(h3_submit.accept_downloaded_shot(self.film, "S01")["ok"])
-        override = json.loads((self.film / shot_review.OVERRIDE_NAME).read_text())["shots"]["S01"]
-        self.assertEqual(override["by"], "human")
-        self.assertEqual(lock.read_bytes(), original)
-        self.assertEqual(json.loads(original)["shots"]["S01"]["status"], "FAIL")
-        receipt = {}
-        self.assertEqual(pipeline._validate_stage(self.film, "5_h3", record=True, state=receipt), [])
-        self.assertEqual(receipt["human_override"], [override])
-        with mock.patch.object(assemble_tools, "pipeline_require"):
-            result = assemble_tools.assemble_film(self.film, allow_uncaptioned=True, width=144, height=256)
-        self.assertEqual(result["human_override"], [override])
-        self.assertEqual(json.loads((self.film / "qa/assemble-check.json").read_text())["human_override"], [override])
-        self.assertEqual(lock.read_bytes(), original)
-        write_json(self.film / shot_review.OVERRIDE_NAME, {"shots": {"S01": {**override, "review_raw_sha256": "wrong"}}})
-        self.assertTrue(self._visual_errors())
+        video.unlink()
+        self._mode("motion")
+        stack = self._mock_generation_media()
+        stack.enter_context(mock.patch.object(h3_submit, "has_audio_stream", return_value=True))
+        stack.enter_context(mock.patch.object(shutil, "which", return_value="/mock/bin/hypit"))
+        stack.enter_context(mock.patch.object(Path, "cwd", return_value=self.film.resolve()))
+        stack.enter_context(mock.patch.dict(os.environ, {"REPLICA_HYPIT_PROJECT": ""}))
+        request = stack.enter_context(mock.patch.object(h3_submit, "req", side_effect=[
+            b'{"taskId":"keep-this-task"}', b'{"status":"SUCCEEDED"}', b'movie',
+            ValueError("unexpected second H3 submission"),
+        ]))
+
+        def run(command, **kwargs):
+            if Path(command[0]).name == "hypit":
+                raise subprocess.CalledProcessError(1, command, stderr="CLI_ERROR No Hypit project was found")
+
+        h3_submit.subprocess.run.side_effect = run
+        with self.assertRaisesRegex(ValueError, "No Hypit project.*REPLICA_HYPIT_PROJECT"):
+            h3_submit.generate(self.film)
+        self.assertEqual([call.args[1] for call in request.call_args_list], [
+            "/v1/videos", "/v1/videos/keep-this-task", "/v1/videos/keep-this-task/file",
+        ])
+        self.assertEqual([Path(call.args[0][0]).name for call in h3_submit.subprocess.run.call_args_list], ["ffmpeg"])
+        state = json.loads((self.film / "tasks/S01.task.json").read_text())
+        self.assertEqual((state["state"], state["task_id"]), ("NEEDS_ACCEPTANCE", "keep-this-task"))
+        self.assertIn("REPLICA_HYPIT_PROJECT", state["acceptance_error"])
+        self.assertEqual(video.read_bytes(), b"movie")
+
+    def test_failed_visual_review_cannot_be_overridden(self):
+        self._assets()
+        entry = self._review()
+        write_json(self.film / "qa/HUMAN-OVERRIDE.json", {"shots": {"S01": {
+            "shot_sha256": entry["shot_sha256"], "review_id": entry["review_id"], "reason": "Allowed by human"
+        }}})
+        self.assertEqual(entry["status"], "FAIL")
+        self.assertIn("visual review failed", self._visual_errors()[0])
 
     def test_provider_none_is_test_only(self):
         with mock.patch.dict(h3_submit.os.environ, {"REPLICA_TEST_ALLOW_NO_VLM": ""}):
@@ -494,9 +943,9 @@ class RepairWorkflowTests(unittest.TestCase):
         video = self._assets()
         source = self.film / "source.mp4"
         clip = self.film / "mock-h3.mp4"
-        for path, color, duration in ((source, "red", 8), (clip, "blue", 4)):
+        for path, color, size, duration in ((source, "red", "144x256", 8), (clip, "blue", "480x864", 4)):
             subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
-                            f"color={color}:s=144x256:r=24:d={duration}", "-c:v", "libx264", str(path)], check=True)
+                            f"color={color}:s={size}:r=24:d={duration}", "-c:v", "libx264", str(path)], check=True)
         video.unlink()
         for path, color in ((self.still, "white"), (self.film / "product.jpg", "green"), (self.film / "diagram.jpg", "gray")):
             subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", f"color={color}:s=576x1024",
@@ -512,6 +961,10 @@ class RepairWorkflowTests(unittest.TestCase):
         self.row.update(hook="Show the product", hook_end_sec=1)
         write_json(self.plan, {"source_basis": "scene_merge", "shots": [self.row]})
         pipeline.save(self.film, pipeline.blank_state("test"))
+        write_json(self.film / "qa/SIZE-LOCK.json", {"source": "first_frame"})
+        adaptation = {"t0": 0, "t1": 0.5, "source_action": "Fold soft bag",
+                      "replacement_action": "Hold rigid bag", "reason": "Rigid shell"}
+        self.assertEqual(self._propose([adaptation])[0], 0)
         for stage in pipeline.STAGE_ORDER[:3]:
             self.assertEqual(pipeline.cmd_set(argparse.Namespace(film=self.film, stage=stage, status="pass", note="")), 0)
 
@@ -524,8 +977,14 @@ class RepairWorkflowTests(unittest.TestCase):
         write_json(self.film / still_qa.PRODUCT_LOCK_NAME,
                    still_qa.apply_product_review(self.film, still_qa.build_product_lock(), "S01"))
         still_qa.build_still_comparison_sheet(self.film)
+        scale = {"mode": "detail", "carry": "not_worn", "measurements": [], "bottom_above_waist": None}
+        lock_response = {**dict.fromkeys(automation.PERSON_FLAGS + automation.PRODUCT_FLAGS +
+                                         ("framing_match", "no_captions"), True),
+                         "scale": scale, "issues": [], "note": ""}
+        with mock.patch.object(automation, "invoke_vlm", return_value=(lock_response, "codex:cli")):
+            automation._write_still_reviews(self.film, self.row, "auto")
         still_response = {**dict.fromkeys(vlm_review.STILL_FLAGS, True), "clean_refs_ok": [True],
-                          "product_box": [0.1, 0.3, 0.6, 0.6], "issues": []}
+                          "product_box": [0.1, 0.3, 0.6, 0.6], "issues": [], "scale": scale}
         with mock.patch.object(vlm_review, "invoke_vlm", return_value=(still_response, "codex:cli")):
             vlm_review.review_still_with_vlm(self.film, "S01")
         self.assertEqual(pipeline.cmd_set(argparse.Namespace(film=self.film, stage="4_stills", status="pass", note="")), 0)
@@ -542,7 +1001,19 @@ class RepairWorkflowTests(unittest.TestCase):
         ):
             args = argparse.Namespace(film=self.film, shot=None, seed=83, provider="auto")
             self.assertEqual(pipeline.cmd_generate(args), 0)
-        self.assertEqual(pipeline.load(self.film)["stages"]["5_h3"]["human_override"], [])
+        candidates.archive_current_shot(self.film, "S01", clear_active=True)
+        with (
+            mock.patch.object(h3_submit, "req", side_effect=AssertionError("unexpected H3 request")),
+            mock.patch.object(shot_review, "invoke_vlm", side_effect=[
+                (pair_response(6), "codex:cli"), (product_response(6), "codex:cli")
+            ]),
+        ):
+            args = argparse.Namespace(film=self.film, shot=["S01"], provider="auto")
+            self.assertEqual(pipeline.cmd_recheck_candidates(args), 0)
+        self.assertEqual(pipeline.cmd_gate_check(argparse.Namespace(film=self.film, stage="5_h3")), 0)
         result = assemble_tools.assemble_film(self.film, allow_uncaptioned=True, width=144, height=256)
-        self.assertEqual(result["human_override"], [])
+        self.assertEqual(result["action_adaptations"], {"S01": [adaptation]})
         self.assertTrue(Path(result["captioned"]).is_file())
+        self.assertEqual(assemble_tools.validate_assemble_data(self.film, strict=True), [])
+        write_json(self.film / "qa/assemble-check.json", {**result["assemble_check"], "action_adaptations": {}})
+        self.assertIn("stale action adaptations", " ".join(assemble_tools.validate_assemble_data(self.film, strict=True)))

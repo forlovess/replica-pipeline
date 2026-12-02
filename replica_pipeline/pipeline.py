@@ -45,14 +45,18 @@ PIPELINE_NAME = "qa/PIPELINE.json"
 VERSION = 1
 
 try:
-    from .config import MAX_SHOT_SEC, MIN_SHOT_SEC, MOTION_CONFIG_NAME
+    from . import beats
+    from .action_adaptations import adaptation_report, propose_adaptations, validate_proposals
+    from .config import DEFAULT_CUT_THRESHOLD, MAX_SHOT_SEC, MIN_SHOT_SEC, MOTION_CONFIG_NAME
     from .reference_clip import SOURCE_REGIONS_NAME, load_source_regions, motion_timing, overlap, shot_interval, source_info
-    from .script_lint import SHOT_RE, beat_plan_sha256, compile_remake_text, compile_script_contract, read_strict_json, speech_chars, validate_vo_coverage
+    from .script_lint import SHOT_RE, adaptation_prompt_errors, beat_plan_sha256, compile_remake_text, compile_script_contract, load_brief_rules, read_strict_json, speech_chars, validate_action_adaptations, validate_vo_coverage
     from .video_qa import file_sha256
 except ImportError:
-    from config import MAX_SHOT_SEC, MIN_SHOT_SEC, MOTION_CONFIG_NAME
+    import beats
+    from action_adaptations import adaptation_report, propose_adaptations, validate_proposals
+    from config import DEFAULT_CUT_THRESHOLD, MAX_SHOT_SEC, MIN_SHOT_SEC, MOTION_CONFIG_NAME
     from reference_clip import SOURCE_REGIONS_NAME, load_source_regions, motion_timing, overlap, shot_interval, source_info
-    from script_lint import SHOT_RE, beat_plan_sha256, compile_remake_text, compile_script_contract, read_strict_json, speech_chars, validate_vo_coverage
+    from script_lint import SHOT_RE, adaptation_prompt_errors, beat_plan_sha256, compile_remake_text, compile_script_contract, load_brief_rules, read_strict_json, speech_chars, validate_action_adaptations, validate_vo_coverage
     from video_qa import file_sha256
 
 
@@ -62,7 +66,9 @@ def _source_inputs(film: Path) -> dict:
     duration = spec.get("duration")
     if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
         raise ValueError("source.json: duration must be positive")
-    paths = [spec_path, film / "qa/presenter-place.md"]
+    paths = [spec_path]
+    if not beats.script_film(film):
+        paths.append(film / "qa/presenter-place.md")
     for key in ("path", "cuts_path", "asr_path", "overview_path"):
         value = spec.get(key) or ("qa/cuts.json" if key == "cuts_path" else None)
         if not value:
@@ -85,7 +91,16 @@ def _source_inputs(film: Path) -> dict:
                 raise ValueError(f"source.json: referenced stem_split.{key} is missing")
             paths.append(film / value)
     cuts_path = film / (spec.get("cuts_path") or "qa/cuts.json")
-    cuts = read_strict_json(cuts_path).get("cuts")
+    detected = read_strict_json(cuts_path)
+    if "detector_version" in detected:
+        try:
+            from .hypit_bridge import cut_detection_settings
+        except ImportError:
+            from hypit_bridge import cut_detection_settings
+        settings = cut_detection_settings(detected["threshold"])
+        if any(detected.get(key) != value for key, value in settings.items()):
+            raise ValueError("cuts.json: stale cut detector; rerun source-prepare")
+    cuts = detected.get("cuts")
     if not isinstance(cuts, list):
         raise ValueError("cuts.json: expected cuts array")
     previous = -1
@@ -102,11 +117,16 @@ def _source_inputs(film: Path) -> dict:
     recognized = _source_transcript(asr)
     if not recognized and spec.get("silent_source") is not True:
         raise ValueError("source-asr.json missing or empty; explicitly set silent_source=true for silent footage")
-    paths.append(film / SOURCE_REGIONS_NAME)
+    if beats.script_film(film):
+        sheet = beats.load(film)
+        paths.extend(film / rel for rel in (beats.SHEET, beats.SHEET_MD, *beats.evidence_paths(sheet)))
+    else:
+        paths.append(film / SOURCE_REGIONS_NAME)
     evidence = {str(path.relative_to(film)) if path.is_relative_to(film) else str(path): file_sha256(path)
                 for path in sorted(set(paths))}
     source = film / spec["path"]
-    load_source_regions(film, evidence[str(source.relative_to(film) if source.is_relative_to(film) else source)])
+    if not beats.script_film(film):
+        load_source_regions(film, evidence[str(source.relative_to(film) if source.is_relative_to(film) else source)])
     return evidence
 
 
@@ -185,20 +205,31 @@ def discover_films(batch: Path) -> list[Path]:
     )
 
 
-def artifacts_present(film: Path, stage: str, *, human_override: list | None = None) -> tuple[bool, list[str]]:
+def _required(film: Path, stage: str) -> list[str]:
+    paths = REQUIRED[stage]
+    if stage == "1_read_source" and beats.script_film(film):
+        return ["qa/source.json", "qa/cuts.json", beats.SHEET, beats.SHEET_MD]
+    return paths
+
+
+def artifacts_present(film: Path, stage: str) -> tuple[bool, list[str]]:
     missing = []
-    for rel in REQUIRED.get(stage, []):
+    for rel in _required(film, stage):
         if not (film / rel).is_file():
             missing.append(rel)
     if stage == "3_beat_plan":
         plan = film / "qa/REBEAT-PLAN.json"
         if plan.is_file():
-            bad = validate_beat_plan(plan)
-            missing.extend(bad)
+            missing.extend(validate_beat_plan(plan))
+            if not missing and not beats.script_film(film):
+                try:
+                    validate_proposals(film, read_strict_json(plan))
+                except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                    missing.append(str(exc))
     if stage == "4_stills":
         missing.extend(validate_stills(film))
     if stage == "5_h3":
-        missing.extend(validate_h3(film, human_override=human_override))
+        missing.extend(validate_h3(film))
     if stage == "6_assemble":
         missing.extend(validate_assemble(film))
     if stage == "2_vo_adapt":
@@ -234,9 +265,23 @@ def validate_beat_plan(plan_path: Path) -> list[str]:
         shots = plan.get("shots")
         if not isinstance(shots, list) or not shots or not all(isinstance(s, dict) for s in shots):
             return ["REBEAT-PLAN: expected nonempty shots"]
+        if beats.script_film(film):
+            try:
+                from .automation import validate_beat_jobs
+            except ImportError:
+                from automation import validate_beat_jobs
+            validate_beat_jobs(film, plan)
+            return []
         _, duration = source_info(film)
         regions = load_source_regions(film)
         endcards = [s for s in regions["segments"] if s["kind"] == "platform_endcard"]
+        cut_points = [s["t1"] for s in regions["segments"][:-1]]
+        try:
+            from .reference_clip import cut_review_inputs, internal_cut_times, unresolved_cut_times
+            from .vlm_review import bound_raw_path
+        except ImportError:
+            from reference_clip import cut_review_inputs, internal_cut_times, unresolved_cut_times
+            from vlm_review import bound_raw_path
         if len(shots) == 7 and plan.get("source_basis") in (None, "fixed7", "nov23_template"):
             errors.append("REBEAT-PLAN: 7 shots without source_basis (cuts/vo) — forbidden template")
         for row in shots:
@@ -252,6 +297,41 @@ def validate_beat_plan(plan_path: Path) -> list[str]:
                 errors.append(f"{sid}: missing source basis")
             try:
                 start, end = shot_interval(row, duration)
+                if any(start < at < end for at in cut_points):
+                    errors.append(f"{sid}: source_cut inside planned shot")
+                if "clause_mapping" in row and "beat_evidence" not in row:
+                    raise ValueError(f"{sid}: run beat-plan to check the source shot for hard edits")
+                if "beat_evidence" in row:
+                    evidence = read_strict_json(bound_raw_path(film, row["beat_evidence"]))
+                    response = evidence["response"]
+                    fields = ("job", "product_conflict_note", "source_internal_cut", "source_internal_cut_times")
+                    if (evidence["inputs"]["span"] != [start, end]
+                            or evidence["inputs"]["source_sha256"] != regions["source_sha256"]
+                            or any(key not in response or row.get(key) != response[key] for key in fields)):
+                        raise ValueError(f"{sid}: beat plan evidence changed or stale; rerun beat-plan")
+                    inputs = cut_review_inputs(film, row, start, end, regions["source_sha256"])
+                    if inputs["times"]:
+                        if not isinstance(row.get("cut_review_evidence"), dict):
+                            raise ValueError(f"{sid}: missing cut review evidence; rerun beat-plan")
+                        focused = read_strict_json(bound_raw_path(film, row["cut_review_evidence"]))
+                        if any(focused["inputs"].get(key) != value for key, value in inputs.items()):
+                            raise ValueError(f"{sid}: cut review evidence changed or stale; rerun beat-plan")
+                        if unresolved_cut_times(focused["response"], inputs["times"]):
+                            errors.append(f"{sid}: source_cut inside planned shot")
+                elif "source_internal_cut" in row or "source_internal_cut_times" in row:
+                    if internal_cut_times(sid, row, start, end):
+                        errors.append(f"{sid}: source_cut inside planned shot")
+                adaptations = validate_action_adaptations(row)
+                if (row.get("product_conflict_note") or "").strip() and not adaptations:
+                    errors.append(f"{sid}: product_conflict requires a declared action adaptation")
+                if adaptations:
+                    try:
+                        from .h3_submit import shot_prompt
+                    except ImportError:
+                        from h3_submit import shot_prompt
+                    mode = (row.get("generation_mode") or {}).get("mode", "motion")
+                    prompt = shot_prompt(film, row, mode, 3)
+                    errors.extend(adaptation_prompt_errors(prompt, sid, adaptations))
                 if sum(overlap(start, end, cut) for cut in endcards) > (end - start) / 2:
                     errors.append(f"{sid}: overlaps platform_endcard for more than half its span; remove from REBEAT-PLAN")
                 try:
@@ -261,7 +341,7 @@ def validate_beat_plan(plan_path: Path) -> list[str]:
                         raise
             except ValueError as exc:
                 errors.append(str(exc))
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         errors.append(f"REBEAT-PLAN.json: {exc}")
     return errors
 
@@ -295,7 +375,9 @@ def validate_vo_density(film: Path) -> list[str]:
     if source.is_file() and source.stat().st_size and script.is_file() and script.stat().st_size:
         try:
             spec = read_strict_json(source)
-            actual_src = len(_source_transcript(film / (spec.get("asr_path") or "qa/source-asr.json")))
+            actual_src = (sum(len(speech_chars(row["beat"]["source_line"])) for row in beats.film_plan_base(film)["shots"])
+                          if beats.script_film(film) else
+                          len(_source_transcript(film / (spec.get("asr_path") or "qa/source-asr.json"))))
             actual_rem = len(speech_chars(compile_remake_text(script.read_text())))
             expected = actual_rem / actual_src if actual_src else 0
             ratio = d.get("ratio")
@@ -303,16 +385,20 @@ def validate_vo_density(film: Path) -> list[str]:
                 errs.append(f"vo-density.json: expected source_chars={actual_src}, remake_chars={actual_rem}, ratio={expected:.4f}")
         except (OSError, ValueError, TypeError) as exc:
             return [f"vo-density.json: {exc}"]
+    return errs + vo_density_errors(d)
+
+
+def vo_density_errors(d: dict) -> list[str]:
+    src, rem = d.get("source_chars") or 0, d.get("remake_chars") or 0
     if type(src) not in (int, float) or type(rem) not in (int, float):
         return ["vo-density.json: character counts must be numeric"]
     if src <= 0:
-        return errs
-    ratio = rem / src if src else 0
-    d_ratio = d.get("ratio")
-    if d_ratio is None:
+        return []
+    errs = []
+    ratio = rem / src
+    if d.get("ratio") is None:
         errs.append("vo-density.json: missing ratio")
-    # Soft gate: if facts not exhausted, remake should be >= 0.8 of source
-    if not d.get("facts_exhausted") and ratio < 0.8:
+    if d.get("facts_exhausted") is not True and ratio < 0.8:
         errs.append(
             f"vo-density: remake/source={ratio:.2f} < 0.80 and facts_exhausted!=true "
             "(collapse into short lines forbidden)"
@@ -426,14 +512,14 @@ def validate_assemble(film: Path) -> list[str]:
     return validate_assemble_data(film)
 
 
-def validate_h3(film: Path, *, human_override: list | None = None) -> list[str]:
+def validate_h3(film: Path) -> list[str]:
     try:
         from .h3_submit import accepted_shot_errors
     except ImportError:
         from h3_submit import accepted_shot_errors
     try:
         shots = read_strict_json(film / "qa/REBEAT-PLAN.json")["shots"]
-        return [error for row in shots for error in accepted_shot_errors(film, row, overrides=human_override)]
+        return [error for row in shots for error in accepted_shot_errors(film, row)]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return [str(exc)]
 
@@ -468,6 +554,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             print("exists", p)
             continue
         data = blank_state(film.name)
+        data["closeness"] = beats.check_closeness(getattr(args, "closeness", None))
         # If REBEAT already written, note it but do not auto-pass
         if (film / "qa/REBEAT-PLAN.json").is_file():
             data["stages"]["3_beat_plan"]["note"] = "REBEAT-PLAN.json present — run advance after source/vo pass"
@@ -497,13 +584,168 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _generated_evidence(film: Path, stage: str) -> dict:
+    try:
+        from . import review_policy
+        from .automation import (PERSON_FLAGS, PRODUCT_FLAGS, VO_ATTEMPTS, VO_REVIEW_SCHEMA, SCRIPT_VO_REVIEW_SCHEMA, _vo_draft,
+                                 still_lock_inputs, vo_requirements, vo_review_rows)
+        from .vlm_review import bound_raw_path
+    except ImportError:
+        import review_policy
+        from automation import (PERSON_FLAGS, PRODUCT_FLAGS, VO_ATTEMPTS, VO_REVIEW_SCHEMA, SCRIPT_VO_REVIEW_SCHEMA, _vo_draft,
+                                still_lock_inputs, vo_requirements, vo_review_rows)
+        from vlm_review import bound_raw_path
+
+    snapshot = {}
+
+    def bind(record):
+        path = bound_raw_path(film, record)
+        snapshot[str(path.relative_to(film))] = record["raw"]["sha256"]
+
+    if stage == "1_read_source":
+        path = film / "qa/PRESENTER-PLACE.json"
+        if path.is_file():
+            bind(read_strict_json(path))
+            snapshot[str(path.relative_to(film))] = file_sha256(path)
+    elif stage == "2_vo_adapt":
+        density = read_strict_json(film / "qa/vo-density.json")
+        if "raw" in density:
+            attempts = density.get("attempts")
+            if (not isinstance(attempts, list) or not 1 <= len(attempts) <= VO_ATTEMPTS
+                    or any(not isinstance(item, dict) for item in attempts)
+                    or any(item.get("status") != "fail" for item in attempts[:-1])
+                    or attempts[-1].get("status") != "pass"
+                    or attempts[-1].get("adaptation") != {key: density.get(key) for key in ("provider", "raw")}
+                    or not isinstance(density.get("review"), dict)
+                    or attempts[-1].get("review") != density["review"]):
+                raise ValueError("vo-density.json: missing or inconsistent VO attempts; rerun vo-adapt")
+            for item in attempts:
+                for label in ("adaptation", "review"):
+                    if label in item:
+                        bind(item[label])
+            adaptation = read_strict_json(bound_raw_path(film, density))
+            review = read_strict_json(bound_raw_path(film, density["review"]))
+            rows = read_strict_json(film / "qa/REBEAT-PLAN.json")["shots"]
+            adaptation_inputs, review_inputs = adaptation.get("inputs"), review.get("inputs")
+            if not isinstance(adaptation_inputs, dict) or not isinstance(review_inputs, dict):
+                raise ValueError("vo-density.json: raw VO inputs must be objects; rerun vo-adapt")
+            source_rows = adaptation_inputs.get("source_rows")
+            script = beats.script_film(film)
+            if script:
+                base = beats.film_plan_base(film)
+                expected_lines = [row["beat"]["source_line"] for row in base["shots"]]
+                expected_source_rows = [{**row, "asr": line, "source_chars": len(speech_chars(line))}
+                                        for row, line in zip(base["shots"], expected_lines)]
+                if source_rows != expected_source_rows or adaptation_inputs.get("source_chars") != sum(
+                        item["source_chars"] for item in expected_source_rows):
+                    raise ValueError("vo-density.json: source rows differ from the beat sheet")
+                text, replay = _vo_draft(base, adaptation["response"], expected_lines, load_brief_rules(film),
+                                         adaptation_inputs["source_chars"])
+                if text != (film / "qa/VO-REMAKE.md").read_text() or any(density.get(k) != v for k, v in replay.items()):
+                    raise ValueError("vo-density.json: script or timing differs from raw VO evidence")
+                if any(any(row.get(k) != v for k, v in expected.items())
+                       for row, expected in zip(rows, base["shots"])):
+                    raise ValueError("vo-density.json: planned VO differs from reviewed VO")
+            if (not isinstance(source_rows, list) or not source_rows or len(source_rows) != len(rows)
+                    or any(not isinstance(item, dict) or not isinstance(item.get("asr"), str)
+                           or any(item.get(key) != row[key] for key in (("id", "t0", "t1") if script else ("id", "t0", "t1", "sec")))
+                           for item, row in zip(source_rows, rows))):
+                raise ValueError("vo-density.json: missing or invalid vo-adapt inputs.source_rows; rerun vo-adapt")
+            source_lines = [row["asr"] for row in source_rows]
+            reviewed = review.get("response")
+            if not isinstance(reviewed, dict) or reviewed.keys() != (SCRIPT_VO_REVIEW_SCHEMA if script else VO_REVIEW_SCHEMA)["properties"].keys():
+                raise ValueError("vo-density.json: missing or invalid structured vo-review response; rerun vo-adapt")
+            adapted = adaptation["response"]
+            proposed = adapted["shots"]
+            source, _ = source_info(film)
+            spec = read_strict_json(film / "qa/source.json")
+            asr = film / (spec.get("asr_path") or "qa/source-asr.json")
+            rules = load_brief_rules(film)
+            if (adaptation_inputs.get("review_kind") != "vo-adapt"
+                    or adaptation_inputs.get("source_sha256") != file_sha256(source)
+                    or adaptation_inputs["asr_sha256"] != (file_sha256(asr) if asr.is_file() else None)
+                    or adaptation_inputs.get("brief") != rules
+                    or review_inputs.get("review_kind") != "vo"
+                    or review_inputs.get("adaptation_sha256") != density["raw"]["sha256"]
+                    or adapted["facts_exhausted"] is not density["facts_exhausted"]
+                    or adapted["density_reason"] != density["reason"]
+                    or len(rows) != len(proposed)
+                    or any(row["id"] != item["id"] or row["spoken"] != item["spoken"].strip()
+                           or row.get("role", "") != item["role"]
+                           or row["clause_mapping"] != item["clause_mapping"] for row, item in zip(rows, proposed))
+                    or rows[0]["hook"] != proposed[0]["hook"]):
+                raise ValueError("vo-density.json: stale or unapproved VO review; rerun vo-adapt")
+            decision = review_policy.vo_review(reviewed, computed=vo_requirements(rows, rules, source_lines))
+            if (review_inputs.get("brief") != rules or review_inputs.get("rows") != vo_review_rows(rows)
+                    or review_inputs.get("source_lines") != source_lines
+                    or decision["verdict"] != "PASS"
+                    or any(density["review"].get(key) != value for key, value in decision.items())):
+                raise ValueError("vo-density.json: VO review differs from raw response or policy; rerun vo-adapt")
+            compile_script_contract(film, write=False, check_prompts=False)
+        elif (film / "qa/PRODUCT-KIT.json").is_file():
+            raise ValueError("vo-density.json: raw VO review required; rerun vo-adapt")
+    elif stage == "3_beat_plan":
+        plan = read_strict_json(film / "qa/REBEAT-PLAN.json")
+        if beats.script_film(film):
+            bind(plan["beat_plan_evidence"])
+            snapshot[beats.SHEET] = file_sha256(film / beats.SHEET)
+        rows = plan["shots"]
+        for row in rows:
+            for label in ("beat_evidence", "cut_review_evidence"):
+                if label in row:
+                    bind(row[label])
+    elif stage == "4_stills":
+        rows = read_strict_json(film / "qa/REBEAT-PLAN.json")["shots"]
+        product, size, person = [read_strict_json(film / f"qa/{name}.json")
+                                 for name in ("STILL-PRODUCT-LOCK", "SIZE-LOCK", "PERSON-LOCK")]
+        if "presenter_evidence" in person:
+            bind(person["presenter_evidence"])
+        for row in rows:
+            sid = row["id"]
+            lock_rows = [lock["shots"][sid] for lock in (product, size, person)]
+            evidence = lock_rows[0].get("evidence")
+            if not isinstance(evidence, dict) or any(entry.get("evidence") != evidence for entry in lock_rows):
+                raise ValueError(f"{sid}: matching raw still-lock review required; run product-review")
+            bind(evidence)
+            raw = read_strict_json(bound_raw_path(film, evidence))
+            legacy = review_policy.legacy_visual_review(raw["inputs"])
+            inputs, _, _, _, _ = still_lock_inputs(film, row, legacy=legacy)
+            response = raw["response"]
+            decision = review_policy.still_review(response, inputs, legacy=legacy)
+            mode = response["scale"]["mode"]
+            if (not Path(evidence["raw"]["path"]).stem.endswith("-still-locks")
+                    or any(raw["inputs"].get(key) != value for key, value in inputs.items())
+                    or decision["verdict"] != "PASS"
+                    or any(evidence.get(key) != value for key, value in decision.items())
+                    or any(lock_rows[0].get(flag) is not response[flag] for flag in PRODUCT_FLAGS)
+                    or any(lock_rows[2].get(flag) is not response[flag] for flag in PERSON_FLAGS)
+                    or lock_rows[1].get("review_measurement") != "numeric"
+                    or lock_rows[1].get("mode") != {"held": "handheld", "desk": "other"}.get(mode, mode)):
+                raise ValueError(f"{sid}: still locks differ from raw response or policy; rerun product-review")
+        path = film / "qa/MAKE-STILLS.json"
+        if path.is_file():
+            latest = {(item["shot"], item["kind"]): item for item in read_strict_json(path)["history"]}
+            rows = read_strict_json(film / "qa/REBEAT-PLAN.json")["shots"]
+            for row in rows:
+                kinds = ("first", "end") if (row.get("generation_mode") or {}).get("mode") == "first_frame" else ("first",)
+                for kind in kinds:
+                    sid = row["id"]
+                    item = latest[sid, kind]
+                    evidence = item["generation"]
+                    if (item["status"] != "pass"
+                            or file_sha256(film / "first-frames/h3" / f"{sid}-{kind}.jpg") != evidence["still_sha256"]):
+                        raise ValueError(f"{sid} {kind}: generated still evidence changed")
+                    bind(evidence)
+            snapshot[str(path.relative_to(film))] = file_sha256(path)
+    return snapshot
+
+
 def _validate_stage(film: Path, stage: str, *, record: bool = False, state: dict | None = None) -> list[str]:
     try:
-        overrides = []
-        errors = artifacts_present(film, stage, human_override=overrides)[1]
+        errors = artifacts_present(film, stage)[1]
         if errors:
             return errors
-        snapshot = {rel: file_sha256(film / rel) for rel in REQUIRED[stage] if rel != "qa/REBEAT-PLAN.json"}
+        snapshot = {rel: file_sha256(film / rel) for rel in _required(film, stage) if rel != "qa/REBEAT-PLAN.json"}
         if stage == "1_read_source":
             snapshot.update(_source_inputs(film))
         elif stage == "3_beat_plan":
@@ -520,10 +762,11 @@ def _validate_stage(film: Path, stage: str, *, record: bool = False, state: dict
                 snapshot[MOTION_CONFIG_NAME] = file_sha256(config)
         elif stage == "5_h3":
             snapshot["qa/H3-MEANING.json"] = file_sha256(film / "qa/H3-MEANING.json")
+            adaptations = adaptation_report(read_strict_json(film / "qa/REBEAT-PLAN.json")["shots"])
             if record and state is not None:
-                state["human_override"] = overrides
-            elif (state or {}).get("human_override") != overrides:
-                return ["human override evidence changed; re-pass 5_h3"]
+                state["action_adaptations"] = adaptations
+            elif (state or {}).get("action_adaptations") != adaptations:
+                return ["action adaptation evidence changed; re-pass 5_h3"]
         elif stage == "6_assemble":
             try:
                 from .assemble_tools import validate_assemble_data
@@ -532,12 +775,17 @@ def _validate_stage(film: Path, stage: str, *, record: bool = False, state: dict
             errors = validate_assemble_data(film, strict=True)
             if errors:
                 return errors
+        snapshot.update(_generated_evidence(film, stage))
         if record and state is not None:
             state["inputs"] = snapshot
         elif not record and (state or {}).get("inputs") != snapshot:
             return [f"stage evidence changed or not locked; re-pass {stage}"]
         return []
-    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+    except (TypeError, KeyError, AttributeError) as exc:
+        if stage == "2_vo_adapt":
+            return [f"vo-density.json: malformed VO evidence ({exc}); rerun vo-adapt"]
+        return [str(exc)]
+    except (OSError, ValueError) as exc:
         return [str(exc)]
 
 
@@ -589,6 +837,12 @@ def cmd_require(args: argparse.Namespace) -> int:
     return 0
 
 
+def _reset_stages(data: dict, stages: list[str], changed: str) -> None:
+    for stage in stages:
+        if data["stages"][stage]["status"] != "pending" or "inputs" in data["stages"][stage]:
+            data["stages"][stage] = {"status": "pending", "note": f"revalidate after {changed} changed", "updated": now()}
+
+
 def cmd_set(args: argparse.Namespace) -> int:
     film = Path(args.film).resolve()
     stage = args.stage
@@ -602,7 +856,6 @@ def cmd_set(args: argparse.Namespace) -> int:
     data = load(film)
     evidence = {}
     old_evidence = data["stages"][stage].get("inputs")
-    old_overrides = data["stages"][stage].get("human_override")
     if status == "pass":
         for prior in STAGE_ORDER[:STAGE_ORDER.index(stage) + 1]:
             if prior != stage and data["stages"][prior]["status"] != "pass":
@@ -622,10 +875,8 @@ def cmd_set(args: argparse.Namespace) -> int:
     # bump current
     if status == "pass":
         idx = STAGE_ORDER.index(stage)
-        if old_evidence != evidence.get("inputs") or old_overrides != evidence.get("human_override"):
-            for later in STAGE_ORDER[idx + 1:]:
-                if data["stages"][later]["status"] != "pending":
-                    data["stages"][later] = {"status": "pending", "note": f"revalidate after {stage} changed", "updated": now()}
+        if old_evidence != evidence.get("inputs"):
+            _reset_stages(data, STAGE_ORDER[idx + 1:], stage)
         if idx + 1 < len(STAGE_ORDER):
             data["current"] = STAGE_ORDER[idx + 1]
         else:
@@ -716,94 +967,6 @@ def cmd_extract_voice(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_size_review(args: argparse.Namespace) -> int:
-    """Record structured size evidence for one shot (required under user_spec)."""
-    try:
-        from .size_lock import apply_size_review, write_size_lock
-    except ImportError:
-        from size_lock import apply_size_review, write_size_lock
-
-    film = Path(args.film)
-    path = film / "qa" / "SIZE-LOCK.json"
-    if not path.is_file():
-        print(f"SIZE-LOCK.json missing: {path}", file=sys.stderr)
-        return 2
-    try:
-        data = json.loads(path.read_text())
-    except Exception as e:
-        print(f"SIZE-LOCK.json: {e}", file=sys.stderr)
-        return 2
-
-    refs = [r.strip() for r in (args.refs or "").split(",") if r.strip()]
-    try:
-        data = apply_size_review(
-            data,
-            args.shot,
-            mode=args.mode,
-            vs_user_spec=args.vs_spec,
-            vs_source_occupancy=args.vs_source,
-            refs_used=refs,
-            note=args.note or "",
-            status=args.status,
-            film=film,
-        )
-    except ValueError as e:
-        print(str(e), file=sys.stderr)
-        return 3
-
-    write_size_lock(film, data)
-    print(
-        json.dumps(
-            {"ok": True, "shot": args.shot, "entry": data["shots"][args.shot]},
-            ensure_ascii=False,
-        )
-    )
-    return 0
-
-
-def cmd_person_review(args: argparse.Namespace) -> int:
-    """Record structured presenter continuity evidence for one shot."""
-    try:
-        from .person_lock import apply_person_review, write_person_lock
-    except ImportError:
-        from person_lock import apply_person_review, write_person_lock
-
-    film = Path(args.film)
-    path = film / "qa" / "PERSON-LOCK.json"
-    if not path.is_file():
-        print(f"PERSON-LOCK.json missing: {path}", file=sys.stderr)
-        return 2
-    try:
-        data = json.loads(path.read_text())
-    except Exception as e:
-        print(f"PERSON-LOCK.json: {e}", file=sys.stderr)
-        return 2
-
-    try:
-        data = apply_person_review(
-            data,
-            args.shot,
-            same_person=not args.person_mismatch,
-            same_outfit=not args.outfit_mismatch,
-            same_place=not args.place_mismatch,
-            note=args.note or "",
-            status=args.status,
-            film=film,
-        )
-    except ValueError as e:
-        print(str(e), file=sys.stderr)
-        return 3
-
-    write_person_lock(film, data)
-    print(
-        json.dumps(
-            {"ok": True, "shot": args.shot, "entry": data["shots"][args.shot]},
-            ensure_ascii=False,
-        )
-    )
-    return 0
-
-
 def cmd_inspect_stills(args: argparse.Namespace) -> int:
     """Check still geometry/aspect ratios and build qa/still-contact-sheet.jpg."""
     try:
@@ -816,34 +979,23 @@ def cmd_inspect_stills(args: argparse.Namespace) -> int:
     return 0 if res["ok"] else 2
 
 
-def cmd_product_review(args: argparse.Namespace) -> int:
-    """Record structured pre-H3 product identity/geometry review bound to still_sha256."""
+def cmd_still_locks(args: argparse.Namespace) -> int:
     try:
-        from .still_qa import PRODUCT_LOCK_NAME, apply_product_review, build_product_lock
+        from .automation import StageFailure, _init_person, _write_still_reviews, run_lock
+        from .reference_clip import shot_row
     except ImportError:
-        from still_qa import PRODUCT_LOCK_NAME, apply_product_review, build_product_lock
-
-    film = Path(args.film)
-    path = film / PRODUCT_LOCK_NAME
-    data = json.loads(path.read_text()) if path.is_file() else build_product_lock()
-    try:
-        data = apply_product_review(
-            film,
-            data,
-            args.shot,
-            features_intact=not args.features_fail,
-            no_wrong_variant=not args.wrong_variant,
-            no_hallucinated_tags=not args.hallucinated_tags,
-            status=args.status,
-            note=args.note or "",
-        )
-    except (FileNotFoundError, ValueError) as e:
-        print(str(e), file=sys.stderr)
-        return 2
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-    print(json.dumps({"ok": True, "shot": args.shot, "entry": data["shots"][args.shot]}, ensure_ascii=False))
-    return 0
+        from automation import StageFailure, _init_person, _write_still_reviews, run_lock
+        from reference_clip import shot_row
+    film = Path(args.film).resolve()
+    with run_lock(film / "qa/.autorun.lock"):
+        if not (film / "qa/PERSON-LOCK.json").is_file():
+            _init_person(film, args.provider)
+        try:
+            result = _write_still_reviews(film, shot_row(film, args.shot), args.provider)
+        except StageFailure as exc:
+            result = {"verdict": "FAIL", "reason": str(exc), **(exc.evidence or {})}
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result["verdict"] == "PASS" else 2
 
 
 def _shot_ids_for_film(film: Path, shot_arg: str | None) -> list[str]:
@@ -895,6 +1047,24 @@ def cmd_vlm_review_video(args: argparse.Namespace) -> int:
     return 0 if all_pass else 2
 
 
+def cmd_propose_adaptations(args: argparse.Namespace) -> int:
+    film = Path(args.film).resolve()
+    try:
+        result = propose_adaptations(film, shots=args.shot, provider=args.provider)
+        if result["changed"] and film_pipeline(film).is_file():
+            data = load(film)
+            stage = "3_beat_plan"
+            _reset_stages(data, STAGE_ORDER[STAGE_ORDER.index(stage):], stage)
+            data["current"] = next(s for s in STAGE_ORDER if data["stages"][s]["status"] != "pass")
+            refresh_locks(data)
+            save(film, data)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    print(json.dumps({"ok": True, **result}, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_inspect_shots(args: argparse.Namespace) -> int:
     """Extract 4-frame contact sheets and scan audio glitches for H3 shots."""
     try:
@@ -905,16 +1075,6 @@ def cmd_inspect_shots(args: argparse.Namespace) -> int:
     film = Path(args.film)
     results = inspect_film_shots(film, shot_id=args.shot)
     print(json.dumps({"ok": True, "film": film.name, "shots": results}, ensure_ascii=False, indent=2))
-    return 0
-
-
-def cmd_override_shot(args: argparse.Namespace) -> int:
-    try:
-        from .h3_submit import override_shot
-    except ImportError:
-        from h3_submit import override_shot
-    result = override_shot(Path(args.film), args.shot, args.reason)
-    print(json.dumps({"ok": True, "human_override": [result]}, ensure_ascii=False))
     return 0
 
 
@@ -931,6 +1091,20 @@ def cmd_generate(args: argparse.Namespace) -> int:
     if result["complete"]:
         return cmd_set(argparse.Namespace(film=film, stage="5_h3", status="pass", note=""))
     return 0
+
+
+def cmd_recheck_candidates(args: argparse.Namespace) -> int:
+    try:
+        from .h3_submit import recheck_candidates
+    except ImportError:
+        from h3_submit import recheck_candidates
+    film = Path(args.film).resolve()
+    result = recheck_candidates(film, shots=args.shot, provider=args.provider)
+    print(json.dumps(result, ensure_ascii=False))
+    status = 0
+    if result["complete"]:
+        status = cmd_set(argparse.Namespace(film=film, stage="5_h3", status="pass", note=""))
+    return status if result["ok"] else 2
 
 
 def cmd_audit_batch(args: argparse.Namespace) -> int:
@@ -951,16 +1125,96 @@ def cmd_audit_batch(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def cmd_review_calibrate(args: argparse.Namespace) -> int:
+    try:
+        from .review_policy import calibrate
+    except ImportError:
+        from review_policy import calibrate
+    report = calibrate(Path(args.labels))
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report["scored"] == report["labeled"] else 2
+
+
+def cmd_calibration_pack(args: argparse.Namespace) -> int:
+    try:
+        from .calibration import build_pack
+    except ImportError:
+        from calibration import build_pack
+
+    result = build_pack(Path(args.batch).resolve(), Path(args.out).resolve())
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_automation(args: argparse.Namespace) -> int:
+    try:
+        from . import automation
+        from .product_kit import install_product_kit, load_product_kit
+        from .smoke import continue_smoke, run_smoke
+    except ImportError:
+        import automation
+        from product_kit import install_product_kit, load_product_kit
+        from smoke import continue_smoke, run_smoke
+
+    if args.cmd == "smoke":
+        if args.stages == "5":
+            round_option = {"h3_round": args.round} if args.round != 1 else {}
+            result = continue_smoke(Path(args.out), shots=args.shots, **round_option)
+            ok = not result["pending"] and result["passed"] == result["requested"]
+        else:
+            if not (args.pool and args.product_kit and args.shots):
+                raise ValueError("Smoke requires --pool, --product-kit and --shots")
+            options = {"stages": args.stages} if args.stages != "1-5" else {}
+            if args.jobs != 1:
+                options["jobs"] = args.jobs
+            if args.pool_limit is not None:
+                options["pool_limit"] = args.pool_limit
+            result = run_smoke(Path(args.pool), Path(args.product_kit), Path(args.out), shots=args.shots, seed=args.seed,
+                               provider=args.provider, h3_size=args.h3_size, avoid_batches=tuple(map(Path, args.avoid)),
+                               **options)
+            ok = result["passed"] == args.shots
+    else:
+        film = Path(args.film).resolve()
+        kit = Path(args.product_kit) if getattr(args, "product_kit", None) else None
+        if args.cmd == "autorun":
+            result = automation.autorun(film, source=Path(args.source) if args.source else None, product_kit=kit,
+                                        provider=args.provider, seed=args.seed, assemble=args.assemble,
+                                        closeness=args.closeness, through_stage=args.through_stage)
+            ok = result["verdict"] == "PASS"
+        else:
+            with automation.run_lock(film / "qa/.autorun.lock"):
+                if kit:
+                    install_product_kit(film, load_product_kit(kit))
+                if args.cmd == "make-stills":
+                    if cmd_require(argparse.Namespace(film=film, action="stills", shot=None)):
+                        return 2
+                    result = automation.make_stills(film, provider=args.provider,
+                                                    attempts=automation.STILL_ATTEMPTS if args.attempts is None
+                                                    else args.attempts)
+                else:
+                    if args.cmd != "beat-sheet" and not beats.script_film(film):
+                        raise ValueError("Prepare the source and run beat-sheet for a new script replication film")
+                    command = {"beat-sheet": beats.build, "vo-adapt": automation.vo_adapt,
+                               "beat-plan": automation.beat_plan}[args.cmd]
+                    result = command(film, provider=args.provider)
+                ok = True
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if ok else 2
+
+
 def cmd_source_prepare(args: argparse.Namespace) -> int:
     """Prepare stage-1 source artifacts (probe, optional BGM stem split, cuts, ASR, overview)."""
     try:
-        from .hypit_bridge import prepare_source
+        from .hypit_bridge import prepare_source, prepare_source_excerpt
     except ImportError:
-        from hypit_bridge import prepare_source
+        from hypit_bridge import prepare_source, prepare_source_excerpt
 
+    film, source = Path(args.film), Path(args.source)
+    if args.first_seconds is not None:
+        source = prepare_source_excerpt(film, source, args.first_seconds)
     res = prepare_source(
-        Path(args.film),
-        Path(args.source),
+        film, source,
         language=args.language,
         threshold=float(args.threshold),
         use_hypit=bool(args.use_hypit),
@@ -968,7 +1222,11 @@ def cmd_source_prepare(args: argparse.Namespace) -> int:
         extract_bgm=bool(args.extract_bgm),
         bgm_engine=args.bgm_engine,
         vlm_provider=args.provider,
+        project_asr=bool(args.transcribe),
+        script=True,
     )
+    if getattr(args, "describe_presenter", False):
+        beats.build(Path(args.film), provider=args.provider)
     print(json.dumps({"ok": True, **res}, ensure_ascii=False, indent=2))
     return 0
 
@@ -1189,6 +1447,7 @@ def main() -> int:
     p.add_argument("--batch")
     p.add_argument("--film")
     p.add_argument("--force", action="store_true")
+    p.add_argument("--closeness", choices=("other", "own"))
     p.set_defaults(func=cmd_init)
 
     p = sub.add_parser("status")
@@ -1218,7 +1477,7 @@ def main() -> int:
     p.add_argument("film")
     p.add_argument("--shot", required=True)
     p.add_argument("--asr-path")
-    p.add_argument("--vlm-provider", choices=("none", "auto", "codex", "openai"), default="auto")
+    p.add_argument("--vlm-provider", choices=("auto", "codex", "openai"), default="auto")
     p.set_defaults(func=cmd_accept_shot)
 
     p = sub.add_parser("audit-matrix")
@@ -1266,59 +1525,16 @@ def main() -> int:
     p.add_argument("--force", action="store_true")
     p.set_defaults(func=cmd_extract_voice)
 
-    p = sub.add_parser("size-review")
-    p.add_argument("film")
-    p.add_argument("--shot", required=True, help="Shot id, e.g. S01")
-    p.add_argument(
-        "--mode",
-        required=True,
-        choices=["worn", "handheld", "open", "detail", "other"],
-        help="How the product sits in this still",
-    )
-    p.add_argument(
-        "--vs-source",
-        dest="vs_source",
-        default="smaller",
-        help="vs source product occupancy: smaller|n/a (same/larger forbidden)",
-    )
-    p.add_argument(
-        "--vs-spec",
-        dest="vs_spec",
-        default="match",
-        help="Must be match — still follows user physical_cm / worn_rule",
-    )
-    p.add_argument(
-        "--refs",
-        default="",
-        help="Comma list, must include size diagram (e.g. front-with-size.jpg)",
-    )
-    p.add_argument("--note", default="")
-    p.add_argument("--status", default="PASS", choices=["PASS", "FAIL"])
-    p.set_defaults(func=cmd_size_review)
-
-    p = sub.add_parser("person-review")
-    p.add_argument("film")
-    p.add_argument("--shot", required=True)
-    p.add_argument("--person-mismatch", action="store_true")
-    p.add_argument("--outfit-mismatch", action="store_true")
-    p.add_argument("--place-mismatch", action="store_true")
-    p.add_argument("--note", default="")
-    p.add_argument("--status", default="PASS", choices=["PASS", "FAIL"])
-    p.set_defaults(func=cmd_person_review)
+    for name in ("size-review", "person-review", "product-review"):
+        p = sub.add_parser(name, help="Run the product, size and presenter still checks")
+        p.add_argument("film")
+        p.add_argument("--shot", required=True)
+        p.add_argument("--provider", default="auto", choices=["auto", "codex", "openai"])
+        p.set_defaults(func=cmd_still_locks)
 
     p = sub.add_parser("inspect-stills")
     p.add_argument("film")
     p.set_defaults(func=cmd_inspect_stills)
-
-    p = sub.add_parser("product-review")
-    p.add_argument("film")
-    p.add_argument("--shot", required=True)
-    p.add_argument("--features-fail", action="store_true")
-    p.add_argument("--wrong-variant", action="store_true")
-    p.add_argument("--hallucinated-tags", action="store_true")
-    p.add_argument("--note", default="")
-    p.add_argument("--status", default="PASS", choices=["PASS", "FAIL"])
-    p.set_defaults(func=cmd_product_review)
 
     p = sub.add_parser("vlm-review-still")
     p.add_argument("film")
@@ -1332,16 +1548,17 @@ def main() -> int:
     p.add_argument("--provider", default="auto", choices=["auto", "codex", "openai"])
     p.set_defaults(func=cmd_vlm_review_video)
 
+    p = sub.add_parser("propose-adaptations")
+    p.add_argument("film")
+    p.add_argument("--shot", action="extend", nargs="+")
+    p.add_argument("--provider", default="auto", choices=["auto", "codex", "openai"])
+    p.set_defaults(func=cmd_propose_adaptations)
+
     p = sub.add_parser("inspect-shots")
     p.add_argument("film")
     p.add_argument("--shot", default=None)
     p.set_defaults(func=cmd_inspect_shots)
 
-    p = sub.add_parser("override-shot")
-    p.add_argument("film")
-    p.add_argument("--shot", required=True)
-    p.add_argument("--reason", required=True)
-    p.set_defaults(func=cmd_override_shot)
 
     p = sub.add_parser("generate")
     p.add_argument("film")
@@ -1349,6 +1566,12 @@ def main() -> int:
     p.add_argument("--seed", type=int, default=83)
     p.add_argument("--provider", choices=("auto", "codex", "openai"), default="auto")
     p.set_defaults(func=cmd_generate)
+
+    p = sub.add_parser("recheck-candidates")
+    p.add_argument("film")
+    p.add_argument("--shot", action="extend", nargs="+")
+    p.add_argument("--provider", choices=("auto", "codex", "openai"), default="auto")
+    p.set_defaults(func=cmd_recheck_candidates)
 
     p = sub.add_parser("audit-batch")
     p.add_argument("--batch")
@@ -1358,13 +1581,54 @@ def main() -> int:
     p.add_argument("film")
     p.add_argument("--source", required=True)
     p.add_argument("--language", default="zh")
-    p.add_argument("--threshold", default="0.35")
+    p.add_argument("--threshold", type=float, default=DEFAULT_CUT_THRESHOLD)
     p.add_argument("--use-hypit", action="store_true")
     p.add_argument("--transcribe", action="store_true")
     p.add_argument("--extract-bgm", action="store_true")
     p.add_argument("--bgm-engine", default="auto", choices=["auto", "demucs", "audio-separator", "center-cancel"])
     p.add_argument("--provider", choices=("auto", "codex", "openai"), default="auto")
+    p.add_argument("--first-seconds", type=float)
+    p.add_argument("--describe-presenter", action="store_true")
     p.set_defaults(func=cmd_source_prepare)
+
+    p = sub.add_parser("review-calibrate")
+    p.add_argument("--labels", required=True)
+    p.set_defaults(func=cmd_review_calibrate)
+
+    p = sub.add_parser("calibration-pack")
+    p.add_argument("--batch", required=True)
+    p.add_argument("--out", required=True)
+    p.set_defaults(func=cmd_calibration_pack)
+
+    for name in ("beat-sheet", "vo-adapt", "beat-plan", "make-stills", "autorun", "smoke"):
+        p = sub.add_parser(name)
+        p.add_argument("--provider", choices=("auto", "codex", "openai"), default="auto")
+        p.set_defaults(func=cmd_automation)
+        if name == "smoke":
+            p.add_argument("--pool")
+            p.add_argument("--pool-limit", type=int, help="Use the first N sources in filename order")
+            p.add_argument("--product-kit")
+            p.add_argument("--stages", choices=("1-4", "1-5", "5"), default="1-5")
+            p.add_argument("--out", required=True)
+            p.add_argument("--shots", type=int)
+            p.add_argument("--seed", type=int, default=83)
+            p.add_argument("--jobs", type=int, default=1, help="Independent workers for stages 1-4 only")
+            p.add_argument("--round", type=int, choices=range(1, 4), default=1, help="H3 continuation round")
+            p.add_argument("--h3-size", default="480x864")
+            p.add_argument("--avoid", action="append", default=[], metavar="BATCH_DIR",
+                           help="Exclude spans drawn in an earlier smoke batch. Repeat for multiple batches.")
+            continue
+        p.add_argument("film")
+        if name in {"autorun", "vo-adapt"}:
+            p.add_argument("--product-kit")
+        if name == "autorun":
+            p.add_argument("--source")
+            p.add_argument("--seed", type=int, default=83)
+            p.add_argument("--assemble", action="store_true")
+            p.add_argument("--closeness", choices=("other", "own"))
+            p.add_argument("--through-stage", type=int, choices=range(1, 6), default=5)
+        if name == "make-stills":
+            p.add_argument("--attempts", type=int)
 
     p = sub.add_parser("extract-bgm")
     p.add_argument("film")

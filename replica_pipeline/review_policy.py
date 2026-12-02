@@ -1,0 +1,352 @@
+"""Map reviewer observations to reproducible gate decisions."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from pathlib import Path
+
+try:
+    from .script_lint import read_strict_json
+except ImportError:
+    from script_lint import read_strict_json
+
+POLICY_PATH = Path(__file__).with_suffix(".json")
+VISUAL_REVIEW_SCHEMA_VERSION = 2
+ISSUES_SCHEMA = {"type": "array", "items": {
+    "type": "object", "additionalProperties": False,
+    "required": ["check", "severity", "evidence", "fix"],
+    "properties": {"check": {"type": "string"}, "severity": {"type": "string", "enum": ["blocking", "minor"]},
+                   "evidence": {"type": "string"}, "fix": {"type": "string"}},
+}}
+CARRY_MODES = ("both_shoulders", "in_hands", "unnatural", "not_worn")
+SCALE_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["mode", "carry", "measurements", "bottom_above_waist"],
+    "properties": {
+        "mode": {"type": "string", "enum": ["held", "worn", "desk", "detail", "other"]},
+        "carry": {"type": "string", "enum": list(CARRY_MODES)},
+        "measurements": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["dimension", "cue", "ratio"],
+            "properties": {"dimension": {"type": "string", "enum": ["height", "width", "depth"]},
+                           "cue": {"type": "string", "enum": ["head_height", "torso_width", "hand_width"]},
+                           "ratio": {"type": "number"}},
+        }},
+        "bottom_above_waist": {"type": ["boolean", "null"]},
+    },
+}
+SCALE_PROMPT = (
+    "Return scale with mode (held, worn, desk, detail, other), carry, measurements and bottom_above_waist. "
+    "For carry, use both_shoulders for a backpack on the back with both straps over the shoulders, "
+    "in_hands for a bag held by the hands without slinging it, or not_worn for a desk or detail view or no body. "
+    "Use unnatural for a one-strap carry, a bag hanging in front of the torso or at the hip, a strap across the chest, "
+    "a twisted or detached strap, or an upside-down bag. "
+    "Report each visibly measurable bag height, width, or depth as a pixel ratio to a visible head_height, "
+    "torso_width or hand_width at comparable depth, choosing the clearest cue for each dimension. "
+    "Use the extent marked on the size diagram when supplied. For bag body dimensions, exclude loose straps and the carry loop. "
+    "When the bag is held forward, do not use a head or torso behind it for scale. Use a hand at the bag's depth "
+    "only when its width is clearly visible without foreshortening. "
+    "Do not substitute the outline of a hood or bulky outerwear for a head or torso measurement. "
+    "Measure only fully visible dimensions with little foreshortening. Use [] "
+    "when no cue is visible. Report bottom_above_waist as null unless worn and both bag bottom and waist are visible."
+)
+SHOT_SIZE_SCHEMA = {"type": "integer", "minimum": 0}
+SHOT_SIZE_PROMPT = (
+    "Return shot_size_delta for the main subject on this ordered scale: close_up < medium < medium_wide < full. "
+    "Read extreme_close_up as close_up, medium_close_up as medium, and wide as full. "
+    "Use 0 for a match, 1 for a one-step difference, and 2 or more for a difference of two or more steps "
+    "or when the product is no longer the subject in a product-focused beat. "
+    "Judge categorical framing rather than pixel coverage or exact camera position. "
+    "For a nonzero delta, give visible evidence and a concrete framing fix under shot_size. "
+)
+STILL_ISSUES = (
+    "Report issues with check, severity, visible evidence and a concrete fix. "
+    "Use identity for wrong pattern, colour, appliqué, fixed trims, shape or pocket layout; person for different "
+    "face, hair or build when visible; captions for added text, watermarks or logos over the image; "
+    "impossible_contact, product_not_visible (when required by the source), or added_presenter (in a product-only shot). "
+    "Use movable_part, lace_finish, outfit_logo, angle, framing, outfit, or place for those minor observations. "
+    "Keep those minor observations out of the identity and person flags. "
+)
+
+
+def load_policy() -> dict:
+    return read_strict_json(POLICY_PATH)
+
+
+def policy_stamp(policy: dict | None = None) -> dict:
+    policy = load_policy() if policy is None else policy
+    canonical = json.dumps(policy, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return {"policy_version": policy["version"], "policy_sha256": hashlib.sha256(canonical).hexdigest()}
+
+
+def legacy_visual_review(inputs: dict) -> bool:
+    if "visual_review_schema" not in inputs:
+        return True
+    version = inputs["visual_review_schema"]
+    if type(version) is not int or version != VISUAL_REVIEW_SCHEMA_VERSION:
+        raise ValueError("Unsupported visual_review_schema")
+    return False
+
+
+def issue(check: str, evidence: str, fix: str, severity: str = "minor") -> dict:
+    return {"check": check, "severity": severity, "evidence": evidence, "fix": fix}
+
+
+def evaluate(reported: object, computed: list[dict] = (), *, policy: dict | None = None) -> dict:
+    policy = load_policy() if policy is None else policy
+    if not isinstance(reported, list):
+        raise ValueError("Missing structured review issues")
+    checks = policy["checks"]
+    blocking, minor, unknown = [], [], set()
+    for raw, deterministic in [*((item, False) for item in reported), *((item, True) for item in computed)]:
+        if (not isinstance(raw, dict) or set(raw) != {"check", "severity", "evidence", "fix"}
+                or any(not isinstance(value, str) or not value.strip() for value in raw.values())
+                or raw["severity"] not in {"blocking", "minor"}):
+            raise ValueError("Malformed review issue")
+        check = raw["check"]
+        rule = checks.get(check, {})
+        if check not in checks:
+            unknown.add(check)
+        structured_only = rule.get("structured_only")
+        if structured_only and not deterministic:
+            continue
+        severity = rule.get("severity", "minor")
+        if severity == "computed":
+            severity = raw["severity"]
+        if rule.get("deterministic_only") and not deterministic:
+            severity = "minor"
+        if rule.get("model_may_escalate") and raw["severity"] == "blocking":
+            severity = "blocking"
+        target = blocking if severity == "blocking" else minor
+        item = {**raw, "severity": severity}
+        if (item not in target and
+                (not deterministic or structured_only or rule.get("deterministic_only")
+                 or not any(found["check"] == check for found in target))):
+            target.append(item)
+    return {**policy_stamp(policy), "verdict": "FAIL" if blocking else "PASS",
+            "blocking_issues": blocking, "minor_issues": minor, "unknown_checks": sorted(unknown)}
+
+
+def scope_hook_decision(decision: dict, *, visual_hook: bool, strict_hook: bool) -> dict:
+    excluded = set()
+    if not visual_hook:
+        excluded.add("hook_strength")
+    if not strict_hook:
+        excluded.add("hook_composition")
+    for field in ("blocking_issues", "minor_issues"):
+        decision[field] = [item for item in decision[field] if item["check"] not in excluded]
+    decision["verdict"] = "FAIL" if decision["blocking_issues"] else "PASS"
+    return decision
+
+
+def flag_issues(response: dict, flags: dict) -> list[dict]:
+    computed = []
+    for flag, check in flags.items():
+        if type(response.get(flag)) is not bool:
+            raise ValueError(f"Missing boolean review flag {flag}")
+        if not response[flag]:
+            computed.append(issue(check, f"{flag}=false", f"Correct {check}."))
+    return computed
+
+
+def size_context(size: dict) -> dict:
+    return {key: size.get(key) for key in ("physical_cm", "worn_rule")}
+
+
+def size_issues(scale: dict, size: dict, *, policy: dict | None = None) -> list[dict]:
+    policy = load_policy() if policy is None else policy
+    if (not isinstance(scale, dict) or scale.get("mode") not in SCALE_SCHEMA["properties"]["mode"]["enum"]
+            or not isinstance(scale.get("measurements"), list) or "bottom_above_waist" not in scale
+            or (scale["bottom_above_waist"] is not None and type(scale["bottom_above_waist"]) is not bool)):
+        raise ValueError("Malformed scale measurements")
+    cm = size.get("physical_cm") or {}
+    cues = policy["anthropometric_cm"]
+    tolerance = policy["size_tolerance"]
+    block_tolerance = policy["size_block_tolerance"]
+    issues = []
+    measured = False
+    for item in scale["measurements"]:
+        if not isinstance(item, dict):
+            raise ValueError("Malformed scale ratio")
+        dimension, cue, ratio = (item.get(key) for key in ("dimension", "cue", "ratio"))
+        if (dimension not in ("height", "width", "depth") or cue not in cues or type(ratio) not in (int, float)
+                or not math.isfinite(ratio) or ratio <= 0):
+            raise ValueError("Invalid scale ratio")
+        physical = cm.get(dimension, cm.get(dimension[0]))
+        if physical is None:
+            continue
+        if type(physical) not in (int, float) or not math.isfinite(physical) or physical <= 0:
+            raise ValueError(f"Invalid SIZE-LOCK physical_cm {dimension}")
+        measured = True
+        expected = physical / cues[cue]
+        if expected * (1 - tolerance) <= ratio <= expected * (1 + tolerance):
+            continue
+        within_block_tolerance = expected * (1 - block_tolerance) <= ratio <= expected * (1 + block_tolerance)
+        check = "size_off" if within_block_tolerance else "size_out_of_tolerance"
+        issues.append(issue(check, f"{dimension}/{cue}: observed {ratio:g}, expected {expected:.3f} ±{tolerance:.0%}",
+                            f"Adjust the product {dimension} to about {expected / ratio:.0%} of its current value "
+                            "to match the physical size in SIZE-LOCK."))
+    if not measured:
+        issues.append(issue("not_measurable", "No usable scale cue and known physical dimension.", "Review a frame with a clear scale cue."))
+    rule = (size.get("worn_rule") or "").casefold()
+    if scale["mode"] == "worn" and any(pattern in rule for pattern in policy["above_waist_rules"]):
+        if scale["bottom_above_waist"] is False:
+            issues.append(issue("worn_rule", "The worn bag bottom is at or below the waist.", "Raise the bag bottom above the waist."))
+        elif scale["bottom_above_waist"] is None:
+            issues.append(issue("not_measurable", "Bag bottom or waist is obscured.", "Review a frame showing the bag bottom and waist."))
+    return issues
+
+
+def scale_issues(scale: dict, size: dict, *, policy: dict | None = None, legacy: bool = False) -> list[dict]:
+    issues = size_issues(scale, size, policy=policy)
+    if legacy and "carry" not in scale:
+        return issues
+    carry = scale.get("carry")
+    if carry not in CARRY_MODES:
+        raise ValueError("Missing or invalid scale carry")
+    if carry == "unnatural":
+        issues.append(issue("carry_pose", "scale.carry=unnatural",
+                            "Wear the backpack on the back with both straps over the shoulders, "
+                            "or hold it in the hands as the action calls for."))
+    return issues
+
+
+LOCK_FLAGS = {"features_intact": "identity", "no_wrong_variant": "identity", "no_hallucinated_tags": "identity",
+              "same_person": "person", "same_outfit": "outfit", "same_place": "place",
+              "no_captions": "captions"}
+STILL_FLAGS = {"identity_match": "identity", "person_match": "person", "no_extra_tags": "identity", "no_captions": "captions"}
+
+
+def shot_size_issues(response: dict, beat: dict, *, legacy_flag: str | None = None) -> list[dict]:
+    if legacy_flag and "shot_size_delta" not in response:
+        delta = 2 if flag_issues(response, {legacy_flag: "shot_size"}) else 0
+    else:
+        delta = response.get("shot_size_delta")
+        if type(delta) is not int or delta < 0:
+            raise ValueError("Missing or invalid shot_size_delta")
+    if delta == 0:
+        return []
+    severity = "minor" if delta == 1 else "blocking"
+    reports = response.get("issues")
+    detail = next((r for r in reports if isinstance(r, dict) and r.get("check") in {"framing", "shot_size"}
+                   and isinstance(r.get("evidence"), str) and isinstance(r.get("fix"), str)), None) if isinstance(reports, list) else None
+    if detail is not None:
+        return [issue("shot_size", detail["evidence"], detail["fix"], severity)]
+    return [issue("shot_size", f"shot_size_delta={delta}", f"Frame the main subject at {beat['shot_size']} "
+                  "using camera distance or crop while keeping real product scale.", severity)]
+
+
+def still_review(response: dict, context: dict, *, policy: dict | None = None, legacy: bool = False) -> dict:
+    policy = load_policy() if policy is None else policy
+    locks = context["review_kind"] == "still-locks"
+    if locks:
+        flags = LOCK_FLAGS if "beat" in context else {**LOCK_FLAGS, "framing_match": "framing"}
+        computed = flag_issues(response, flags)
+    else:
+        try:
+            from .reference_clip import valid_box
+        except ImportError:
+            from reference_clip import valid_box
+        box = response.get("product_box")
+        if "product_box" not in response or (box is not None and not valid_box(box)):
+            raise ValueError("invalid product_box")
+        end = context["review_kind"] == "still-end"
+        computed = []
+        if response.get("product_box") is None and context["product_required"]:
+            computed.append(issue("product_not_visible", "No product box for a required product.", "Show the target product."))
+        computed.extend(flag_issues(response, {**STILL_FLAGS, **({"completed_action_match": "completed_pose"} if end else {})}))
+        clean = response.get("clean_refs_ok")
+        if not isinstance(clean, list) or len(clean) != context["clean_count"] or any(type(value) is not bool for value in clean):
+            raise ValueError("Missing per-image clean reference results")
+        computed.extend(issue("clean_reference", f"clean reference {i} contains labels or prices.", "Use clean product references.")
+                        for i, value in enumerate(clean, 1) if not value)
+    if "beat" in context:
+        legacy_flag = ("framing_match" if locks else "shot_size_match") if legacy else None
+        computed.extend(shot_size_issues(response, context["beat"], legacy_flag=legacy_flag))
+        if not locks and context["strict_hook"]:
+            computed.extend(flag_issues(response, {"opening_composition_match": "hook_composition"}))
+    computed.extend(scale_issues(response.get("scale"), context["size"], policy=policy, legacy=legacy))
+    decision = evaluate(response.get("issues"), computed, policy=policy)
+    if "beat" in context:
+        try:
+            from .beats import visual_hook_required
+        except ImportError:
+            from beats import visual_hook_required
+        return scope_hook_decision(decision, visual_hook=visual_hook_required(context["beat"]),
+                                   strict_hook=context["strict_hook"])
+    return decision
+
+
+def vo_review(response: dict, *, computed: list[dict] = (), policy: dict | None = None) -> dict:
+    flags = {"facts_supported": "unsupported_claim"}
+    flags.update({"structure_match": "structure", "rhythm_match": "cadence"})
+    if "hook_kept" in response:
+        flags.update({"structure_match": "beat_structure", "hook_kept": "hook_strength",
+                      "cta_kept": "cta_type", "own_changes_necessary": "own_verbatim"})
+    return evaluate(response.get("issues"), [*computed, *flag_issues(response, flags)], policy=policy)
+
+
+def silent_speech(text: str, language: str, speech: float, confidence: float | None,
+                  *, policy: dict | None = None) -> bool:
+    thresholds = (load_policy() if policy is None else policy)["silent"]
+    letters = [char for char in text if char.isalpha()]
+    lang = language.casefold().split("-")[0]
+    if lang in {"zh", "yue"}:
+        matching = sum("\u3400" <= char <= "\u9fff" for char in letters)
+    elif lang == "en":
+        matching = sum(char.isascii() for char in letters)
+    else:
+        raise ValueError(f"Unsupported silent-shot ASR language {language!r}")
+    return bool(confidence is not None and confidence >= thresholds["asr_confidence_min"]
+                and speech >= thresholds["speech_min"] and matching >= thresholds["min_language_chars"]
+                and matching / len(letters) >= thresholds["language_fraction_min"])
+
+
+def replay_review(raw: dict, *, policy: dict | None = None) -> dict:
+    context, response = raw["inputs"], raw["response"]
+    kind = context.get("review_kind")
+    if kind == "vo":
+        try:
+            from .automation import vo_requirements
+        except ImportError:
+            from automation import vo_requirements
+        computed = vo_requirements(context["rows"], context["brief"], context.get("source_lines")) if "rows" in context else []
+        result = vo_review(response, computed=computed, policy=policy)
+    elif kind == "vo-adapt":
+        try:
+            from .automation import replay_vo_draft
+        except ImportError:
+            from automation import replay_vo_draft
+        result = replay_vo_draft(response, context, policy=policy)
+    elif kind == "h3-beat":
+        try:
+            from .shot_review import beat_decision
+        except ImportError:
+            from shot_review import beat_decision
+        result = beat_decision(response, context, policy=policy, legacy=legacy_visual_review(context))
+    elif kind in {"still-locks", "still-first", "still-end"}:
+        result = still_review(response, context, policy=policy, legacy=legacy_visual_review(context))
+    else:
+        raise ValueError("Raw review has no replayable review kind")
+    return result
+
+
+def calibrate(labels: Path, *, policy: dict | None = None) -> dict:
+    policy = load_policy() if policy is None else policy
+    rows = json.loads(labels.read_text())
+    if not isinstance(rows, list):
+        raise ValueError("Expected an array of calibration labels")
+    results = []
+    for label in rows:
+        if type(label.get("usable")) is not bool:
+            raise ValueError("Calibration labels require a boolean usable field")
+        raw_path = labels.parent / label["raw"]
+        try:
+            raw = read_strict_json(raw_path)
+            result = replay_review(raw, policy=policy)
+        except (ValueError, KeyError, TypeError) as exc:
+            results.append({**label, "error": str(exc)})
+        else:
+            results.append({**label, **result, "agrees": (result["verdict"] == "PASS") == label["usable"]})
+    scored = [item for item in results if "agrees" in item]
+    return {**policy_stamp(policy), "labeled": len(rows), "scored": len(scored),
+            "agreement": sum(item["agrees"] for item in scored) / len(scored) if scored else None, "reviews": results}

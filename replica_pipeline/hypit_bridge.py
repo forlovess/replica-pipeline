@@ -3,7 +3,7 @@
 Connects replica-pipeline to installed Hypit tools:
 - `prepare_source`: probes source media, extracts visual scene boundaries into
   `qa/cuts.json`, generates `qa/source-overview.jpg`, runs optional `hypit transcribe`,
-  and emits `qa/source.json` using Hypit CLI when enabled or local ffmpeg fallback.
+  and emits `qa/source.json`. Cut detection uses FFmpeg.
 - `export_hypit_project`: compiles a film's REBEAT-PLAN, dialogue, shots, captions,
   and BGM into a valid editable Hypit SVML/SVRun workspace (`production.svml` +
   `render.svrun` + `package.json`) ready for `hypit plan` / `hypit studio`.
@@ -11,9 +11,11 @@ Connects replica-pipeline to installed Hypit tools:
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -22,13 +24,15 @@ from xml.sax.saxutils import escape as xml_escape, quoteattr
 try:
     from .audio_stem import extract_source_stems
     from .assemble_tools import build_assembly_timeline
+    from .config import DEFAULT_CUT_THRESHOLD
     from .script_lint import DIALOGUE_RE, DUAL_TEXT_RE, ROLE_RE, TAG_PREFIX_RE, speech_chars
-    from .video_qa import ffprobe_duration
+    from .video_qa import extract_video_jpeg, ffprobe_duration
 except ImportError:
     from audio_stem import extract_source_stems
     from assemble_tools import build_assembly_timeline
+    from config import DEFAULT_CUT_THRESHOLD
     from script_lint import DIALOGUE_RE, DUAL_TEXT_RE, ROLE_RE, TAG_PREFIX_RE, speech_chars
-    from video_qa import ffprobe_duration
+    from video_qa import extract_video_jpeg, ffprobe_duration
 
 
 def has_hypit() -> bool:
@@ -77,51 +81,78 @@ def probe_source_video(source: Path, *, use_hypit: bool = False) -> dict[str, An
     }
 
 
-def detect_source_boundaries(
-    source: Path,
-    *,
-    threshold: float = 0.35,
-    use_hypit: bool = False,
-) -> list[dict[str, Any]]:
-    """Detect visual cut timestamps via `hypit media boundaries` or ffmpeg scene detection."""
-    source = Path(source)
-    if use_hypit and has_hypit():
-        try:
-            raw = _run_json(
-                ["hypit", "media", "boundaries", str(source), "--threshold", str(threshold), "--json"],
-                timeout=120,
-            )
-            cands = raw.get("boundaries") or raw.get("candidates") or []
-            if isinstance(cands, list):
-                return [
-                    {"t": round(float(c.get("time") or c.get("t") or 0.0), 3), "score": float(c.get("score") or 0.0)}
-                    for c in cands
-                ]
-        except Exception:
-            pass
+CUT_DETECTOR_VERSION = 3
+MIN_CUT_GAP_SEC = 0.2
+INITIAL_CUT_SKIP_SEC = 0.1
 
+
+def cut_detection_settings(threshold: float = DEFAULT_CUT_THRESHOLD) -> dict:
+    if not math.isfinite(threshold) or not 0 < threshold < 1:
+        raise ValueError("Scene threshold must be between 0 and 1")
+    return {"detector": "ffmpeg", "detector_version": CUT_DETECTOR_VERSION, "threshold": threshold,
+            "min_gap_seconds": MIN_CUT_GAP_SEC, "ignore_initial_seconds": INITIAL_CUT_SKIP_SEC}
+
+
+def detect_source_boundaries(source: Path, *, threshold: float = DEFAULT_CUT_THRESHOLD,
+                             use_hypit: bool = False, evidence: list[dict] | None = None) -> list[dict[str, Any]]:
+    """Detect abrupt, widespread frame discontinuities at original presentation timestamps."""
+    source = Path(source)
+    cut_detection_settings(threshold)
+    filters = ("select='gte(scene,0)',scale=64:96,format=yuv420p,"
+               "tblend=all_mode=difference,signalstats,metadata=mode=print:file=-")
     proc = subprocess.run(
-        [
-            "ffmpeg",
-            "-hide_banner",
-            "-i",
-            str(source),
-            "-vf",
-            f"select='gt(scene,{threshold})',showinfo",
-            "-f",
-            "null",
-            "-",
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
+        ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(source), "-map", "0:v:0",
+         "-vf", filters, "-f", "null", "-"],
+        text=True, capture_output=True, timeout=300,
     )
-    cuts: list[dict[str, Any]] = []
-    for line in proc.stderr.splitlines():
-        m = re.search(r"pts_time:([0-9.]+)", line)
-        if m:
-            cuts.append({"t": round(float(m.group(1)), 3), "score": threshold})
-    return cuts
+    if proc.returncode:
+        raise ValueError(f"{source.name}: FFmpeg scene detection failed: {proc.stderr.strip()}")
+    keys = ("lavfi.scene_score", "lavfi.signalstats.YAVG", "lavfi.signalstats.YLOW")
+    frames = []
+    previous = -math.inf
+    for block in re.split(r"(?m)^frame:", proc.stdout)[1:]:
+        header, *lines = block.splitlines()
+        timestamp = re.search(r"\bpts_time:(\S+)", header)
+        meta = dict(line.split("=", 1) for line in lines if "=" in line)
+        if not timestamp or any(key not in meta for key in keys):
+            raise ValueError(f"{source.name}: incomplete FFmpeg scene metadata")
+        at = float(timestamp[1])
+        score, difference, low = (float(meta[key]) for key in keys)
+        if not (math.isfinite(at) and at > previous and 0 <= score <= 1 and 0 <= low <= 255
+                and 0 <= difference <= 255):
+            raise ValueError(f"{source.name}: invalid FFmpeg scene metadata")
+        previous = at
+        frames.append((at, score, difference, low))
+    if not frames:
+        raise ValueError(f"{source.name}: no FFmpeg frame differences")
+
+    candidates, accepted = [], []
+    for i, (at, score, difference, low) in enumerate(frames):
+        if score <= threshold:
+            continue
+        neighbours = [frame[2] for frame in frames[max(0, i - 2):i] + frames[i + 1:i + 3]]
+        local = max(neighbours, default=0)
+        candidate = {"t": at, "score": score, "luma_difference": difference, "luma_p10": low,
+                     "neighbour_differences": neighbours, "decision": "motion"}
+        candidates.append(candidate)
+        if at <= INITIAL_CUT_SKIP_SEC:
+            candidate["decision"] = "initial_skip"
+        elif difference >= max(12, 2.5 * local):
+            if low >= 3 or difference >= 26:
+                candidate["decision"] = "cut"
+                if accepted and at - accepted[-1]["t"] < MIN_CUT_GAP_SEC:
+                    if score > accepted[-1]["score"]:
+                        accepted[-1]["decision"] = "nearby_stronger_cut"
+                        accepted[-1] = candidate
+                    else:
+                        candidate["decision"] = "nearby_stronger_cut"
+                else:
+                    accepted.append(candidate)
+            elif score >= .20:
+                candidate["decision"] = "ambiguous"
+    if evidence is not None:
+        evidence.extend(candidates)
+    return [{"t": item["t"], "score": item["score"]} for item in accepted]
 
 
 def build_source_overview(
@@ -157,33 +188,53 @@ def build_source_overview(
             ]
             if transcript_json and transcript_json.is_file():
                 cmd.extend(["--transcript", str(transcript_json)])
-            if out_jpg.exists():
-                out_jpg.unlink()
-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return out_jpg
-        except Exception:
+            with tempfile.TemporaryDirectory(prefix=".tile-", dir=out_jpg.parent) as directory:
+                tile = Path(directory) / "overview.jpg"
+                cmd[cmd.index("--to") + 1] = str(tile)
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if tile.is_file() and tile.stat().st_size:
+                    tile.replace(out_jpg)
+                    return out_jpg
+        except (OSError, subprocess.SubprocessError):
             pass
 
     step = max(0.4, duration / 12.0)
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(source),
-            "-vf",
-            f"fps=1/{step:.3f},scale=320:-2,tile={columns}x3",
-            "-frames:v",
-            "1",
-            "-q:v",
-            "3",
-            str(out_jpg),
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return out_jpg
+    return extract_video_jpeg(source, out_jpg, filters=f"fps=1/{step:.3f},scale=320:-2,tile={columns}x3")
+
+
+def prepare_source_excerpt(film: Path, source: Path, seconds: float) -> Path:
+    """Save the requested prefix through the CLI with a source/output binding."""
+    try:
+        from .video_qa import file_sha256
+        from .vlm_review import write_json
+    except ImportError:
+        from video_qa import file_sha256
+        from vlm_review import write_json
+
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("--first-seconds must be positive")
+    original = source.resolve()
+    target = film / "source-excerpt.mp4"
+    receipt = film / "qa/SOURCE-EXCERPT.json"
+    inputs = {"path": str(original), "sha256": file_sha256(original), "seconds": seconds}
+    if target.is_file() or receipt.is_file():
+        recorded = json.loads(receipt.read_text())
+        if recorded != {"original": inputs, "excerpt_sha256": file_sha256(target)}:
+            raise ValueError("Existing excerpt differs from requested original or duration")
+        return target
+    film.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".source-excerpt-", dir=film) as d:
+        segment = Path(d) / "excerpt.mp4"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(original),
+                        "-t", str(seconds), "-map", "0:v:0", "-map", "0:a:0?",
+                        "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                        "-movflags", "+faststart", str(segment)], check=True, timeout=180)
+        if file_sha256(original) != inputs["sha256"]:
+            raise ValueError("Original source changed during excerpt creation")
+        digest = file_sha256(segment)
+        segment.replace(target)
+    write_json(receipt, {"original": inputs, "excerpt_sha256": digest})
+    return target
 
 
 def prepare_source(
@@ -191,12 +242,14 @@ def prepare_source(
     source: Path,
     *,
     language: str = "zh",
-    threshold: float = 0.35,
+    threshold: float = DEFAULT_CUT_THRESHOLD,
     use_hypit: bool = False,
     transcribe: bool = False,
     extract_bgm: bool = False,
     bgm_engine: str = "auto",
     vlm_provider: str = "auto",
+    project_asr: bool = False,
+    script: bool = False,
 ) -> dict[str, Any]:
     """Run stage-1 source preparation: probe, optional stem split, cuts, ASR, overview tile."""
     film = Path(film)
@@ -204,9 +257,10 @@ def prepare_source(
     qa_dir = film / "qa"
     qa_dir.mkdir(parents=True, exist_ok=True)
 
-    probe = probe_source_video(source, use_hypit=use_hypit)
+    probe = probe_source_video(source, use_hypit=use_hypit and not project_asr)
     dur = float(probe.get("duration") or 0.0)
-    cuts = detect_source_boundaries(source, threshold=threshold, use_hypit=use_hypit)
+    candidates = []
+    cuts = detect_source_boundaries(source, threshold=threshold, evidence=candidates)
 
     stem_info: dict[str, Any] | None = None
     transcribe_input = source
@@ -220,15 +274,31 @@ def prepare_source(
     cuts_payload = {
         "source": str(source),
         "duration": dur,
-        "threshold": threshold,
+        **cut_detection_settings(threshold),
         "cuts": cuts,
+        "candidates": candidates,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     cuts_path.write_text(json.dumps(cuts_payload, ensure_ascii=False, indent=2) + "\n")
 
     asr_path = qa_dir / "source-asr.json"
     asr_chars = 0
-    if transcribe and has_hypit():
+    if transcribe and project_asr:
+        try:
+            from .asr_verify import _transcribe
+            from .script_lint import read_strict_json
+        except ImportError:
+            from asr_verify import _transcribe
+            from script_lint import read_strict_json
+        if probe.get("has_audio") is False:
+            asr_path.write_text('{"segments": []}\n')
+        else:
+            _transcribe(film, "source", transcribe_input, asr_path, language)
+        transcript = read_strict_json(asr_path)
+        if not (any(isinstance(transcript.get(key), list) for key in ("passages", "segments", "word_segments", "words"))
+                or isinstance(transcript.get("text"), str)):
+            raise ValueError("Source ASR did not return a transcript")
+    elif transcribe and has_hypit():
         subprocess.run(
             [
                 "hypit",
@@ -275,7 +345,7 @@ def prepare_source(
         "engine": "hypit" if (use_hypit and has_hypit()) else "ffmpeg",
         "prepared_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
-    if probe.get("has_audio") is False:
+    if probe.get("has_audio") is False or (transcribe and project_asr and asr_chars == 0):
         src_payload["silent_source"] = True
     if stem_info is not None:
         src_payload["stem_split"] = {
@@ -284,12 +354,15 @@ def prepare_source(
             "bgm": stem_info.get("bgm"),
             "vocals": stem_info.get("vocals"),
         }
-    try:
-        from .reference_clip import SOURCE_REGIONS_NAME, detect_source_regions
-    except ImportError:
-        from reference_clip import SOURCE_REGIONS_NAME, detect_source_regions
-    detect_source_regions(film, source, dur, cuts, provider=vlm_provider)
-    src_payload["regions_path"] = SOURCE_REGIONS_NAME
+    if script:
+        src_payload["beat_sheet_required"] = True
+    else:
+        try:
+            from .reference_clip import SOURCE_REGIONS_NAME, detect_source_regions
+        except ImportError:
+            from reference_clip import SOURCE_REGIONS_NAME, detect_source_regions
+        detect_source_regions(film, source, dur, cuts, provider=vlm_provider)
+        src_payload["regions_path"] = SOURCE_REGIONS_NAME
     src_json.write_text(json.dumps(src_payload, ensure_ascii=False, indent=2) + "\n")
     return src_payload
 

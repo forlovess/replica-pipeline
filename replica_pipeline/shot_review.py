@@ -1,43 +1,106 @@
-"""Source-aligned visual review and human override evidence for H3 shots."""
+"""Hash-bound visual review for H3 shots."""
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import shutil
+import subprocess
 import tempfile
-import time
+from bisect import bisect_right
+from decimal import Decimal
 from pathlib import Path
+from uuid import UUID, uuid4
 
 try:
+    from . import beats, review_policy
     from .config import MAX_SHOT_SEC, MIN_SHOT_SEC
     from .reference_clip import object_schema, shot_interval, shot_row, source_info
-    from .script_lint import SHOT_RE, read_strict_json
+    from .script_lint import SHOT_RE, read_strict_json, validate_action_adaptations
     from .still_qa import build_review_sheet, extract_review_frame
     from .video_qa import CONTACT_DIR_NAME, VISUAL_LOCK_NAME, ffprobe_duration, file_sha256
-    from .vlm_review import BOOL, _gather_still_refs, _load_person_traits, invoke_vlm, read_raw, require_provider, save_raw, write_json
+    from .vlm_review import (BOOL, OUTFIT_RULE, PRODUCT_IDENTITY_RULE, _gather_still_refs, _load_person_lock,
+                             invoke_vlm, read_raw, require_provider, save_raw, source_product_rule, write_json)
 except ImportError:
+    import beats
+    import review_policy
     from config import MAX_SHOT_SEC, MIN_SHOT_SEC
     from reference_clip import object_schema, shot_interval, shot_row, source_info
-    from script_lint import SHOT_RE, read_strict_json
+    from script_lint import SHOT_RE, read_strict_json, validate_action_adaptations
     from still_qa import build_review_sheet, extract_review_frame
     from video_qa import CONTACT_DIR_NAME, VISUAL_LOCK_NAME, ffprobe_duration, file_sha256
-    from vlm_review import BOOL, _gather_still_refs, _load_person_traits, invoke_vlm, read_raw, require_provider, save_raw, write_json
+    from vlm_review import (BOOL, OUTFIT_RULE, PRODUCT_IDENTITY_RULE, _gather_still_refs, _load_person_lock,
+                            invoke_vlm, read_raw, require_provider, save_raw, source_product_rule, write_json)
 
-REVIEW_VERSION = 2
-OVERRIDE_NAME = "qa/HUMAN-OVERRIDE.json"
+REVIEW_VERSION = 4
 PRODUCT_FLAGS = ("person_consistent", "no_baked_captions", "no_hallucinated_tags")
-SIZES = ("match", "too_big", "too_small")
 FRAME_NUMBERS = {"type": "array", "items": {"type": "integer"}}
+ACTION_SAMPLES = ("earlier", "aligned", "later")
+PAIR_REVIEW_ATTEMPTS = 3
 PAIR_SCHEMA = object_schema(
-    action_match={"type": "array", "items": object_schema(match=BOOL, reason={"type": "string"})},
+    action_match={"type": "array", "items": object_schema(
+        **dict.fromkeys(ACTION_SAMPLES, BOOL), reason={"type": "string"},
+    )},
     framing_match=BOOL, source_product_frames=FRAME_NUMBERS, source_text_frames=FRAME_NUMBERS,
+    issues=review_policy.ISSUES_SCHEMA,
 )
 PRODUCT_SCHEMA = object_schema(
     identity_ok={"type": "array", "items": BOOL},
-    size_vs_spec={"type": "array", "items": {"type": "string", "enum": list(SIZES)}},
+    scale={"type": "array", "items": review_policy.SCALE_SCHEMA}, issues=review_policy.ISSUES_SCHEMA,
     **dict.fromkeys(PRODUCT_FLAGS, BOOL),
 )
+
+
+BEAT_FLAGS = {
+    "beat_intent_shown": "beat_intent",
+    "action_category_present": "beat_action", "visual_hook_match": "hook_strength",
+}
+BEAT_SCHEMA = object_schema(
+    **PRODUCT_SCHEMA["properties"], **dict.fromkeys(BEAT_FLAGS, BOOL), opening_composition_match=BOOL,
+    shot_size_delta=review_policy.SHOT_SIZE_SCHEMA,
+    product_visible={"type": "array", "items": BOOL},
+)
+
+
+def beat_decision(response: dict, inputs: dict, *, policy: dict | None = None, legacy: bool = False) -> dict:
+    if not isinstance(response, dict):
+        raise ValueError("Missing structured beat review fields")
+    fields = BEAT_SCHEMA["properties"].keys()
+    legacy_flag = "shot_size_match" if legacy and "shot_size_delta" not in response else None
+    if legacy_flag:
+        fields = (fields - {"shot_size_delta"}) | {legacy_flag}
+    if response.keys() != fields:
+        raise ValueError("Missing structured beat review fields")
+    if any(type(response[k]) is not bool for k in (*BEAT_FLAGS, "opening_composition_match")):
+        raise ValueError("Missing boolean beat review flags")
+    count = len(inputs["generated_times"])
+    visible = response["product_visible"]
+    if not isinstance(visible, list) or len(visible) != count or any(type(flag) is not bool for flag in visible):
+        raise ValueError("Missing per-frame product visibility")
+    flags = dict(BEAT_FLAGS)
+    hook = beats.visual_hook_required(inputs["beat"])
+    if not hook:
+        flags.pop("visual_hook_match")
+    if inputs["strict_hook"]:
+        flags["opening_composition_match"] = "hook_composition"
+    computed = review_policy.flag_issues(response, flags)
+    computed.extend(review_policy.shot_size_issues(response, inputs["beat"], legacy_flag=legacy_flag))
+    if inputs["beat"]["product_visible"] and not any(visible):
+        computed.append(review_policy.issue("product_not_visible", "Required target product is absent throughout.",
+                                            "Show the target product clearly during the beat."))
+    if not beats.duration_matches(inputs["beat"], inputs["closeness"], inputs["actual_sec"]):
+        computed.append(review_policy.issue("beat_duration", f"Decoded duration {inputs['actual_sec']:.3f}s "
+                                            f"exceeds the {beats.tolerance(inputs['closeness']):.0%} beat tolerance.",
+                                            "Generate at the bound beat duration."))
+    computed.extend(_product_checks(response, count, inputs["size"], policy=policy, legacy=legacy))
+    decision = review_policy.evaluate(response["issues"], computed, policy=policy)
+    decision = review_policy.scope_hook_decision(decision, visual_hook=hook, strict_hook=inputs["strict_hook"])
+    return _review_result(decision, [{"product_visible": seen} for seen in visible])
+
+
+def _review_result(result: dict, frames: list[dict]) -> dict:
+    return {**result, "status": result["verdict"], "frames": frames,
+            "issues": [item["evidence"] for item in result["blocking_issues"]],
+            "failure_categories": list(dict.fromkeys(item["check"] for item in result["blocking_issues"]))}
 
 
 def frame_times(row: dict, source_duration: float) -> list[dict]:
@@ -51,136 +114,356 @@ def frame_times(row: dict, source_duration: float) -> list[dict]:
     return [{"generated": at, "source": start + at / sec * (end - start)} for at in times]
 
 
-def shot_result(pair: dict, product: dict, count: int) -> tuple[str, list[str]]:
-    if not isinstance(pair, dict) or not isinstance(product, dict):
-        return "FAIL", ["malformed shot review"]
-    issues = []
-    actions = pair.get("action_match")
-    if not isinstance(actions, list) or len(actions) != count:
-        issues.append("missing per-frame action_match")
-    else:
-        for i, frame in enumerate(actions, 1):
-            reason = frame.get("reason") if isinstance(frame, dict) else None
-            if not isinstance(reason, str) or not reason.strip() or frame.get("match") is not True:
-                issues.append(f"frame {i}: action_match failed" + (f" ({reason})" if isinstance(reason, str) and reason.strip() else ""))
-    if pair.get("framing_match") is not True:
-        issues.append("framing_match failed")
-    for key in ("source_product_frames", "source_text_frames"):
-        frames = pair.get(key)
-        if not isinstance(frames, list) or any(type(i) is not int or not 1 <= i <= count for i in frames):
-            issues.append(f"invalid {key}")
-        elif frames:
-            issues.append(f"{key}: {frames}")
-    for key, expected in (("identity_ok", True), ("size_vs_spec", "match")):
-        values = product.get(key)
-        if not isinstance(values, list) or len(values) != count:
-            issues.append(f"missing per-frame {key}")
+def action_windows(row: dict, times: list[dict]) -> list[dict]:
+    tolerance = review_policy.load_policy()["action_tolerance_sec"]
+    offsets = dict(zip(ACTION_SAMPLES, (-tolerance, 0, tolerance)))
+    adaptations = validate_action_adaptations(row)
+    start, end = row["t0"], row["t1"]
+    replacements = {
+        (float(Decimal(str(start)) + Decimal(str(item["t0"]))),
+         float(Decimal(str(start)) + Decimal(str(item["t1"])))): item["replacement_action"]
+        for item in adaptations
+    }
+    boundaries = sorted({start, end, *(at for span in replacements for at in span)})
+    windows = []
+    for at in times:
+        center = at["source"]
+        index = bisect_right(boundaries, center)
+        left, right = boundaries[index - 1], boundaries[index]
+        replacement = replacements.get((left, right))
+        windows.append({
+            **{key: center + offset if offset == 0 or (replacement is None and left <= center + offset < right) else None
+               for key, offset in offsets.items()},
+            "replacement_action": replacement,
+        })
+    return windows
+
+
+def _action_matches(pair: dict, windows: list[dict]) -> list[dict]:
+    actions = pair.get("action_match") if isinstance(pair, dict) else None
+    if not isinstance(actions, list) or len(actions) != len(windows):
+        raise ValueError(f"missing per-frame action_match: need {len(windows)} entries")
+    for i, (frame, window) in enumerate(zip(actions, windows), 1):
+        reason = frame.get("reason") if isinstance(frame, dict) else None
+        if (not isinstance(reason, str) or not reason.strip()
+                or any(type(frame.get(key)) is not bool for key in ACTION_SAMPLES)):
+            raise ValueError(f"frame {i}: invalid per-frame action_match; give three booleans and a reason")
+        skipped = [key for key in ACTION_SAMPLES if frame[key] and window[key] is None]
+        if skipped:
+            raise ValueError(f"frame {i}: invalid per-frame action_match; return false for SKIP: {', '.join(skipped)}")
+    return actions
+
+
+def shot_decision(pair: dict, product: dict, windows: list[dict], size: dict, *, legacy: bool = False) -> dict:
+    frames = [{"adapted": window["replacement_action"] is not None, "matched_source": None} for window in windows]
+    count = len(windows)
+    computed = []
+    actions = _action_matches(pair, windows)
+    previous = -math.inf
+    for i, (frame, window) in enumerate(zip(actions, windows), 1):
+        matches = [window[key] for key in ACTION_SAMPLES if frame[key]]
+        match = next((at for at in matches if at >= previous), None)
+        if match is None:
+            evidence = "action_match out of source order" if matches else "action_match failed"
+            computed.append(review_policy.issue("action_match", f"frame {i}: {evidence} ({frame['reason']})",
+                                                "Match the source action or declared adaptation in this window."))
             continue
-        for i, value in enumerate(values, 1):
-            if value != expected or type(value) is not type(expected):
-                issues.append(f"frame {i}: {key} = {value!r}")
-    issues.extend(f"{key} failed" for key in PRODUCT_FLAGS if product.get(key) is not True)
-    return ("FAIL" if issues else "PASS"), issues
+        frames[i - 1]["matched_source"] = previous = match
+    computed.extend(review_policy.flag_issues(pair, {"framing_match": "gross_framing"}))
+    for key, check in (("source_product_frames", "identity"), ("source_text_frames", "captions")):
+        flagged = pair.get(key)
+        if not isinstance(flagged, list) or any(type(i) is not int or not 1 <= i <= count for i in flagged):
+            raise ValueError(f"invalid {key}")
+        if flagged:
+            computed.append(review_policy.issue(check, f"{key}: {flagged}", f"Remove residual source {check}."))
+    computed.extend(_product_checks(product, count, size, legacy=legacy))
+    for response in (pair, product):
+        if not isinstance(response.get("issues"), list):
+            raise ValueError("missing structured shot review issues")
+    return _review_result(review_policy.evaluate(pair["issues"] + product["issues"], computed), frames)
 
 
-def _review_inputs(film: Path, row: dict) -> tuple[dict, Path, list[tuple[str, Path]], dict]:
+def _product_checks(product: dict, count: int, size: dict, *, policy: dict | None = None, legacy: bool = False) -> list[dict]:
+    computed = []
+    identities, scales = product.get("identity_ok"), product.get("scale")
+    if not isinstance(identities, list) or len(identities) != count or any(type(value) is not bool for value in identities):
+        raise ValueError("missing per-frame identity_ok")
+    if not isinstance(scales, list) or len(scales) != count:
+        raise ValueError("missing per-frame scale")
+    for i, (identity, scale) in enumerate(zip(identities, scales), 1):
+        if not identity:
+            computed.append(review_policy.issue("identity", f"frame {i}: identity_ok = false", "Match the target product."))
+        computed.extend({**item, "evidence": f"frame {i}: {item['evidence']}"}
+                        for item in review_policy.scale_issues(scale, size, policy=policy, legacy=legacy))
+    computed.extend(review_policy.flag_issues(product, dict(zip(PRODUCT_FLAGS, ("person", "captions", "identity")))))
+    return computed
+
+
+def _review_inputs(film: Path, row: dict, *, video: Path | None = None,
+                   legacy: bool = False) -> tuple[dict, Path, list[tuple[str, Path]], dict]:
     shot = row["id"]
     source, duration = source_info(film)
     refs, size = _gather_still_refs(film, shot)
     if not (size.get("physical_cm") or size.get("canon_still") or any(label in ("size_diagram", "worn_scale_ref") for label, _ in refs)):
         raise ValueError("SIZE-LOCK.json: visual review requires physical_cm or a scale reference")
     refs.append(("SHOT STILL", film / "first-frames/h3" / f"{shot}-first.jpg"))
+    times = frame_times(row, duration)
     inputs = {
-        "shot_sha256": file_sha256(film / "shots" / f"{shot}.mp4"),
+        "review_version": REVIEW_VERSION,
+        "shot_sha256": file_sha256(video if video is not None else film / "shots" / f"{shot}.mp4"),
         "source_sha256": file_sha256(source),
-        "frame_times": frame_times(row, duration),
+        "frame_times": times,
+        "action_adaptations": validate_action_adaptations(row),
+        "action_windows": action_windows(row, times),
         "size_lock_sha256": file_sha256(film / "qa/SIZE-LOCK.json"),
+        "size": review_policy.size_context(size),
         "refs_sha256": {label: file_sha256(path) for label, path in refs},
     }
+    if not legacy:
+        inputs["visual_review_schema"] = review_policy.VISUAL_REVIEW_SCHEMA_VERSION
     person = film / "qa/PERSON-LOCK.json"
     if person.is_file():
         inputs["person_lock_sha256"] = file_sha256(person)
     return inputs, source, refs, size
 
 
-def _sheet_path(film: Path, shot: str, digest: str, kind: str) -> Path:
-    return film / CONTACT_DIR_NAME / f"{shot}-{digest[:12]}-{kind}.jpg"
+def _sheet_path(film: Path, shot: str, review_id: str, kind: str) -> Path:
+    return film / CONTACT_DIR_NAME / f"{shot}-{review_id}-{kind}.jpg"
 
 
-def review_shot(film: Path, shot: str, *, provider: str = "auto") -> dict:
+def _beat_inputs(film: Path, row: dict, video: Path, refs: list, size: dict, *, legacy: bool = False) -> dict:
+    digest = file_sha256(video)
+    try:
+        actual = ffprobe_duration(video)
+    except subprocess.SubprocessError as exc:
+        raise ValueError(f"{row['id']}: cannot read generated duration") from exc
+    if not math.isfinite(actual) or actual <= 0:
+        raise ValueError(f"{row['id']}: invalid generated duration")
+    count = max(6, math.ceil(actual))
+    # Start at frame zero and stop on a decodable frame before the stream ends.
+    times = [round(i * (actual - min(.075, actual / 4)) / (count - 1), 6) for i in range(count)]
+    person = film / "qa/PERSON-LOCK.json"
+    inputs = {**beats.review_context(row), "job": row["job"], "adaptation_reason": row["adaptation_reason"],
+              "review_version": REVIEW_VERSION, "review_kind": "h3-beat", "actual_sec": actual,
+              "shot_sha256": digest, "generated_times": times,
+              "size": review_policy.size_context(size), "size_lock_sha256": file_sha256(film / "qa/SIZE-LOCK.json"),
+              "refs_sha256": {label: file_sha256(path) for label, path in refs}}
+    if not legacy:
+        inputs["visual_review_schema"] = review_policy.VISUAL_REVIEW_SCHEMA_VERSION
+    if person.is_file():
+        inputs["person_lock_sha256"] = file_sha256(person)
+    return inputs
+
+
+def _beat_refs(film: Path, shot: str) -> tuple[list, dict]:
+    refs, size = _gather_still_refs(film, shot)
+    refs.append(("SHOT STILL", film / "first-frames/h3" / f"{shot}-first.jpg"))
+    return refs, size
+
+
+def _review_beat(film: Path, row: dict, video: Path, provider: str, *, record: bool) -> dict:
+    shot = row["id"]
+    refs, size = _beat_refs(film, shot)
+    inputs = _beat_inputs(film, row, video, refs, size)
+    review_id = uuid4().hex
+    dest = _sheet_path(film, shot, review_id, "beat")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="replica-beat-review-") as directory:
+        work = Path(directory)
+        frames = [(f"{i} GEN {at:.3f} SEC", extract_review_frame(video, at, work / f"gen-{i}.jpg"))
+                  for i, at in enumerate(inputs["generated_times"], 1)]
+        # Keep close-up evidence legible for longer shots by making several rows.
+        sheet = build_review_sheet(refs + frames, work / "beat.jpg", cols=6, work=work)
+        shutil.copyfile(sheet, dest)
+    inputs["beat_sheet_sha256"] = file_sha256(dest)
+    person = _load_person_lock(film)
+    prompt = (
+        f"First {len(refs)} images are our target references ({', '.join(label for label, _ in refs)}). "
+        f"The next {len(frames)} numbered images are generated frames in time order, including its first frame. "
+        f"Judge this shot's storytelling outcome as a whole. {review_policy.SHOT_SIZE_PROMPT}"
+        "Set beat_intent_shown when the required visible result is shown sufficiently and set "
+        "action_category_present when the broad action is visible across the sequence. The target visual plan gives "
+        "one way to deliver the beat. Accept a different gesture or handling sequence that visibly delivers the same "
+        "outcome and broad action. Require the observable result, such as an open compartment and its interior, "
+        "without requiring the planned finger placement, sequence of small motions, or a particular material reaction. "
+        "Accept documented product-trait substitutions when the analogous result is visible. "
+        f"Visual hook type review required: {beats.visual_hook_required(row['beat'])}. For false, return visual_hook_match true. "
+        "For a required hook, judge the broad visual device within the first three seconds, such as a quick "
+        "product reveal, an action, or an attention-grabbing first image. Motion blur, exact hand position, "
+        "lighting and precise object placement are stylistic details, not hook types. A product entering the frame "
+        "promptly and becoming obvious can satisfy an action-based product reveal. "
+        f"Tight opening composition required: {inputs['strict_hook']}. When false, return opening_composition_match true "
+        "and do not report hook_composition. "
+        "Use the check names beat_intent, beat_action, hook_strength and hook_composition with visible "
+        "evidence for any failed corresponding flag. "
+        "Check opening_composition_match by spatial relationships for an own hook or true otherwise. "
+        f"{beats.visual_directions(row)} Target visual plan: {row['job']}. "
+        f"Documented feature substitution: {row['adaptation_reason'] or 'none'}. "
+        "Distinguish visible outcomes from selling claims carried by dialogue. Do not demand extra props, "
+        "scenes or graphics just to illustrate a spoken sales context. "
+        f"The planned line is {json.dumps(row.get('spoken', ''), ensure_ascii=False)}. Audio is reviewed separately. "
+        "Give one identity_ok, product_visible and scale entry per generated frame. When product is unseen, "
+        "set product_visible false and identity_ok true unless a visibly wrong product appears. "
+        f"{PRODUCT_IDENTITY_RULE} {review_policy.SCALE_PROMPT} {OUTFIT_RULE} "
+        f"Presenter casting: {json.dumps(person.get('traits', {}), ensure_ascii=False)}. "
+        "Use the generated still and target presenter canon to judge continuity. No presenter is expected in "
+        "a product-only beat. Report any baked captions, watermarks and hallucinated attached tags. "
+        + review_policy.STILL_ISSUES
+    )
+    invalid = []
+    for attempt in range(PAIR_REVIEW_ATTEMPTS):
+        response, used = invoke_vlm([dest], prompt, BEAT_SCHEMA, provider=provider)
+        raw = save_raw(film, shot, review_id, f"beat-attempt-{attempt + 1}", response, used, inputs)
+        try:
+            decision = beat_decision(response, inputs)
+        except ValueError as exc:
+            invalid.append(raw)
+            if attempt + 1 == PAIR_REVIEW_ATTEMPTS:
+                raise
+            prompt += f" Correct the previous response: {exc}."
+        else:
+            break
+    if _beat_inputs(film, shot_row(film, shot), video, *_beat_refs(film, shot)) != {
+            k: v for k, v in inputs.items() if k != "beat_sheet_sha256"}:
+        raise ValueError(f"{shot}: beat review inputs changed during review")
+    raw = save_raw(film, shot, review_id, "beat", response, used, inputs)
+    entry = {**inputs, **decision, "provider": used, "review_id": review_id, "raw": {"beat": raw}}
+    if invalid:
+        entry["invalid_attempts"] = invalid
+    if record:
+        record_shot_review(film, shot, entry)
+    return entry
+
+
+def review_shot(film: Path, shot: str, *, provider: str = "auto", candidate_video: Path | None = None) -> dict:
     film = Path(film)
     if not SHOT_RE.fullmatch(shot):
         raise ValueError(f"Invalid shot ID: {shot}")
     row = shot_row(film, shot)
-    inputs, source, refs, size = _review_inputs(film, row)
+    vid = candidate_video if candidate_video is not None else film / "shots" / f"{shot}.mp4"
+    if "beat" in row:
+        return _review_beat(film, row, vid, provider, record=candidate_video is None)
+    inputs, source, refs, size = _review_inputs(film, row, video=vid)
+    person = _load_person_lock(film)
+    source_product = person.get("source_product")
+    leakage_note = (f"Original product to check for visible leftovers only: "
+                    f"{json.dumps(source_product, ensure_ascii=False)}. " if source_product else "")
     times = inputs["frame_times"]
     count = len(times)
-    digest = inputs["shot_sha256"]
-    vid = film / "shots" / f"{shot}.mp4"
+    windows = inputs["action_windows"]
+    review_id = uuid4().hex
     duration = ffprobe_duration(vid)
     if not math.isfinite(duration) or duration <= 0:
         raise ValueError(f"{shot}: invalid generated duration")
-    sheets = {kind: _sheet_path(film, shot, digest, kind) for kind in ("pair", "product")}
+    sheets = {kind: _sheet_path(film, shot, review_id, kind) for kind in ("pair", "product")}
+    invalid_pair_attempts = []
     with tempfile.TemporaryDirectory(prefix="replica-shot-") as directory:
         work = Path(directory)
-        source_frames, generated_frames = [], []
-        for i, at in enumerate(times, 1):
-            source_frames.append((f"{i} SRC {at['source']:.3f} SEC",
-                                  extract_review_frame(source, at["source"], work / f"src-{i}.jpg")))
+        source_frames = {key: [] for key in ACTION_SAMPLES}
+        generated_frames = []
+        for i, (at, window) in enumerate(zip(times, windows), 1):
+            aligned = extract_review_frame(source, window["aligned"], work / f"src-{i}.jpg")
+            for key, items in source_frames.items():
+                timestamp = window[key]
+                if timestamp is None:
+                    items.append((f"{i} SKIP", aligned))
+                else:
+                    frame = aligned if key == "aligned" else extract_review_frame(source, timestamp, work / f"{key}-{i}.jpg")
+                    items.append((f"{i} {key.upper()} {timestamp:.3f} SEC", frame))
             generated_at = at["generated"] * duration / row["sec"]
             generated_frames.append((f"{i} GEN {generated_at:.3f} SEC",
                                      extract_review_frame(vid, generated_at, work / f"gen-{i}.jpg")))
         if duration != row["sec"]:
             inputs["decoded_sample_times"] = [at["generated"] * duration / row["sec"] for at in times]
-        pair_sheet = build_review_sheet(source_frames + generated_frames, work / "pair.jpg", cols=count, work=work)
+        pair_sheet = build_review_sheet([item for items in source_frames.values() for item in items] + generated_frames,
+                                        work / "pair.jpg", cols=count, work=work)
         cols = max(count, len(refs))
         product_sheet = build_review_sheet(refs, work / "product.jpg", cols=cols, work=work,
                                            bottom_row=generated_frames)
 
-        pair, pair_provider = invoke_vlm(
-            [pair_sheet],
-            f"Compare {count} numbered frame pairs. Top row is the original, bottom row is the generated video. "
-            "For each pair in order, return action_match with match and a one-sentence reason about the action "
-            "and hand positions. Return framing_match for the entire shot, including camera angle, shot scale and "
-            "any unintended zoom or distance change. List all 1-based generated frame numbers that retain the "
-            "source product, and all those that retain original subtitles, watermarks or platform text. "
-            "Only compare the original and generated frames.",
-            PAIR_SCHEMA, provider=provider,
+        replacements = {i: window["replacement_action"] for i, window in enumerate(windows, 1)
+                        if window["replacement_action"] is not None}
+        skips = {i: [sample for sample in ACTION_SAMPLES if window[sample] is None]
+                 for i, window in enumerate(windows, 1) if any(window[k] is None for k in ACTION_SAMPLES)}
+        pair_prompt = (
+            f"Compare {count} numbered generated frames in the bottom row. In each column the first three rows "
+            "show the earlier, aligned and later source samples. For each generated frame in order, return "
+            "action_match with one independent boolean per source sample (earlier, aligned, later) and a "
+            "one-sentence reason about the action and hand positions. Always return false for samples marked SKIP. "
+            f"Required false SKIP fields by generated frame number: {json.dumps(skips)}. "
+            f"Replacement actions by generated frame number: {json.dumps(replacements, ensure_ascii=False)}. "
+            "For those frames only, judge the aligned action and hand positions against the declared replacement. "
+            "Set framing_match false only for a gross mismatch in camera angle, shot scale, zoom or distance. "
+            "List all 1-based generated frame numbers with the source product or original text. "
+            f"{leakage_note}"
+            "Report structured issues with check, severity, evidence and fix. Use gross_framing only for large "
+            "changes and framing or angle for minor ones."
         )
-        require_provider(pair_provider)
+        feedback = ""
+        for attempt in range(1, PAIR_REVIEW_ATTEMPTS + 1):
+            pair, pair_provider = invoke_vlm([pair_sheet], pair_prompt + feedback, PAIR_SCHEMA, provider=provider)
+            require_provider(pair_provider)
+            try:
+                _action_matches(pair, windows)
+            except ValueError as exc:
+                sheets["pair"].parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(pair_sheet, sheets["pair"])
+                invalid_inputs = {**inputs, "pair_sheet_sha256": file_sha256(sheets["pair"]),
+                                  "validation_error": str(exc)}
+                invalid_pair_attempts.append(
+                    save_raw(film, shot, review_id, f"pair-invalid-{attempt}", pair, pair_provider, invalid_inputs)
+                )
+                if attempt == PAIR_REVIEW_ATTEMPTS:
+                    raise
+                feedback = f" Previous response was invalid: {exc}. Review the same sheet and return a complete response."
+            else:
+                break
         product, product_provider = invoke_vlm(
             [product_sheet],
             f"Top row starts with these references in order: {', '.join(label for label, _ in refs)}. "
             f"Inspect all {count} numbered generated frames in the bottom row. For each in order, give identity_ok "
-            "(target colors, patterns, patches and accessories) and size_vs_spec (match, too_big, or too_small). "
+            "and a scale record. Judge target identity only against the labeled target references and report "
+            "identity issues only for visible differences in the generated frames. "
+            f"{review_policy.SCALE_PROMPT} {PRODUCT_IDENTITY_RULE} "
             f"Judge body and hand scale using SIZE-LOCK physical_cm {json.dumps(size.get('physical_cm'))} and "
-            f"the size and body-scale references. Locked presenter traits: {json.dumps(_load_person_traits(film), ensure_ascii=False)}. "
-            "Return person_consistent, no_baked_captions and no_hallucinated_tags for the full shot.",
+            f"the size and body-scale references. Apply the worn fit rule wherever applicable: "
+            f"{json.dumps(size.get('worn_rule'), ensure_ascii=False)}. "
+            f"Locked presenter traits: {json.dumps(person.get('traits') or {}, ensure_ascii=False)}. "
+            f"{OUTFIT_RULE} {source_product_rule({})} "
+            "Return person_consistent, no_baked_captions and no_hallucinated_tags for the full shot. "
+            + review_policy.STILL_ISSUES,
             PRODUCT_SCHEMA, provider=provider,
         )
         if product_provider != pair_provider:
             raise ValueError("VLM provider changed between shot reviews")
-        if _review_inputs(film, shot_row(film, shot))[0] != {k: v for k, v in inputs.items() if k != "decoded_sample_times"}:
+        if _review_inputs(film, shot_row(film, shot), video=vid)[0] != {k: v for k, v in inputs.items() if k != "decoded_sample_times"}:
             raise ValueError(f"{shot}: shot review inputs changed during review")
         for kind, path in (("pair", pair_sheet), ("product", product_sheet)):
             dest = sheets[kind]
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(path.read_bytes())
             inputs[f"{kind}_sheet_sha256"] = file_sha256(dest)
-    raw = {kind: save_raw(film, shot, digest, kind, response, pair_provider, inputs)
+    raw = {kind: save_raw(film, shot, review_id, kind, response, pair_provider, inputs)
            for kind, response in (("pair", pair), ("product", product))}
-    status, issues = shot_result(pair, product, count)
-    entry = {**inputs, "review_version": REVIEW_VERSION, "provider": pair_provider, "raw": raw,
-             "status": status, "issues": issues}
+    decision = shot_decision(pair, product, windows, size)
+    entry = {**inputs, **decision, "review_id": review_id, "provider": pair_provider, "raw": raw}
+    if invalid_pair_attempts:
+        entry["invalid_pair_attempts"] = invalid_pair_attempts
+    if candidate_video is None:
+        record_shot_review(film, shot, entry)
+    return entry
+
+
+def record_shot_review(film: Path, shot: str, entry: dict) -> None:
     path = film / VISUAL_LOCK_NAME
     data = read_strict_json(path) if path.is_file() else {"shots": {}}
     data.setdefault("shots", {})[shot] = entry
     write_json(path, data)
-    shutil.copyfile(sheets["pair"], film / CONTACT_DIR_NAME / f"{shot}.jpg")
-    return entry
+    kind = "beat" if entry.get("review_kind") == "h3-beat" else "pair"
+    shutil.copyfile(_sheet_path(film, shot, entry["review_id"], kind), film / CONTACT_DIR_NAME / f"{shot}.jpg")
 
 
-def checked_review(film: Path, row: dict, entry: dict) -> tuple[str, list[str]]:
+def checked_review(film: Path, row: dict, entry: dict, *, video: Path | None = None) -> tuple[str, list[str]]:
     sid = row["id"]
     if not isinstance(entry, dict):
         raise ValueError("missing structured review; run vlm-review-video")
@@ -188,62 +471,40 @@ def checked_review(film: Path, row: dict, entry: dict) -> tuple[str, list[str]]:
     require_provider(provider)
     if type(entry.get("review_version")) is not int or entry["review_version"] != REVIEW_VERSION:
         raise ValueError("review_version is stale or missing")
-    digest = entry.get("shot_sha256")
-    if file_sha256(film / "shots" / f"{sid}.mp4") != digest:
+    review_id = entry.get("review_id")
+    if not isinstance(review_id, str) or UUID(review_id).hex != review_id:
+        raise ValueError("invalid review_id")
+    legacy = review_policy.legacy_visual_review(entry)
+    if "beat" in row:
+        video = video if video is not None else film / "shots" / f"{sid}.mp4"
+        inputs = _beat_inputs(film, row, video, *_beat_refs(film, sid), legacy=legacy)
+        inputs["beat_sheet_sha256"] = file_sha256(_sheet_path(film, sid, review_id, "beat"))
+        if any(entry.get(key) != value for key, value in inputs.items()):
+            raise ValueError("beat review inputs changed")
+        response = read_raw(film, entry["raw"].get("beat"), sid, review_id, "beat", provider, inputs)
+        result = beat_decision(response, inputs, legacy=legacy)
+        if any(entry.get(key) != value for key, value in result.items()):
+            raise ValueError("beat verdict or issues differ from raw response or current policy")
+        return result["status"], result["issues"]
+    inputs = _review_inputs(film, row, video=video, legacy=legacy)[0]
+    if inputs["shot_sha256"] != entry.get("shot_sha256"):
         raise ValueError("shot_sha256 mismatch; video changed since review")
-    inputs = _review_inputs(film, row)[0]
     if "decoded_sample_times" in entry:
         inputs["decoded_sample_times"] = entry["decoded_sample_times"]
     for kind in ("pair", "product"):
-        inputs[f"{kind}_sheet_sha256"] = file_sha256(_sheet_path(film, sid, digest, kind))
+        inputs[f"{kind}_sheet_sha256"] = file_sha256(_sheet_path(film, sid, review_id, kind))
     for key, val in inputs.items():
         if entry.get(key) != val:
             raise ValueError(f"{key} mismatch; review inputs changed")
-    pair, product = (read_raw(film, entry["raw"].get(kind), sid, digest, kind, provider, inputs)
+    pair, product = (read_raw(film, entry["raw"].get(kind), sid, review_id, kind, provider, inputs)
                      for kind in ("pair", "product"))
-    status, issues = shot_result(pair, product, len(inputs["frame_times"]))
-    if status != entry.get("status") or issues != entry.get("issues"):
-        raise ValueError("status or issues differ from raw responses")
-    return status, issues
+    result = shot_decision(pair, product, inputs["action_windows"], inputs["size"], legacy=legacy)
+    if any(entry.get(key) != value for key, value in result.items()):
+        raise ValueError("status, frame matches or issues differ from raw responses or current policy")
+    return result["status"], result["issues"]
 
 
-def _raw_digest(entry: dict) -> str:
-    return hashlib.sha256("".join(entry["raw"][kind]["sha256"] for kind in ("pair", "product")).encode()).hexdigest()
-
-
-def _override_doc(film: Path) -> dict:
-    path = film / OVERRIDE_NAME
-    return read_strict_json(path) if path.is_file() else {"shots": {}}
-
-
-def matching_override(film: Path, sid: str, entry: dict) -> dict | None:
-    if entry.get("status") != "FAIL":
-        return None
-    row = _override_doc(film).get("shots", {}).get(sid)
-    if (isinstance(row, dict) and row.get("shot") == sid and row.get("by") == "human"
-            and isinstance(row.get("reason"), str) and row["reason"].strip()
-            and isinstance(row.get("at"), str) and row["at"].strip()
-            and row.get("shot_sha256") == entry["shot_sha256"] and row.get("review_raw_sha256") == _raw_digest(entry)):
-        return row
-    return None
-
-
-def record_human_override(film: Path, sid: str, reason: str) -> dict:
-    if not SHOT_RE.fullmatch(sid) or not reason.strip():
-        raise ValueError("override requires a valid shot ID and reason")
-    entry = read_strict_json(film / VISUAL_LOCK_NAME)["shots"][sid]
-    status, _ = checked_review(film, shot_row(film, sid), entry)
-    if status != "FAIL":
-        raise ValueError(f"{sid}: override requires a failed visual review")
-    data = _override_doc(film)
-    row = {"shot": sid, "shot_sha256": entry["shot_sha256"], "review_raw_sha256": _raw_digest(entry),
-           "reason": reason.strip(), "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "by": "human"}
-    data.setdefault("shots", {})[sid] = row
-    write_json(film / OVERRIDE_NAME, data)
-    return row
-
-
-def validate_visual_lock_data(data: dict, film: Path, shots: list, *, overrides: list | None = None) -> list[str]:
+def validate_visual_lock_data(data: dict, film: Path, shots: list) -> list[str]:
     errors = []
     for row in shots:
         sid = row["id"]
@@ -251,21 +512,7 @@ def validate_visual_lock_data(data: dict, film: Path, shots: list, *, overrides:
             entry = (data.get("shots") or {}).get(sid)
             status, issues = checked_review(film, row, entry)
             if status == "FAIL":
-                override = matching_override(film, sid, entry)
-                if not override:
-                    raise ValueError("visual review failed: " + ", ".join(issues))
-                if overrides is not None:
-                    overrides.append(override)
+                raise ValueError("visual review failed: " + ", ".join(issues))
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             errors.append(f"H3-VISUAL-LOCK.json: {sid} {exc}")
     return errors
-
-
-
-def visual_overrides(film: Path, shots: list) -> list[dict]:
-    report = read_strict_json(film / VISUAL_LOCK_NAME)
-    overrides: list[dict] = []
-    errors = validate_visual_lock_data(report, film, shots, overrides=overrides)
-    if errors:
-        raise ValueError(", ".join(errors))
-    return overrides

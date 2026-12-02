@@ -12,30 +12,45 @@ import tempfile
 import urllib.request
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 try:
-    from .reference_clip import BOX_SCHEMA, PLAN_NAME, load_source_regions, object_schema, select_generation_mode, shot_interval, shot_row, source_info, valid_box
+    from . import beats, review_policy
+    from .reference_clip import BOX_SCHEMA, PLAN_NAME, load_source_regions, object_schema, replacement_action_at, select_generation_mode, shot_interval, shot_row, source_info
     from .script_lint import SHOT_RE, read_strict_json
     from .still_qa import extract_review_frame
     from .video_qa import file_sha256
 except ImportError:
-    from reference_clip import BOX_SCHEMA, PLAN_NAME, load_source_regions, object_schema, select_generation_mode, shot_interval, shot_row, source_info, valid_box
+    import beats
+    import review_policy
+    from reference_clip import BOX_SCHEMA, PLAN_NAME, load_source_regions, object_schema, replacement_action_at, select_generation_mode, shot_interval, shot_row, source_info
     from script_lint import SHOT_RE, read_strict_json
     from still_qa import extract_review_frame
     from video_qa import file_sha256
 
 VLM_STILL_LOCK_NAME = "qa/VLM-STILL-REVIEW.json"
 PRODUCT_REFS_NAME = "qa/PRODUCT-REFS.json"
-STILL_REVIEW_VERSION = 2
+STILL_REVIEW_VERSION = 3
 RAW_DIR = "qa/vlm-raw"
-STILL_FLAGS = ("size_match", "identity_match", "person_match", "no_extra_tags")
+STILL_FLAGS = ("identity_match", "person_match", "no_extra_tags", "no_captions")
+PRODUCT_IDENTITY_RULE = (
+    "Product identity means matching the pattern, colour, appliqué, fixed trims, shape and pocket layout. "
+    "Check the documented components wherever visible. Accept normal positions of movable parts, including either side of a zipper "
+    "pull, loose straps and strap ends, and flexible pom-pom positions. Minor lace finish is not an identity change."
+)
+OUTFIT_RULE = (
+    "Judge presenter identity by face, hair and build when visible. Outfit differences are separate findings. "
+    "Small existing third-party logos on clothing and lace finish are minor."
+)
 BOOL = {"type": "boolean"}
 STILL_SCHEMA = object_schema(
     **dict.fromkeys(STILL_FLAGS, BOOL),
-    product_box=BOX_SCHEMA,
+    product_box={"anyOf": [BOX_SCHEMA, {"type": "null"}]},
     clean_refs_ok={"type": "array", "items": BOOL},
-    issues={"type": "array", "items": {"type": "string"}},
+    scale=review_policy.SCALE_SCHEMA, issues=review_policy.ISSUES_SCHEMA,
 )
+BEAT_STILL_SCHEMA = object_schema(**STILL_SCHEMA["properties"], shot_size_delta=review_policy.SHOT_SIZE_SCHEMA,
+                                 opening_composition_match=BOOL)
 END_SCHEMA = object_schema(**STILL_SCHEMA["properties"], completed_action_match=BOOL)
 
 
@@ -52,6 +67,9 @@ def _call_codex_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *, 
     cli = shutil.which("codex")
     if not cli:
         raise RuntimeError("codex CLI not found on PATH for VLM review")
+    model = os.environ.get("REPLICA_VLM_CODEX_MODEL", "").strip()
+    if any(char.isspace() for char in model):
+        raise ValueError("REPLICA_VLM_CODEX_MODEL must be a model ID")
     with tempfile.TemporaryDirectory(prefix="replica-vlm-") as td:
         sp = Path(td) / "schema.json"
         op = Path(td) / "out.json"
@@ -64,6 +82,8 @@ def _call_codex_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *, 
             "--sandbox",
             "read-only",
         ]
+        if model:
+            cmd.extend(["--model", model])
         for img in images:
             cmd.extend(["-i", str(img)])
         cmd.extend(["--output-schema", str(sp), "-o", str(op), "-"])
@@ -71,7 +91,7 @@ def _call_codex_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *, 
         if res.returncode != 0 or not op.is_file():
             detail = (res.stderr or res.stdout or "").strip()[-300:]
             raise RuntimeError(f"codex VLM review failed (rc={res.returncode}): {detail}")
-        return json.loads(op.read_text()), "codex:cli"
+        return json.loads(op.read_text()), f"codex:cli:{model}" if model else "codex:cli"
 
 
 def _call_openai_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *, timeout: int = 120) -> tuple[dict[str, Any], str]:
@@ -111,7 +131,12 @@ def _call_openai_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *,
 def invoke_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *, provider: str = "auto") -> tuple[dict[str, Any], str]:
     chosen = _resolve_provider(provider)
     if chosen == "codex":
-        return _call_codex_vlm(images, prompt, schema)
+        for attempt in range(3):
+            try:
+                return _call_codex_vlm(images, prompt, schema)
+            except (RuntimeError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+                if attempt == 2:
+                    raise
     if chosen == "openai":
         return _call_openai_vlm(images, prompt, schema)
     raise ValueError(f"Unsupported VLM provider: {chosen!r}")
@@ -159,6 +184,18 @@ def read_raw(film: Path, binding: dict, shot: str, digest: str, kind: str, provi
     return evidence.get("response")
 
 
+def bound_raw_path(film: Path, evidence: dict) -> Path:
+    require_provider(evidence.get("provider"))
+    binding = evidence["raw"]
+    path = film / binding["path"]
+    if (path.parent != film / RAW_DIR or path.suffix != ".json"
+            or file_sha256(path) != binding["sha256"]):
+        raise ValueError(f"{path.name}: raw evidence binding changed")
+    if read_strict_json(path).get("provider") != evidence["provider"]:
+        raise ValueError(f"{path.name}: raw evidence provider mismatch")
+    return path
+
+
 def _resolve_ref(film: Path, value: str) -> Path:
     if not isinstance(value, str) or not value.strip():
         raise ValueError("image reference must be a path")
@@ -193,48 +230,77 @@ def _gather_still_refs(film: Path, shot: str) -> tuple[list[tuple[str, Path]], d
         refs.append(("size_diagram", diagram))
     for key in ("worn_scale_ref", "canon_still"):
         if size.get(key):
-            path = _resolve_ref(film, size[key])
-            if key != "canon_still" or path.name != f"{shot}-first.jpg":
-                refs.append((key, path))
+            if key != "canon_still" or Path(size[key]).name != f"{shot}-first.jpg":
+                try:
+                    path = _resolve_ref(film, size[key])
+                except FileNotFoundError:
+                    if key != "canon_still" or not beats.script_film(film):
+                        raise
+                else:
+                    # Script reviews use the explicit target presenter reference, with stable references during redraw.
+                    if key != "canon_still" or not beats.script_film(film):
+                        refs.append((key, path))
+    if beats.script_film(film):
+        canon = _load_person_lock(film).get("canon_still")
+        if canon and Path(canon).name != f"{shot}-first.jpg":
+            refs.append(("presenter_canon", _resolve_ref(film, canon)))
     return refs, size
 
 
-def _load_person_traits(film: Path) -> dict:
+def _load_person_lock(film: Path) -> dict:
     path = film / "qa/PERSON-LOCK.json"
-    return read_strict_json(path).get("traits") or {} if path.is_file() else {}
+    return read_strict_json(path) if path.is_file() else {}
 
 
-def still_result(response: dict, clean_count: int, *, end: bool = False) -> tuple[str, list[str]]:
-    if not isinstance(response, dict):
-        return "FAIL", ["malformed still review"]
-    flags = STILL_FLAGS + (("completed_action_match",) if end else ())
-    issues = [flag for flag in flags if response.get(flag) is not True]
-    if not valid_box(response.get("product_box")):
-        issues.append("invalid product_box")
-    clean = response.get("clean_refs_ok")
-    if not isinstance(clean, list) or len(clean) != clean_count:
-        issues.append("missing per-image clean reference results")
-    else:
-        issues.extend(f"clean reference {i} contains dimensions or prices or could not be verified"
-                      for i, result in enumerate(clean, 1) if result is not True)
-    if issues and isinstance(response.get("issues"), list):
-        issues.extend(item for item in response["issues"] if isinstance(item, str) and item.strip())
-    return ("FAIL" if issues else "PASS"), issues
+def _load_person_traits(film: Path) -> dict:
+    return _load_person_lock(film).get("traits") or {}
 
 
-def _still_inputs(film: Path, shot: str, still: Path, refs: list[tuple[str, Path]], *, end: bool) -> dict:
+def source_product_rule(person: dict) -> str:
+    product = person.get("source_product")
+    return ("Exclude the source product and its attached parts from presenter and wardrobe comparisons, "
+            "including worn bags, harnesses, pouches and straps. This also applies if they are mentioned "
+            "in older outfit notes."
+            + (f" The source product is {product}." if product else ""))
+
+
+def still_result(response: dict, context: dict, *, legacy: bool = False) -> dict:
+    result = review_policy.still_review(response, context, legacy=legacy)
+    return {**result, "issues": [item["evidence"] for item in result["blocking_issues"]],
+            "failure_categories": list(dict.fromkeys(item["check"] for item in result["blocking_issues"]))}
+
+
+def _still_inputs(film: Path, shot: str, still: Path, refs: list[tuple[str, Path]], *, end: bool,
+                  legacy: bool = False) -> dict:
+    source, duration = source_info(film)
+    row = shot_row(film, shot)
+    start, stop = shot_interval(row, duration)
+    script = "beat" in row
+    regions = None if script else load_source_regions(film)
+    at = stop - min(0.1, (stop - start) / 2) if end else start
     inputs = {
         "still_sha256": file_sha256(still),
         "refs_sha256": {label: file_sha256(path) for label, path in refs},
         "size_lock_sha256": file_sha256(film / "qa/SIZE-LOCK.json"),
+        "size": review_policy.size_context(read_strict_json(film / "qa/SIZE-LOCK.json")),
+        "review_kind": "still-end" if end else "still-first",
+        "clean_count": sum(label.startswith("clean-") for label, _ in refs),
+        "source_sha256": file_sha256(source), "source_span": [start, stop], "source_time": at,
+        "product_required": row["beat"]["product_visible"] if script else any(
+            region["t0"] <= at < region["t1"] for region in regions["product_regions"]),
     }
+    if not legacy:
+        inputs["visual_review_schema"] = review_policy.VISUAL_REVIEW_SCHEMA_VERSION
     person = film / "qa/PERSON-LOCK.json"
-    if person.is_file():
+    if script:
+        inputs.update(beats.review_context(row), job=row["job"],
+                      target_person={k: _load_person_lock(film).get(k) for k in ("traits", "place", "canon_still")})
+    elif person.is_file():
         inputs["person_lock_sha256"] = file_sha256(person)
     if end:
-        source, duration = source_info(film)
-        inputs["source_sha256"] = file_sha256(source)
-        inputs["source_span"] = list(shot_interval(shot_row(film, shot), duration))
+        replacement = replacement_action_at(row, at)
+        if replacement is not None:
+            inputs["replacement_action"] = replacement
         inputs["first_sha256"] = file_sha256(still.with_name(f"{shot}-first.jpg"))
     return inputs
 
@@ -246,54 +312,79 @@ def _review_still(film: Path, shot: str, kind: str, provider: str) -> dict:
     inputs = _still_inputs(film, shot, still, refs, end=end)
     images = [path for _, path in refs]
     labels = [label for label, _ in refs]
-    clean_count = sum(label.startswith("clean-") for label in labels)
+    person = _load_person_lock(film)
     with tempfile.TemporaryDirectory(prefix="replica-still-") as directory:
+        source, _ = source_info(film)
         if end:
-            source, _ = source_info(film)
-            start, stop = inputs["source_span"]
-            at = stop - min(0.1, (stop - start) / 2)
-            images.extend([still.with_name(f"{shot}-first.jpg"), extract_review_frame(source, at, Path(directory) / "source-end.jpg")])
-            labels.extend(["start_still", "source_completed_pose"])
+            images.append(still.with_name(f"{shot}-first.jpg"))
+            labels.append("start_still")
+        if "beat" not in inputs:
+            images.append(extract_review_frame(source, inputs["source_time"], Path(directory) / "source.jpg"))
+            labels.append("source_completed_pose" if end else "source_frame")
         images.append(still)
         labels.append("candidate")
         prompt = (
-            "Independently review the candidate image. Images in order: " + ", ".join(labels) + ".\n"
-            f"SIZE-LOCK physical_cm {json.dumps(size.get('physical_cm'))}. Use body and hand proportions and the "
-            f"provided scale references. Locked presenter traits: {json.dumps(_load_person_traits(film), ensure_ascii=False)}. "
-            "For the candidate, set size_match against those references and physical dimensions. Set identity_match only "
-            "if the target colors, patterns, patches and accessories match. Set person_match for presenter and outfit "
-            "continuity, including visible hands in close-ups. Set no_extra_tags only when there are no invented tags or "
-            "overlays. Return product_box as [left, top, width, height] normalized to the full candidate frame. "
+            "Independently review the candidate image. Images in order: " + ", ".join(labels) + ". "
+            f"Locked presenter traits: {json.dumps(person.get('traits') or {}, ensure_ascii=False)}. "
+            f"{review_policy.STILL_ISSUES} {review_policy.SCALE_PROMPT} {PRODUCT_IDENTITY_RULE} "
+            f"{OUTFIT_RULE} {source_product_rule(person)} "
+            "Set identity_match and no_extra_tags for target identity and invented attached product tags. "
+            "Set person_match based on identity. Set no_captions for added text, watermarks or overlays. "
+            "Return product_box as [left, top, width, height] normalized to the full candidate frame or null "
+            "if the target is absent. "
+            f"Target product visibility required at this source timestamp: {inputs['product_required']}. "
             "For each clean reference in order, clean_refs_ok is true only if it has no dimension labels or prices. "
-            "The size_diagram is a review-only reference. Explain failed checks in issues."
+            "The size_diagram is a review-only reference. "
+            f"Worn rule: {size.get('worn_rule', '')}"
         )
         if end:
-            prompt += (" Check completed_action_match by comparing the candidate's completed pose, action, hands, and "
-                       "framing to source_completed_pose. Compare person and setting to start_still.")
-        response, used_provider = invoke_vlm(images, prompt, END_SCHEMA if end else STILL_SCHEMA, provider=provider)
+            prompt += (" For completed_action_match, check completed pose, hands and framing against "
+                       "source_completed_pose. Compare person and setting to start_still.")
+            if "replacement_action" in inputs:
+                prompt += f" Judge the action at this frame against the declared replacement: {inputs['replacement_action']}."
+            else:
+                prompt += " Judge the action against source_completed_pose."
+        schema = END_SCHEMA if end else STILL_SCHEMA
+        if "beat" in inputs:
+            row = shot_row(film, shot)
+            schema = BEAT_STILL_SCHEMA
+            prompt += (
+                f" {beats.visual_directions(row)} Target visual plan: {row['job']}. "
+                f"{review_policy.SHOT_SIZE_PROMPT}"
+                "For opening_composition_match, check spatial relationships described for an own hook; otherwise return true. "
+                "The opening can precede the completed action. Recognize the target presenter from earlier labeled "
+                "canon or casting description. Absence of person is correct for a product-only beat."
+            )
+        response, used_provider = invoke_vlm(images, prompt, schema, provider=provider)
     if _still_inputs(film, shot, still, _gather_still_refs(film, shot)[0], end=end) != inputs:
         raise ValueError(f"{shot}: still review inputs changed during review")
-    verdict, issues = still_result(response, clean_count, end=end)
-    raw = save_raw(film, shot, inputs["still_sha256"], f"still-{kind}", response, used_provider, inputs)
-    return {**inputs, "review_version": STILL_REVIEW_VERSION, "provider": used_provider, "raw": raw,
-            "product_box": response.get("product_box") if isinstance(response, dict) else None,
-            "verdict": verdict, "issues": issues}
+    review_id = uuid4().hex
+    raw = save_raw(film, shot, review_id, f"still-{kind}", response, used_provider, inputs)
+    result = still_result(response, inputs)
+    return {**inputs, **result, "review_version": STILL_REVIEW_VERSION, "review_id": review_id, "provider": used_provider, "raw": raw,
+            "product_box": response["product_box"]}
 
 
-def review_still_with_vlm(film: Path, shot: str, *, provider: str = "auto") -> dict:
+def review_still_with_vlm(film: Path, shot: str, *, provider: str = "auto", reuse_first: bool = False) -> dict:
     film = Path(film)
     if not SHOT_RE.fullmatch(shot):
         raise ValueError(f"Invalid shot ID: {shot}")
     row = shot_row(film, shot)
     path = film / VLM_STILL_LOCK_NAME
     doc = read_strict_json(path) if path.is_file() else {"shots": {}}
-    entry = _review_still(film, shot, "first", provider)
+    if reuse_first:
+        previous = doc["shots"].get(shot)
+        response = _checked_still(film, shot, previous, "first")
+        entry = {key: value for key, value in previous.items() if key != "end"}
+    else:
+        entry = _review_still(film, shot, "first", provider)
     doc["shots"][shot] = entry
     write_json(path, doc)
     if entry["verdict"] != "PASS":
         return entry
-    response = _checked_still(film, shot, entry, "first")
-    mode = select_generation_mode(film, row, response["product_box"])
+    if not reuse_first:
+        response = _checked_still(film, shot, entry, "first")
+    mode = beats.SCRIPT_STILL_MODE if "beat" in row else select_generation_mode(film, row, response["product_box"])
     plan_path = film / PLAN_NAME
     plan = read_strict_json(plan_path)
     current = next(s for s in plan["shots"] if s["id"] == shot)
@@ -317,18 +408,22 @@ def _checked_still(film: Path, sid: str, entry: dict, kind: str) -> dict:
     still = film / "first-frames/h3" / f"{sid}-{kind}.jpg"
     refs, _ = _gather_still_refs(film, sid)
     end = kind == "end"
-    inputs = _still_inputs(film, sid, still, refs, end=end)
+    legacy = review_policy.legacy_visual_review(entry)
+    inputs = _still_inputs(film, sid, still, refs, end=end, legacy=legacy)
     if inputs["refs_sha256"] != entry.get("refs_sha256"):
         raise ValueError(f"{kind} still reference sha256 mismatch; rerun still review")
     for key, digest in inputs.items():
         if entry.get(key) != digest:
             raise ValueError(f"{kind} still {key} mismatch; rerun still review")
-    response = read_raw(film, entry.get("raw"), sid, inputs["still_sha256"], f"still-{kind}", entry["provider"], inputs)
-    verdict, issues = still_result(response, sum(label.startswith("clean-") for label, _ in refs), end=end)
-    if entry.get("verdict") != verdict or entry.get("issues") != issues:
-        raise ValueError(f"{kind} still verdict or issues differ from raw response")
-    if verdict != "PASS":
-        raise ValueError(f"{kind} still verdict!=PASS: " + ", ".join(issues))
+    review_id = entry.get("review_id")
+    if not isinstance(review_id, str) or not re.fullmatch(r"[0-9a-f]{32}", review_id):
+        raise ValueError("invalid still review_id")
+    response = read_raw(film, entry.get("raw"), sid, review_id, f"still-{kind}", entry["provider"], inputs)
+    result = still_result(response, inputs, legacy=legacy)
+    if any(entry.get(key) != value for key, value in result.items()):
+        raise ValueError(f"{kind} still verdict or issues differ from raw response or current policy")
+    if result["verdict"] != "PASS":
+        raise ValueError(f"{kind} still verdict!=PASS: " + ", ".join(result["issues"]))
     if entry.get("product_box") != response["product_box"]:
         raise ValueError(f"{kind} still product_box differs from raw response")
     return response
@@ -337,7 +432,7 @@ def _checked_still(film: Path, sid: str, entry: dict, kind: str) -> dict:
 def validate_vlm_still_review_data(data: dict, film: Path, shots: list) -> list[str]:
     errors = []
     try:
-        regions = load_source_regions(film)
+        regions = None if beats.script_film(film) else load_source_regions(film)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return [f"VLM-STILL-REVIEW.json: {exc}"]
     for row in shots:
@@ -347,7 +442,7 @@ def validate_vlm_still_review_data(data: dict, film: Path, shots: list) -> list[
             if not isinstance(entry, dict):
                 raise ValueError("missing structured still review")
             result = _checked_still(film, sid, entry, "first")
-            mode = select_generation_mode(film, row, result["product_box"], regions)
+            mode = beats.SCRIPT_STILL_MODE if "beat" in row else select_generation_mode(film, row, result["product_box"], regions)
             if row.get("generation_mode") != mode:
                 raise ValueError("generation_mode missing or stale; rerun vlm-review-still")
             if mode["mode"] == "first_frame":

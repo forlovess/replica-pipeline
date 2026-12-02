@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from replica_pipeline import assemble_tools, asr_verify, h3_submit, hypit_bridge, matrix_audit, pipeline, script_lint, still_qa, superres, vlm_review, voice_lock
+from replica_pipeline import action_adaptations, assemble_tools, asr_verify, h3_submit, hypit_bridge, matrix_audit, pipeline, script_lint, still_qa, superres, vlm_review, voice_lock
 
 
 def write_json(path, document):
@@ -47,13 +47,13 @@ class ScriptContractTests(unittest.TestCase):
             qa.mkdir()
             (film / 'prompts').mkdir()
             (film / 'source.mp4').write_bytes(b'source')
-            write_json(qa / 'source.json', {'path': 'source.mp4', 'duration': 6, 'cuts_count': 2})
-            write_json(qa / 'cuts.json', {'cuts': [{'t': 1}, {'t': 3}]})
+            write_json(qa / 'source.json', {'path': 'source.mp4', 'duration': 6, 'cuts_count': 1})
+            write_json(qa / 'cuts.json', {'cuts': [{'t': 4}]})
             write_json(qa / 'source-regions.json', {
                 'source_sha256': hashlib.sha256(b'source').hexdigest(),
                 'text_regions': [], 'product_regions': [],
                 'segments': [{'t0': start, 't1': end, 'kind': 'product_demo'}
-                             for start, end in ((0, 1), (1, 3), (3, 6))],
+                             for start, end in ((0, 4), (4, 6))],
             })
             (qa / 'presenter-place.md').write_text('Presenter and location')
             self.assertIn('silent_source', pipeline.validate_source(film)[0])
@@ -62,6 +62,16 @@ class ScriptContractTests(unittest.TestCase):
             write_json(qa / 'vo-density.json', {'source_chars': 4, 'remake_chars': 4, 'ratio': 1})
             plan = {'source_basis': 'scene_merge', 'shots': [{'id': 'S01', 'sec': 4, 't0': 0, 't1': 4, 'spoken': '先看做工。'}]}
             write_json(qa / 'REBEAT-PLAN.json', plan)
+            (film / 'product.jpg').write_bytes(b'product')
+            write_json(qa / 'PRODUCT-REFS.json', {'clean': ['product.jpg']})
+            write_json(qa / 'SIZE-LOCK.json', {'source': 'first_frame'})
+            with (
+                mock.patch.object(action_adaptations, 'extract_review_frame', side_effect=lambda *args: args[-1]),
+                mock.patch.object(action_adaptations, 'build_review_sheet', side_effect=lambda _, path, **kw: path),
+                mock.patch.object(action_adaptations, 'invoke_vlm',
+                                  return_value=({'action_adaptations': []}, 'codex:cli')),
+            ):
+                action_adaptations.propose_adaptations(film)
             prompt = film / 'prompts/S01.txt'
             prompt.write_text('<Picture 1><d>先看做工。</d>')
             pipeline.save(film, pipeline.blank_state(film.name))
@@ -76,7 +86,7 @@ class ScriptContractTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'BRIEF-RULES'):
                 script_lint.compile_script_contract(film)
             (qa / 'BRIEF-RULES.json').unlink()
-            write_json(qa / 'cuts.json', {'cuts': [{'t': 1}, {'t': 4}]})
+            write_json(qa / 'cuts.json', {'cuts': [{'t': 3}]})
             self.assertEqual(pipeline.cmd_preflight(args), 2)
             write_json(qa / 'vo-density.json', {'source_chars': 99, 'remake_chars': 99, 'ratio': 1})
             self.assertIn('expected source_chars=4', pipeline.validate_vo_density(film)[0])
@@ -108,6 +118,172 @@ class ScriptContractTests(unittest.TestCase):
 
 
 class ShotMeaningTests(unittest.TestCase):
+    def test_hypit_passages_prefer_text_and_fall_back_to_words_in_order(self):
+        transcript = {'schema': 'hypit.transcript@1', 'passages': [
+            {'text': '這 個 包', 'words': [{'text': '不用這個'}]},
+            {'text': ' ', 'words': [{'word': '只要'}, {'text': '９９'}, {'text': '元'}]},
+        ]}
+        recognized = asr_verify.transcript_text(transcript)
+        self.assertEqual(recognized, '這 個 包 只要 ９９ 元')
+        self.assertEqual(asr_verify.compare_meaning('這個包只要九十九元', recognized)['coverage'], 1.0)
+
+    def test_empty_hypit_passages_represent_silence(self):
+        self.assertEqual(asr_verify.transcript_text({'schema': 'hypit.transcript@1', 'passages': []}), '')
+
+    def test_invalid_asr_is_a_tool_error_not_a_meaning_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            for folder in ('shots', 'prompts', 'qa/asr'):
+                (film / folder).mkdir(parents=True)
+            (film / 'shots/S01.mp4').write_bytes(b'shot')
+            (film / 'prompts/S01.txt').write_text('<HOST><d>這個包好看。</d>')
+            asr_path = film / 'qa/asr/S01.json'
+            for output in ('{invalid', '{"passages": null}', '{"passages": [{"words": [{}]}]}'):
+                with self.subTest(output=output):
+                    asr_path.write_text(output)
+                    with self.assertRaisesRegex(asr_verify.ASRToolError, r'S01: .*S01\.json'):
+                        asr_verify.verify_shot_meaning(film, 'S01')
+                    self.assertFalse((film / 'qa/H3-MEANING.json').exists())
+
+    def test_hypit_transcribes_using_configured_project_outside_cwd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            film = root / 'film'
+            project = root / 'hypit-project'
+            project.mkdir()
+            write_json(project / 'package.json', {'hypit': {'project': True}})
+            for folder in ('shots', 'prompts', 'qa'):
+                (film / folder).mkdir(parents=True)
+            video = film / 'shots/S01.mp4'
+            video.write_bytes(b'shot')
+            (film / 'prompts/S01.txt').write_text('<HOST><d>這個包好看。</d>')
+
+            def transcribe(command, **kwargs):
+                self.assertEqual(command[command.index('--project') + 1], str(project))
+                self.assertIn(str(video), command)
+                write_json(Path(command[command.index('--to') + 1]), {
+                    'schema': 'hypit.transcript@1', 'passages': [{'text': '這 個 包 好 看。'}],
+                })
+
+            with mock.patch.dict(os.environ, {'REPLICA_HYPIT_PROJECT': str(project)}), mock.patch.object(
+                asr_verify.shutil, 'which', return_value='/mock/bin/hypit'
+            ), mock.patch.object(asr_verify.subprocess, 'run', side_effect=transcribe) as run:
+                self.assertEqual(asr_verify.verify_shot_meaning(film, 'S01')['verdict'], 'PASS')
+            run.assert_called_once()
+            self.assertEqual(asr_verify.validate_meaning_lock_data(film, ['S01']), [])
+
+    def test_hypit_tool_errors_are_distinct_from_meaning_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory).resolve()
+            video = film / 'shot.mp4'
+            asr = film / 'asr.json'
+            manifest = film / 'package.json'
+            with mock.patch.dict(os.environ, {'REPLICA_HYPIT_PROJECT': str(film)}), mock.patch.object(
+                asr_verify.shutil, 'which', return_value=None
+            ) as which, mock.patch.object(asr_verify.subprocess, 'run') as run:
+                with self.assertRaisesRegex(asr_verify.ASRToolError, 'hypit executable not found'):
+                    asr_verify._transcribe(film, 'S01', video, asr, 'zh')
+                run.assert_not_called()
+
+                which.return_value = '/mock/bin/hypit'
+                write_json(manifest, {'hypit': {'project': False}})
+                with self.assertRaisesRegex(asr_verify.ASRToolError, 'REPLICA_HYPIT_PROJECT.*not a Hypit project'):
+                    asr_verify._transcribe(film, 'S01', video, asr, 'zh')
+                run.assert_not_called()
+
+                write_json(manifest, {'hypit': {'project': True}})
+                run.side_effect = subprocess.CalledProcessError(1, 'hypit', output='CLI_ERROR runtime not configured')
+                with self.assertRaisesRegex(asr_verify.ASRToolError, 'CLI_ERROR runtime not configured'):
+                    asr_verify._transcribe(film, 'S01', video, asr, 'zh')
+                run.assert_called_once()
+                self.assertFalse(asr.exists())
+
+                def invalid_transcript(command, **kwargs):
+                    write_json(Path(command[command.index('--to') + 1]), {
+                        'schema': 'hypit.transcript@1', 'passages': [{'words': [{}]}],
+                    })
+
+                run.side_effect = invalid_transcript
+                with self.assertRaisesRegex(asr_verify.ASRToolError, 'passages contain no readable text or words'):
+                    asr_verify._transcribe(film, 'S01', video, asr, 'zh')
+                self.assertFalse(asr.exists())
+                self.assertFalse(asr.with_suffix('.transcribing.json').exists())
+
+    def test_asr_accepts_traditional_transcript_for_simplified_script(self):
+        expected = '这扇门开了，这双鞋不会打滑，只要两百元。'
+        recognized = '這扇門開了，這雙鞋不會打滑，只要兩百元。'
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            for folder in ('shots', 'prompts', 'qa/asr'):
+                (film / folder).mkdir(parents=True)
+            (film / 'shots/S01.mp4').write_bytes(b'shot')
+            (film / 'prompts/S01.txt').write_text(f'<HOST><d>{expected}</d>')
+            asr_path = film / 'qa/asr/S01.json'
+            transcript = {'schema': 'hypit.transcript@1', 'passages': [{'text': recognized}]}
+            write_json(asr_path, transcript)
+
+            result = asr_verify.verify_shot_meaning(film, 'S01', asr_path=asr_path)
+            self.assertEqual(result['verdict'], 'PASS')
+            self.assertEqual(result['coverage'], 1.0)
+            self.assertEqual(result['cer'], 0.0)
+            self.assertEqual(result['issues'], [])
+            self.assertEqual(result['recognized'], recognized)
+            self.assertEqual(asr_verify.validate_meaning_lock_data(film, ['S01']), [])
+
+    def test_asr_accepts_homophones_and_reports_glyph_differences(self):
+        expected = '出门就看中这一只。粉格美乐蒂双肩包，打开有主袋和拉链内袋，前袋、侧袋也清楚。'
+        recognized = '出门就看重这一纸。粉格美乐地双肩包，打开有主带和拉鍊内带，前带、側带也清楚。'
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            for folder in ('shots', 'prompts', 'qa/asr'):
+                (film / folder).mkdir(parents=True)
+            (film / 'shots/S01.mp4').write_bytes(b'shot')
+            (film / 'prompts/S01.txt').write_text(f'<HOST><d>{expected}</d>')
+            write_json(film / 'qa/asr/S01.json', {'text': recognized})
+            result = asr_verify.verify_shot_meaning(film, 'S01')
+            self.assertEqual(result['issues'], [])
+            self.assertEqual(result['verdict'], 'PASS')
+            self.assertEqual((result['coverage'], result['cer']), (1.0, 0.0))
+            self.assertAlmostEqual(result['glyph_cer'], 9 / 33)
+            self.assertEqual(result['homophones_accepted'], ['中→重', '只→纸', '蒂→地', '袋→带', '链→鍊', '侧→側'])
+            self.assertIn('链→鍊', (film / 'qa/H3-MEANING.md').read_text())
+            self.assertEqual(asr_verify.validate_meaning_lock_data(film, ['S01']), [])
+            lock = film / 'qa/H3-MEANING.json'
+            row = json.loads(lock.read_text())['shots']['S01']
+            row.pop('homophones_accepted')
+            row.pop('glyph_cer')
+            write_json(lock, {'shots': {'S01': row}})
+            self.assertEqual(asr_verify.validate_meaning_lock_data(film, ['S01']), [])
+            row['cer'] = 9 / 33
+            write_json(lock, {'shots': {'S01': row}})
+            self.assertTrue(asr_verify.validate_meaning_lock_data(film, ['S01']))
+
+    def test_asr_critical_words_stay_strict(self):
+        for expected, recognized in (('一只', '一纸'), ('一只', '1纸'), ('只要9.9元', '只要九点九元'), ('不能', '布能'),
+                                     ('非卖品', '飞卖品'), ('拉链和侧袋', '拉鍊和側带')):
+            with self.subTest(expected=expected, recognized=recognized):
+                self.assertEqual(asr_verify.compare_meaning(expected, recognized)['verdict'], 'PASS')
+        for expected, recognized in (('一只', '两只'), ('四只', '似只'), ('能', '不能'),
+                                     ('不能', '能'), ('布能', '不布能'), ('这是非卖品', '这是卖品')):
+            with self.subTest(expected=expected, recognized=recognized):
+                result = asr_verify.compare_meaning(expected, recognized)
+                self.assertEqual(result['verdict'], 'FAIL')
+                self.assertIn('number or negation changed', result['issues'])
+        self.assertEqual(asr_verify.compare_meaning('拉链和侧袋', '今天外面下大雨')['verdict'], 'FAIL')
+
+    def test_caption_alignment_uses_hypit_word_timings_and_homophones(self):
+        with tempfile.TemporaryDirectory() as directory:
+            asr = Path(directory) / 'asr.json'
+            write_json(asr, {'format': 'hypit.transcript@1', 'passages': [{'words': [
+                {'text': char, 'start_seconds': i, 'end_seconds': i + 0.5}
+                for i, char in enumerate('看重这一纸')
+            ]}]})
+            chars = assemble_tools.asr_chars(asr)
+            phrases = [{'spoken': '看中这一只', 'display': '看中这一只'}]
+            aligned = assemble_tools._projected_alignment(phrases, chars, shot='S01')
+            self.assertEqual(aligned, [('看中这一只', chars[0], chars[4], None)])
+            self.assertEqual((chars[0]['start'], chars[4]['end']), (0, 4.5))
+
     def test_asr_detects_substitutions_omissions_and_tampering(self):
         expected = '只要九十九元，包内有拉链，不能水洗。'
         for bad in ('只要九十八元，包内有拉链，不能水洗。', '只要99元，包内有磁扣，不能水洗。',
@@ -140,15 +316,17 @@ class ShotMeaningTests(unittest.TestCase):
             write_json(task, {'task_id': 'same-id', 'state': 'NEEDS_ACCEPTANCE'})
             asr = film / 'qa/asr/S01.json'
             write_json(asr, {'text': '这个包好看。'})
+            from replica_pipeline import review_policy
+            rejected = review_policy.evaluate([review_policy.issue("action_match", "wrong action", "match the action")])
             with mock.patch.object(h3_submit, 'pipeline_require'), mock.patch.object(
-                h3_submit, 'review_shot', return_value={'status': 'FAIL', 'issues': ['wrong action']}
+                h3_submit, 'review_shot', return_value={**rejected, 'status': 'FAIL', 'issues': ['wrong action']}
             ):
                 with self.assertRaisesRegex(ValueError, 'wrong action'):
                     h3_submit.accept_downloaded_shot(film, 'S01')
             self.assertFalse(voice_lock.voice_meta_path(film).exists())
             self.assertEqual(json.loads(task.read_text())['state'], 'NEEDS_ACCEPTANCE')
             with mock.patch.object(h3_submit, 'pipeline_require'), mock.patch.object(
-                h3_submit, 'review_shot', return_value={'status': 'PASS', 'issues': []}
+                h3_submit, 'review_shot', return_value={**review_policy.evaluate([]), 'status': 'PASS', 'issues': []}
             ) as review:
                 result = h3_submit.accept_downloaded_shot(film, 'S01')
                 review.assert_called_once_with(film.resolve(), 'S01', provider='auto')
@@ -158,6 +336,35 @@ class ShotMeaningTests(unittest.TestCase):
 
 
 class AssemblyTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'ffmpeg required')
+    def test_mixed_h3_sizes_keep_default_delivery_dimensions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            for folder in ('shots', 'qa'):
+                (film / folder).mkdir()
+            shots = [{'id': 'S01', 'sec': 2, 'silent': True}, {'id': 'S02', 'sec': 2, 'silent': True}]
+            write_json(film / 'qa/REBEAT-PLAN.json', {'shots': shots})
+            for row, size, color in zip(shots, ('480x864', '576x1024'), ('red', 'blue')):
+                subprocess.run(['ffmpeg', '-y', '-v', 'error', '-f', 'lavfi', '-i', f'color={color}:s={size}:r=24:d=2',
+                                '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-shortest',
+                                '-c:v', 'libx264', '-c:a', 'aac', str(film / 'shots' / f'{row["id"]}.mp4')], check=True)
+            with mock.patch('sys.stdout', new_callable=io.StringIO) as stdout:
+                self.assertEqual(pipeline.cmd_inspect_shots(argparse.Namespace(film=film, shot=None)), 0)
+            self.assertEqual([entry['shot'] for entry in json.loads(stdout.getvalue())['shots']], ['S01', 'S02'])
+            output = assemble_tools.assemble_film(film, skip_gate=True, allow_uncaptioned=True)
+            captioned = Path(output['captioned'])
+            self.assertEqual(output['assemble_check']['caption_font_px'], 56)
+            clips = film / 'qa/assemble-work/clips'
+            for path in (captioned, clips / 'S01.mp4', clips / 'S02.mp4'):
+                info = superres._probe(path)
+                self.assertEqual((info['width'], info['height']), (1152, 2048))
+            self.assertAlmostEqual(superres._probe(captioned)['duration'], 4, delta=0.1)
+            upscaled = film / 'upscaled.mp4'
+            subprocess.run(['ffmpeg', '-v', 'error', '-i', str(captioned), '-vf', 'scale=iw*2:ih*2',
+                            '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'copy', str(upscaled)], check=True)
+            info = superres._verify_video(captioned, upscaled)
+            self.assertEqual((info['width'], info['height']), (2304, 4096))
+
     def test_lookahead_and_timeline_validation(self):
         graph = assemble_tools.build_ducking_filter(total_dur=7, lookahead_ms=190)
         self.assertEqual(graph.count('adelay=190'), 2)
@@ -252,8 +459,16 @@ class MatrixAndSuperresTests(unittest.TestCase):
             write_json(policy, {'allowed_bgm_sha256': [hashlib.sha256(b'shared').hexdigest()]})
             (batch / '02-two/first-frames/h3/S01-first.jpg').write_bytes(b'different')
             (batch / '02-two/qa/VO-REMAKE.md').write_text('背带调起来很方便。')
-            self.assertTrue(matrix_audit.audit_matrix(batch, policy_path=policy)['ok'])
-            self.assertIn('Allowed: bgm', (batch / 'MATRIX-AUDIT.md').read_text())
+            adaptation = {'t0': 0.2, 't1': 0.8, 'source_action': 'Fold the bag',
+                          'replacement_action': 'Lift the backpack', 'reason': 'Rigid frame'}
+            write_json(batch / '02-two/qa/REBEAT-PLAN.json',
+                       {'shots': [{'id': 'S01', 'action_adaptations': [adaptation]}]})
+            report = matrix_audit.audit_matrix(batch, policy_path=policy)
+            self.assertTrue(report['ok'])
+            self.assertEqual(report['action_adaptations'], {str((batch / '02-two').resolve()): {'S01': [adaptation]}})
+            markdown = (batch / 'MATRIX-AUDIT.md').read_text()
+            self.assertIn('Allowed: bgm', markdown)
+            self.assertIn('02-two S01 (0.2–0.8 s) Fold the bag → Lift the backpack (Rigid frame)', markdown)
 
     def test_superres_chunks_resume_and_verified_download(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -112,7 +112,8 @@ def validate_person_lock_data(data: dict, film: Path, shots: list) -> list[str]:
         if str(st).upper() != "PASS":
             errs.append(f"PERSON-LOCK.json: {sid} person not PASS")
             continue
-        for flag in ("same_person", "same_outfit", "same_place"):
+        flags = () if "policy_sha256" in entry.get("evidence", {}) else ("same_person", "same_outfit", "same_place")
+        for flag in flags:
             if entry.get(flag) is not True:
                 errs.append(f"PERSON-LOCK.json: {sid} {flag} must be true")
         rec_hash = entry.get("still_sha256")

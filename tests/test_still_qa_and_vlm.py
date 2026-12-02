@@ -22,6 +22,7 @@ from replica_pipeline.still_qa import (  # noqa: E402
     apply_product_review,
     build_product_lock,
     check_still_geometry,
+    extract_review_frame,
     inspect_film_stills,
     render_label_ppm,
     validate_product_lock_data,
@@ -41,6 +42,24 @@ def _make_jpg(path: Path, w: int = 576, h: int = 1024) -> None:
         stderr=subprocess.DEVNULL,
         check=True,
     )
+
+
+class ReviewFrameTests(unittest.TestCase):
+    def test_extracts_tv_range_video_after_audio_stream_and_rejects_missing_frame(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, frame = root / "source.mp4", root / "frame.jpg"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc", "-f", "lavfi", "-i",
+                            "color=blue:s=32x48:r=24:d=1", "-map", "0:a:0", "-map", "1:v:0", "-t", "1",
+                            "-c:v", "libx264", "-color_range", "tv", "-c:a", "aac", str(source)], check=True)
+            extract_review_frame(source, .5, frame)
+            image = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,color_range",
+                                             "-of", "csv=p=0", str(frame)], text=True).strip()
+            self.assertEqual(image, "mjpeg,pc")
+            before = frame.read_bytes()
+            with self.assertRaisesRegex(ValueError, r"source\.mp4.*10\.000s"):
+                extract_review_frame(source, 10, frame)
+            self.assertEqual(frame.read_bytes(), before)
 
 
 class StillGeometryAndProductLockTests(unittest.TestCase):
@@ -170,12 +189,15 @@ class VlmReviewTests(unittest.TestCase):
         _make_jpg(self.still)
         (self.film / "product.jpg").write_bytes(b"product")
         self.passing = {
-            "size_match": True, "identity_match": True, "person_match": True, "no_extra_tags": True,
+            "identity_match": True, "person_match": True, "no_extra_tags": True, "no_captions": True,
+            "scale": {"mode": "detail", "carry": "not_worn", "measurements": [], "bottom_above_waist": None},
             "product_box": [0, 0, 0.4, 0.5], "clean_refs_ok": [True], "issues": [],
         }
 
     def _review(self, response):
-        with mock.patch("replica_pipeline.vlm_review.invoke_vlm", return_value=(response, "codex:cli")) as mocked:
+        with mock.patch("replica_pipeline.vlm_review.extract_review_frame", return_value=self.still), mock.patch(
+            "replica_pipeline.vlm_review.invoke_vlm", return_value=(response, "codex:cli")
+        ) as mocked:
             entry = review_still_with_vlm(self.film, "S01")
             self.assertNotIn("verdict", mocked.call_args.args[2]["properties"])
         return entry
@@ -186,7 +208,7 @@ class VlmReviewTests(unittest.TestCase):
         return validate_vlm_still_review_data(doc, self.film, json.loads(self.plan.read_text())["shots"])
 
     def test_still_verdict_is_computed_and_recomputed(self):
-        entry = self._review({**self.passing, "verdict": "PASS", "size_match": False})
+        entry = self._review({**self.passing, "verdict": "PASS", "identity_match": False})
         self.assertEqual(entry["verdict"], "FAIL")
         self.assertIn("verdict!=PASS", self._validate()[0])
         self.assertIn("differ from raw", self._validate({"shots": {"S01": {**entry, "verdict": "PASS"}}})[0])
@@ -238,6 +260,25 @@ class VlmReviewTests(unittest.TestCase):
         self.assertEqual(self._validate(), [])
         end.write_bytes(b"redrawn")
         self.assertIn("end still still_sha256 mismatch", self._validate()[0])
+
+    def test_end_redraw_reuses_only_a_current_passing_first_review(self):
+        response = {**self.passing, "product_box": [0, 0, 0.4, 0.2]}
+        first = self._review(response)
+        self.still.with_name("S01-end.jpg").write_bytes(b"completion still")
+        with mock.patch("replica_pipeline.vlm_review.extract_review_frame", return_value=self.still), mock.patch(
+            "replica_pipeline.vlm_review.invoke_vlm",
+            return_value=({**response, "completed_action_match": True}, "codex:cli"),
+        ) as judge:
+            entry = review_still_with_vlm(self.film, "S01", reuse_first=True)
+            self.assertEqual(entry["raw"], first["raw"])
+            self.assertEqual(entry["end"]["verdict"], "PASS")
+            judge.assert_called_once()
+            self.assertIn("completed_action_match", judge.call_args.args[2]["properties"])
+            self.assertEqual(self._validate(), [])
+            self.still.write_bytes(b"redrawn")
+            with self.assertRaisesRegex(ValueError, "still_sha256 mismatch"):
+                review_still_with_vlm(self.film, "S01", reuse_first=True)
+            judge.assert_called_once()
 
 
 if __name__ == "__main__":

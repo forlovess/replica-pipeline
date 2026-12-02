@@ -1,0 +1,303 @@
+"""Source beat sheets and the shared script replication contract."""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import tempfile
+
+try:
+    from .asr_verify import transcript_text
+    from .reference_clip import object_schema, source_info, source_intervals
+    from .script_lint import read_strict_json, speech_chars
+    from .still_qa import build_review_sheet, extract_review_frame
+    from .video_qa import file_sha256
+except ImportError:
+    from asr_verify import transcript_text
+    from reference_clip import object_schema, source_info, source_intervals
+    from script_lint import read_strict_json, speech_chars
+    from still_qa import build_review_sheet, extract_review_frame
+    from video_qa import file_sha256
+
+
+SHEET = "qa/BEAT-SHEET.json"
+SHEET_MD = "qa/BEAT-SHEET.md"
+STATE = "qa/PIPELINE.json"
+CARD_KINDS = {"title_card", "platform_endcard"}
+SHOT_SIZES = ("extreme_close_up", "close_up", "medium_close_up", "medium", "medium_wide", "wide")
+DIMENSIONS = {
+    "hook": "钩子类型、首帧视觉钩子、声画如何配合、前三秒节拍",
+    "shots": "分镜结构与卖点顺序",
+    "rhythm": "长短拍、快慢变化与声画节奏",
+    "visual_elements": "构图、色调、商品展示和字幕特点",
+    "conversion": "CTA类型、时机与转化路径",
+    "compliance": "源片广告风险",
+    "replication": "可沿用的结构和不可照搬的人、场地、原商品、字幕",
+}
+TEXT = {"type": "string"}
+DETAILS = object_schema(
+    kind={"type": "string", "enum": ["content", *sorted(CARD_KINDS)]},
+    shot_size={"type": "string", "enum": list(SHOT_SIZES)},
+    subject=TEXT, intent=TEXT, action_category=TEXT, vo_intent=TEXT, subtitle_summary=TEXT,
+    hook_type=TEXT, visual_hook_type=TEXT, opening_composition=TEXT, copy_visual_sync=TEXT,
+    transition=TEXT, cta_type=TEXT, product_visible={"type": "boolean"}, presenter_visible={"type": "boolean"},
+)
+SCHEMA = object_schema(beats={"type": "array", "items": DETAILS},
+                       summary=object_schema(**dict.fromkeys(DIMENSIONS, TEXT)))
+MIN_SEC = .2
+MAX_SEC = 15
+BEATS_PER_REVIEW = 10
+SCRIPT_STILL_MODE = {"mode": "beat", "reason": "reviewed target opening still"}
+BACKPACK_CARRY_DIRECTION = (
+    "When the action calls for wearing a backpack, place both straps over the shoulders and the backpack on the back. "
+    "Never sling it on one shoulder in front of the body. When the action calls for raising or holding the bag, "
+    "keep it in the hands without slinging it."
+)
+
+
+def check_closeness(value: object) -> str:
+    if value is None:
+        return "other"
+    if value not in ("other", "own"):
+        raise ValueError("closeness must be other or own")
+    return value
+
+
+def script_film(film: Path) -> bool:
+    state = film / STATE
+    path = film / "qa/source.json"
+    return ((film / SHEET).exists() or state.is_file() and "closeness" in read_strict_json(state)
+            or path.is_file() and read_strict_json(path).get("beat_sheet_required") is True)
+
+
+def closeness(film: Path) -> str:
+    path = film / STATE
+    return check_closeness(read_strict_json(path).get("closeness") if path.is_file() else None)
+
+
+def tolerance(value: str) -> float:
+    return .10 if check_closeness(value) == "own" else .20
+
+
+def duration_matches(beat: dict, value: str, seconds: float) -> bool:
+    elapsed = beat["t1"] - beat["t0"]
+    return math.isfinite(seconds) and abs(seconds - elapsed) <= elapsed * tolerance(value) + 1e-6
+
+
+def visual_hook_required(beat: dict) -> bool:
+    label = (beat.get("visual_hook_type") or "").strip().casefold()
+    return beat["t0"] < 3 and label not in {"", "无", "none", "n/a", "无视觉钩子"}
+
+
+def strict_hook(row: dict) -> bool:
+    return row["closeness"] == "own" and row["beat"]["t0"] < 3
+
+
+def preserved_voice_issues(shot: str, mapping: list[dict], value: str) -> list[dict]:
+    try:
+        from .review_policy import issue
+    except ImportError:
+        from review_policy import issue
+
+    if value != "own":
+        return []
+    return [issue("own_verbatim", f"{shot}: changed transferable words {item['source_clause']!r}.",
+                  "Keep transferable words verbatim. Split out only the clause that conflicts with verified facts.")
+            for item in mapping if item["status"] == "kept"
+            and speech_chars(item["source_clause"]) != speech_chars(item["remake_clause"])]
+
+
+def _source_data(film: Path) -> tuple[Path, dict, list[dict], dict]:
+    try:
+        from .automation import source_lines
+    except ImportError:
+        from automation import source_lines
+
+    source, duration = source_info(film)
+    spec = read_strict_json(film / "qa/source.json")
+    cuts_path = film / spec["cuts_path"]
+    asr_path = film / spec["asr_path"] if spec.get("asr_path") else None
+    if asr_path is None and spec.get("silent_source") is not True:
+        raise ValueError("Run source-prepare with transcription before beat-sheet")
+    asr = read_strict_json(asr_path) if asr_path is not None else {"segments": []}
+    spans = source_intervals(read_strict_json(cuts_path)["cuts"], duration)
+    rows = [{"id": f"B{i:02d}", "t0": a, "t1": b} for i, (a, b) in enumerate(spans, 1)]
+    lines = [transcript_text(asr).strip()] if len(rows) == 1 else source_lines(asr, rows)
+    for row, line in zip(rows, lines):
+        row["source_line"] = line
+    inputs = {"source_sha256": file_sha256(source), "cuts_sha256": file_sha256(cuts_path),
+              "asr_sha256": file_sha256(asr_path) if asr_path else None, "source_rows": rows}
+    return source, inputs, rows, asr
+
+
+def _materialize(response: dict, rows: list[dict]) -> list[dict]:
+    summary, details = response["summary"], response["beats"]
+    if (not isinstance(summary, dict) or summary.keys() != DIMENSIONS.keys()
+            or any(not isinstance(v, str) or not v.strip() for v in summary.values())
+            or not isinstance(details, list) or len(details) != len(rows)):
+        raise ValueError("BEAT-SHEET: incomplete seven-dimension summary or beat coverage")
+    for item in details:
+        if not isinstance(item, dict) or item.keys() != DETAILS["properties"].keys():
+            raise ValueError("BEAT-SHEET: missing beat fields")
+        if any(not isinstance(item[key], str) for key in item.keys() - {"product_visible", "presenter_visible"}):
+            raise ValueError("BEAT-SHEET: invalid text field")
+        if (item["kind"] not in {"content", *CARD_KINDS} or item["shot_size"] not in SHOT_SIZES
+                or any(type(item[k]) is not bool for k in ("product_visible", "presenter_visible"))
+                or any(not item[k].strip() for k in ("subject", "intent", "action_category", "vo_intent",
+                                                      "transition", "cta_type", "opening_composition"))):
+            raise ValueError("BEAT-SHEET: invalid beat semantics")
+    if rows[0]["id"] == "B01" and not all(
+            details[0][k].strip() for k in ("hook_type", "visual_hook_type", "copy_visual_sync")):
+        raise ValueError("BEAT-SHEET: missing opening hook")
+    return [{**row, **item} for row, item in zip(rows, details)]
+
+
+def markdown(sheet: dict) -> str:
+    def cell(value: str) -> str:
+        return value.replace("|", r"\|").replace("\n", " ")
+
+    lines = ["# 源片节拍表", "", "| 时间 | 景别 | 画面内容 | 旁白/字幕 | 转场 |",
+             "|---|---|---|---|---|"]
+    for beat in sheet["beats"]:
+        fields = [f"{beat['t0']:.3f}–{beat['t1']:.3f}s", beat["shot_size"],
+                  f"{beat['subject']} · {beat['intent']}", f"{beat['source_line']} / {beat['subtitle_summary']}",
+                  beat["transition"]]
+        lines.append("| " + " | ".join(map(cell, fields)) + " |")
+    lines += ["", "## 七维分析", ""]
+    lines += [f"- {label} · {sheet['summary'][key]}" for key, label in DIMENSIONS.items()]
+    return "\n".join(lines) + "\n"
+
+
+def build(film: Path, *, provider: str = "auto") -> dict:
+    try:
+        from .automation import ask
+        from .vlm_review import write_json
+    except ImportError:
+        from automation import ask
+        from vlm_review import write_json
+
+    source, inputs, rows, _ = _source_data(film)
+    summaries, reviewed, beat_rows = [], [], []
+    for start in range(0, len(rows), BEATS_PER_REVIEW):
+        group = rows[start:start + BEATS_PER_REVIEW]
+        prompt = (
+            "Analyze a segment of a Chinese commerce video for script and structure replication. Return one beat per "
+            "timed row in order. Each has two labeled representative frames, starting with its opening frame. "
+            "Use concise Chinese descriptions. Mark standalone platform end cards platform_endcard, pure text cards "
+            "title_card, and live action with overlays content. Use the main subject's categorical shot size. "
+            "Describe the main subject, required visible result (intent), broad action, VO intent, subtitle summary, "
+            "transition and CTA type (or 无). Mark whether product and presenter (including hands) are seen. "
+            "Describe the opening spatial composition, especially in the first 3 seconds of the original video. "
+            "For B01, name the broad hook type and frame-zero visual device as short category labels (such as "
+            "反差, 商品快速亮相, 动作冲击, 悬念). Put concrete composition/effects in opening_composition. "
+            "Include copy–visual sync. Leave hook fields empty "
+            "for beats outside the first three seconds. Describe transferable storytelling and visible outcomes. "
+            "Keep exact hand movement, camera coordinates, source people, brand and captions out of the intent. "
+            f"Summarize these seven dimensions: {json.dumps(DIMENSIONS, ensure_ascii=False)}. "
+            f"Timed source lines: {json.dumps(group, ensure_ascii=False)}."
+        )
+        with tempfile.TemporaryDirectory(prefix="replica-beat-sheet-") as directory:
+            work = Path(directory)
+            frames = []
+            for row in group:
+                for index, fraction in enumerate((0, .70)):
+                    at = row["t0"] + (row["t1"] - row["t0"]) * fraction
+                    frames.append((f"{row['id']} {at:.3f} SEC",
+                                   extract_review_frame(source, at, work / f"{row['id']}-{index}.jpg")))
+            sheets = [build_review_sheet(frames[i:i + 12], work / f"sheet-{i}.jpg", cols=6, work=work)
+                      for i in range(0, len(frames), 12)]
+            group_inputs = {**inputs, "source_rows": group}
+            feedback = ""
+            for attempt in range(3):
+                result, evidence = ask(film, "FILM", "beat-sheet", sheets, prompt + feedback, SCHEMA, provider, group_inputs)
+                try:
+                    projected = _materialize(result, group)
+                    break
+                except (ValueError, TypeError, KeyError) as exc:
+                    if attempt == 2:
+                        raise ValueError(f"Invalid beat-sheet after 3 attempts: {exc}") from exc
+                    feedback = f" Correct the response schema or coverage: {exc}."
+        reviewed.append(evidence)
+        beat_rows.extend(projected)
+        summaries.append(result["summary"])
+    sheet = {"version": 2, "closeness": closeness(film), "source_sha256": inputs["source_sha256"],
+             "beats": beat_rows, "summary": _join_summaries(summaries), "reviews": reviewed}
+    write_json(film / SHEET, sheet)
+    (film / SHEET_MD).write_text(markdown(sheet))
+    return sheet
+
+
+def _join_summaries(summaries: list[dict]) -> dict:
+    return {key: " / ".join(dict.fromkeys(part[key] for part in summaries)) for key in DIMENSIONS}
+
+
+def evidence_paths(sheet: dict) -> list[str]:
+    return [review["raw"]["path"] for review in sheet.get("reviews", [sheet])]
+
+
+def load(film: Path) -> dict:
+    try:
+        from .vlm_review import bound_raw_path
+    except ImportError:
+        from vlm_review import bound_raw_path
+
+    sheet = read_strict_json(film / SHEET)
+    _, inputs, rows, _ = _source_data(film)
+    version = sheet.get("version")
+    if version not in (1, 2) or sheet.get("closeness") != closeness(film) or sheet.get("source_sha256") != inputs["source_sha256"]:
+        raise ValueError("BEAT-SHEET source or closeness changed; rerun beat-sheet")
+    reviews = sheet["reviews"] if version == 2 else [sheet]
+    groups = [rows[i:i + BEATS_PER_REVIEW] for i in range(0, len(rows), BEATS_PER_REVIEW)] if version == 2 else [rows]
+    if not isinstance(reviews, list) or len(reviews) != len(groups):
+        raise ValueError("BEAT-SHEET: missing raw beat group reviews")
+    checked, summaries = [], []
+    for group, evidence in zip(groups, reviews):
+        raw_path = bound_raw_path(film, evidence)
+        raw = read_strict_json(raw_path)
+        expected = {**inputs, "source_rows": group}
+        if not raw_path.stem.endswith("-beat-sheet") or any(raw["inputs"].get(k) != v for k, v in expected.items()):
+            raise ValueError("BEAT-SHEET raw source inputs changed")
+        checked.extend(_materialize(raw["response"], group))
+        summaries.append(raw["response"]["summary"])
+    if (sheet["beats"] != checked or sheet["summary"] != _join_summaries(summaries)
+            or (film / SHEET_MD).read_text() != markdown(sheet)):
+        raise ValueError("BEAT-SHEET evidence changed or stale; rerun beat-sheet")
+    return sheet
+
+
+def plan_base(sheet: dict, selected: str | None = None) -> dict:
+    value = check_closeness(sheet.get("closeness"))
+    included = [b for b in sheet["beats"] if b["kind"] not in CARD_KINDS and selected in (None, b["id"])]
+    if not included:
+        raise ValueError("No eligible source beats")
+    rows = []
+    for i, beat in enumerate(included, 1):
+        elapsed = round(beat["t1"] - beat["t0"], 9)
+        if not MIN_SEC <= elapsed <= MAX_SEC:
+            raise ValueError(f"{beat['id']}: {elapsed:g}s source beat exceeds H3 duration limits")
+        rows.append({"id": f"S{i:02d}", "t0": beat["t0"], "t1": beat["t1"], "sec": elapsed,
+                     "beat": beat, "closeness": value})
+    return {"source_basis": "beat sheet", "closeness": value, "shots": rows}
+
+
+def film_plan_base(film: Path) -> dict:
+    sheet = load(film)
+    state = read_strict_json(film / STATE) if (film / STATE).is_file() else {}
+    return plan_base(sheet, state.get("selected_beat"))
+
+
+def review_context(row: dict) -> dict:
+    return {"beat": row["beat"], "closeness": row["closeness"], "strict_hook": strict_hook(row)}
+
+
+def visual_directions(row: dict) -> str:
+    beat = row["beat"]
+    directions = (f"Shot size: {beat['shot_size']}. Subject: {beat['subject']}. "
+                  f"Show this visual result: {beat['intent']}. Action category: {beat['action_category']}.")
+    if visual_hook_required(beat):
+        directions += f" Opening visual hook type: {beat['visual_hook_type']}."
+    if strict_hook(row):
+        directions += f" Recreate these opening spatial relationships: {beat['opening_composition']}."
+    if not beat["presenter_visible"]:
+        directions += " Keep the presenter out of frame."
+    return directions

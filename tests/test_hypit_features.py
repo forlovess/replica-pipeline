@@ -202,10 +202,17 @@ class HypitBridgeTests(unittest.TestCase):
                 if "probe" in cmd:
                     return {"duration": 14.5}
                 if "boundaries" in cmd:
-                    return {"boundaries": [{"time": 3.2, "score": 0.72}, {"time": 8.9, "score": 0.61}]}
+                    return {"sampleRate": 12, "threshold": 0.35, "candidates": []}
                 return {}
 
             def fake_subproc_run(cmd, **kwargs):
+                if cmd[0] == "ffmpeg":
+                    samples = [(0.05, .9), (3.08, .01), (3.1, .6), (3.12, .01), (3.16, .01),
+                               (3.18, .01), (3.2, .72), (3.22, .01), (8.88, .01), (8.9, .61), (8.92, .01)]
+                    stdout = "".join(f"frame:{i} pts:{i} pts_time:{at}\nlavfi.scene_score={score}\n"
+                                     f"lavfi.signalstats.YAVG={score * 100}\nlavfi.signalstats.YLOW=5\n"
+                                     for i, (at, score) in enumerate(samples))
+                    return subprocess.CompletedProcess(cmd, 0, stdout=stdout)
                 if "transcribe" in cmd:
                     to_idx = cmd.index("--to") + 1
                     Path(cmd[to_idx]).write_text(
@@ -227,7 +234,11 @@ class HypitBridgeTests(unittest.TestCase):
             self.assertEqual(res["duration"], 14.5)
             self.assertEqual(res["cuts_count"], 2)
             self.assertEqual(res["asr_chars"], 2)
-            self.assertTrue((film / "qa" / "cuts.json").is_file())
+            evidence = json.loads((film / "qa" / "cuts.json").read_text())
+            self.assertEqual(evidence["detector"], "ffmpeg")
+            self.assertEqual(evidence["threshold"], 0.15)
+            self.assertGreater(evidence["detector_version"], 0)
+            self.assertEqual(evidence["cuts"], [{"t": 3.2, "score": 0.72}, {"t": 8.9, "score": 0.61}])
             self.assertTrue((film / "qa" / "source.json").is_file())
             self.assertTrue((film / "qa" / "source-overview.jpg").is_file())
 
@@ -380,6 +391,20 @@ class AuditFixRegressionTests(unittest.TestCase):
             content = html_p.read_text()
             self.assertIn("function esc(s)", content)
             self.assertIn("${esc(c.text)}", content)
+
+    def test_h3_duration_recognizes_only_the_verified_frame_grid(self) -> None:
+        stream = {"avg_frame_rate": "24/1", "nb_frames": "209", "duration": "8.708333"}
+        video = Path("candidate.mp4")
+        with mock.patch.object(h3_submit.subprocess, "check_output",
+                               return_value=json.dumps({"streams": [stream]})) as probe:
+            self.assertTrue(h3_submit._duration_matches(video, 8.708333, 8.1))
+            self.assertFalse(h3_submit._duration_matches(video, 8.74, 8.1))
+            self.assertTrue(h3_submit._duration_matches(video, 8.333333, 8))
+            probe.assert_called_once()
+        stream["nb_frames"] = "208"
+        with mock.patch.object(h3_submit.subprocess, "check_output",
+                               return_value=json.dumps({"streams": [stream]})):
+            self.assertFalse(h3_submit._duration_matches(video, 8.708333, 8.1))
 
 
 if __name__ == "__main__":

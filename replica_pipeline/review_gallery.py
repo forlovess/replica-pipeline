@@ -35,6 +35,16 @@ def collect_film_review(film: Path, *, out_dir: Path) -> dict[str, Any]:
     film = Path(film)
     pip = _safe_json(film / "qa" / "PIPELINE.json") or {}
     plan = _safe_json(film / "qa" / "REBEAT-PLAN.json") or {}
+    autorun = _safe_json(film / "qa" / "AUTORUN.json") or {}
+    findings = []
+    for stage, record in autorun.get("stages", {}).items():
+        findings.extend({**item, "stage": stage} for item in record.get("minor_issues", []))
+    if not findings:
+        for name in ("vo-density", "STILL-PRODUCT-LOCK", "VLM-STILL-REVIEW", "H3-VISUAL-LOCK", "H3-MEANING"):
+            document = _safe_json(film / "qa" / f"{name}.json") or {}
+            records = [document.get("review", {}), *document.get("shots", {}).values()]
+            records = [*records, *(item[key] for item in records for key in ("end", "evidence") if key in item)]
+            findings.extend({**issue, "stage": name} for item in records for issue in item.get("minor_issues", []))
     size_lock = _safe_json(film / "qa" / "SIZE-LOCK.json") or {}
     person_lock = _safe_json(film / "qa" / "PERSON-LOCK.json") or {}
     prod_lock = _safe_json(film / "qa" / "STILL-PRODUCT-LOCK.json") or {}
@@ -65,6 +75,7 @@ def collect_film_review(film: Path, *, out_dir: Path) -> dict[str, Any]:
                 "id": sid,
                 "sec": s.get("sec"),
                 "source": s.get("source", ""),
+                "action_adaptations": s.get("action_adaptations", []),
                 "video": _rel(shot_mp4, out_dir) if shot_mp4.is_file() else None,
                 "contact_sheet": _rel(sheet, out_dir) if sheet.is_file() else None,
                 "visual_status": ((vis_lock.get("shots") or {}).get(sid) or {}).get("status", "PENDING"),
@@ -95,6 +106,7 @@ def collect_film_review(film: Path, *, out_dir: Path) -> dict[str, Any]:
         "cues": cues if isinstance(cues, list) else [],
         "feedback": feedback_doc.get("comments") if isinstance(feedback_doc, dict) else [],
         "assemble": asm_chk,
+        "minor_issues": findings,
     }
 
 
@@ -289,9 +301,15 @@ function render() {{
         <span class="badge ${{statusClass(s.visual_status)}}">VLM:${{esc(s.vlm_still)}} / H3:${{esc(s.visual_status)}}</span>
       </div>
       <div class="meta">candidates: ${{Number(s.candidates_count) || 0}} · ${{esc(s.source)}}</div>
+      ${{Array.isArray(s.action_adaptations) ? s.action_adaptations.map(a => `
+        <div class="meta">动作适配 ${{esc(a.t0)}}–${{esc(a.t1)}}s · ${{esc(a.source_action)}} → ${{esc(a.replacement_action)}}（${{esc(a.reason)}}）</div>
+      `).join("") : ""}}
       ${{s.contact_sheet ? `<img src="${{esc(s.contact_sheet)}}" alt="${{esc(s.id)}}" />` : ""}}
     </div>
   `).join("");
+  const findingsHtml = (f.minor_issues || []).map(item =>
+    `<li><strong>${{esc(item.check)}}</strong> · ${{esc(item.stage)}} · ${{esc(item.evidence)}} · ${{esc(item.fix)}}</li>`
+  ).join("");
   const commentsHtml = comments.map(c => `
     <div class="comment-item ${{c.resolved ? 'resolved' : ''}}">
       <div class="comment-head">
@@ -313,6 +331,7 @@ function render() {{
       <div class="badges">${{lockBadges}}</div>
       ${{f.still_board ? `<img class="board-img" src="${{esc(f.still_board)}}" alt="still-contact-sheet" />` : `<div class="meta">未生成 still-contact-sheet.jpg</div>`}}
       <div class="shots-list">${{shotsHtml}}</div>
+      ${{findingsHtml ? `<details><summary>轻微审核问题</summary><ul>${{findingsHtml}}</ul></details>` : ""}}
     </section>
     <aside class="card">
       <h2>Comments (#comments)</h2>

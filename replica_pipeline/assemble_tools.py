@@ -19,17 +19,16 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
 try:
-    from .asr_verify import timed_tokens
+    from .action_adaptations import adaptation_report
+    from .asr_verify import align_tokens, timed_tokens
     from .gate import require as pipeline_require
-    from .shot_review import visual_overrides
     from .script_lint import DIALOGUE_RE, SHOT_RE, audio_windows, compile_shot_text, plan_visual_durations, project_dual_text, read_strict_json, speech_chars
+    from .shot_review import validate_visual_lock_data
     from .video_qa import (
-        VISUAL_LOCK_NAME,
         audio_db_bins,
         ffprobe_duration,
         file_sha256,
@@ -37,12 +36,12 @@ try:
         scan_audio_glitches,
     )
 except ImportError:
-    from asr_verify import timed_tokens
+    from action_adaptations import adaptation_report
+    from asr_verify import align_tokens, timed_tokens
     from gate import require as pipeline_require
-    from shot_review import visual_overrides
     from script_lint import DIALOGUE_RE, SHOT_RE, audio_windows, compile_shot_text, plan_visual_durations, project_dual_text, read_strict_json, speech_chars
+    from shot_review import validate_visual_lock_data
     from video_qa import (
-        VISUAL_LOCK_NAME,
         audio_db_bins,
         ffprobe_duration,
         file_sha256,
@@ -477,13 +476,14 @@ def burn_subtitles(
 
 
 def asr_chars(asr_path: Path) -> list[dict[str, Any]]:
-    """Extract non-punctuation character/word entries with timestamps from WhisperX JSON."""
+    """Extract non-punctuation words with timestamps from ASR JSON."""
     body = json.loads(asr_path.read_text())
     chars: list[dict[str, Any]] = []
-    words = [word for segment in body.get("segments") or [] for word in segment.get("words") or []]
+    passages = body.get("passages") or body.get("segments") or []
+    words = [word for passage in passages for word in passage.get("words") or []]
     for word in words or body.get("word_segments") or body.get("words") or []:
         text = (word.get("word") or word.get("text") or "").strip()
-        start, end = word.get("start"), word.get("end")
+        start, end = word.get("start_seconds", word.get("start")), word.get("end_seconds", word.get("end"))
         if speech_chars(text) and type(start) in (int, float) and type(end) in (int, float) and 0 <= start <= end:
             chars.append({"text": text, "start": float(start), "end": float(end)})
     return chars
@@ -495,9 +495,7 @@ def _projected_alignment(phrases: list[dict], chars: list[dict], *, shot: str) -
     right = timed_tokens(right_text)
     projected = [[token for token, _, _ in timed_tokens(row["spoken"])] for row in phrases]
     left = [token for tokens in projected for token in tokens]
-    mapping = {}
-    for match in SequenceMatcher(None, left, [token for token, _, _ in right], autojunk=False).get_matching_blocks():
-        mapping.update({match.a + pos: match.b + pos for pos in range(match.size)})
+    mapping = dict(align_tokens(left, [token for token, _, _ in right]))
     cursor = 0
     result = []
     for phrase, tokens in zip(phrases, projected):
@@ -867,7 +865,12 @@ def assemble_film(
     ids = [row["id"] for row in shots]
     if not ids or not all(isinstance(sid, str) and SHOT_RE.fullmatch(sid) for sid in ids) or len(ids) != len(set(ids)):
         raise ValueError("REBEAT-PLAN.json requires nonempty unique valid shot IDs")
-    overrides = visual_overrides(film, shots) if not skip_gate or (film / VISUAL_LOCK_NAME).is_file() else []
+    visual_lock = film / "qa/H3-VISUAL-LOCK.json"
+    if visual_lock.is_file():
+        errors = validate_visual_lock_data(read_strict_json(visual_lock), film, shots)
+        if errors:
+            raise ValueError("; ".join(errors))
+    adaptations = adaptation_report(shots)
     spanning = any({"audio_owner", "audio_in", "audio_out", "visual_sec"} & row.keys() for row in shots)
     timeline = build_assembly_timeline(film, shots) if spanning else None
     variation = None
@@ -1023,7 +1026,7 @@ def assemble_film(
 
     chk = {
         "bgm_source": eff_bgm_source,
-        "human_override": overrides,
+        "action_adaptations": adaptations,
         "bgm_ducked": bool(bgm_file and bgm_file.is_file()),
         "has_captions": bool(cues),
         "explicit_silent": bool(not cues and allow_uncaptioned),
@@ -1044,7 +1047,8 @@ def assemble_film(
         "input_sha256": inputs,
     }
     (film / "qa" / "assemble-check.json").write_text(json.dumps(chk, ensure_ascii=False, indent=2) + "\n")
-    return {"ok": True, "film": film.name, "captioned": str(captioned), "human_override": overrides, "assemble_check": chk}
+    return {"ok": True, "film": film.name, "captioned": str(captioned),
+            "action_adaptations": adaptations, "assemble_check": chk}
 
 
 def validate_assemble_data(film: Path, *, strict: bool = False) -> list[str]:
@@ -1061,10 +1065,11 @@ def validate_assemble_data(film: Path, *, strict: bool = False) -> list[str]:
     if strict:
         plan_path = film / "qa/REBEAT-PLAN.json"
         shots = read_strict_json(plan_path)["shots"]
+        if chk.get("action_adaptations", {}) != adaptation_report(shots):
+            errs.append("assemble-check.json: stale action adaptations; reassemble")
         try:
-            if chk.get("human_override") != visual_overrides(film, shots):
-                errs.append("assemble-check.json: stale human override evidence; reassemble")
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+            errs.extend(validate_visual_lock_data(read_strict_json(film / "qa/H3-VISUAL-LOCK.json"), film, shots))
+        except (OSError, ValueError) as exc:
             errs.append(f"assemble-check.json: {exc}")
         expected_inputs = {"qa/REBEAT-PLAN.json"} | {f"shots/{row['id']}.mp4" for row in shots}
         inputs, outputs = chk.get("input_sha256") or {}, chk.get("output_sha256") or {}
