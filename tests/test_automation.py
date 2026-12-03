@@ -84,11 +84,76 @@ class AutorunTests(unittest.TestCase):
         self.assertEqual(automation.vo_speech_timing(row, row["spoken"])["estimated_sec"], 3.39)
 
     def test_vo_banned_term_uses_the_spoken_reading_in_context(self):
-        row = {"id": "S01", "t0": 0, "t1": 3.471, "sec": 3.471,
-               "spoken": "粉格很适合穿黑白灰的姐妹，有点粉嫩的感觉。"}
-        self.assertEqual(automation.vo_requirements([row], {"banned_terms": ["元"]}), [])
-        row["spoken"] = "只要十九圆。"
-        self.assertEqual(automation.vo_requirements([row], {"banned_terms": ["元"]})[0]["check"], "banned_term")
+        row = {"id": "S01", "t0": 0, "t1": 6, "sec": 6}
+        rules = {"banned_terms": ["元", "升"]}
+        for spoken in ("远看挺素，凑近看还真有点俏。", "看看上身合不合你眼缘。", "平时出门愿不愿意背它？",
+                       "这次我举远一点。", "粉格很适合穿黑白灰的姐妹。", "女生背着很好看。", "日常背着省心。",
+                       "数到十九，远看挺素。"):
+            with self.subTest(spoken=spoken):
+                self.assertEqual(automation.vo_requirements([{**row, "spoken": spoken}], rules), [])
+
+        for spoken, term in (("只要十九圆。", "元"), ("只要１９.９ 圓。", "元"), ("就十几圆。", "元"),
+                             ("只要一百多圆。", "元"), ("容量兩生半。", "升")):
+            with self.subTest(spoken=spoken):
+                issues = automation.vo_requirements([{**row, "spoken": spoken}], rules)
+                self.assertEqual([issue["check"] for issue in issues], ["banned_term"])
+                self.assertIn(f"sounds like {term!r}", issues[0]["evidence"])
+
+    def test_vo_banned_term_still_checks_exact_terms_patterns_and_multisyllable_matches(self):
+        row = {"id": "S01", "t0": 0, "t1": 5, "sec": 5}
+        for spoken, rules, evidence in (
+            ("每单按元算。", {"banned_terms": ["元"]}, "forbidden claim/term matched: '元'"),
+            ("容量以升为准。", {"banned_terms": ["升"]}, "forbidden claim/term matched: '升'"),
+            ("这只包19元。", {"banned_patterns": [r"\d+元"]}, "forbidden claim pattern matched"),
+            ("这只包19 元。", {"banned_patterns": [r"\d+\s*元"]}, "forbidden claim pattern matched"),
+            ("这个包防婆水。", {"banned_terms": ["防泼水"]}, "sounds like '防泼水'"),
+        ):
+            with self.subTest(spoken=spoken):
+                issues = automation.vo_requirements([{**row, "spoken": spoken}], rules)
+                self.assertEqual([issue["check"] for issue in issues], ["banned_term"])
+                self.assertIn(evidence, issues[0]["evidence"])
+
+    def test_vo_clause_mapping_does_not_label_everyday_source_words_as_banned(self):
+        line = "远看挺素，女生背着也省心。"
+        mapping = [{"source_clause": line, "remake_clause": line, "status": "kept", "reason": ""}]
+        self.assertEqual(automation._check_clause_mapping("S01", mapping, line, line,
+                                                         {"banned_terms": ["元", "升"]}), [])
+
+    def test_vo_clause_mapping_accepts_blank_remake_for_substituted_clauses(self):
+        opening = {"source_clause": "要的", "remake_clause": "有想要的吧？", "status": "kept", "reason": ""}
+        claim = {"source_clause": "百搭不出错", "remake_clause": "", "status": "substituted",
+                 "reason": "unverifiable_claim"}
+        closing = {"source_clause": "闭眼入就对了", "remake_clause": "喜欢就选这只。", "status": "kept", "reason": ""}
+        stub = {"source_clause": "我现", "remake_clause": "", "status": "substituted", "reason": "context_not_applicable"}
+        for entries, original, spoken in (
+            ([opening, stub], "要的，我现", "有想要的吧？"),
+            ([opening, claim, closing], "要的，百搭不出错，闭眼入就对了", "有想要的吧？喜欢就选这只。"),
+        ):
+            with self.subTest(entries=entries):
+                self.assertEqual(automation._check_clause_mapping("S01", entries, original, spoken, {}), [])
+
+    def test_vo_clause_mapping_keeps_order_and_full_coverage_with_omissions(self):
+        first = {"source_clause": "你看这款", "remake_clause": "看看这款", "status": "kept", "reason": ""}
+        omitted = {"source_clause": "百搭不出错", "remake_clause": "", "status": "substituted",
+                   "reason": "unverifiable_claim"}
+        last = {"source_clause": "喜欢就选它", "remake_clause": "喜欢就选这只", "status": "kept", "reason": ""}
+        original = "你看这款，百搭不出错，喜欢就选它。"
+        spoken = "看看这款，喜欢就选这只。"
+        for description, entries, source, remake, error in (
+            ("empty source", [first, {**omitted, "source_clause": ""}, last], original, spoken, r"entry 2: source"),
+            ("empty kept remake", [first, {**omitted, "status": "kept", "reason": ""}, last],
+             original, spoken, r"entry 2: remake"),
+            ("omission without reason", [first, {**omitted, "reason": ""}, last], original, spoken, r"entry 2: remake"),
+            ("out-of-order source", [first, last, omitted], original, spoken, r"entry 2: source"),
+            ("out-of-order remake", [first, omitted, last], original, "喜欢就选这只，看看这款。", r"entry 1: remake"),
+            ("uncovered source", [first, omitted, last], original + "我现", spoken, r"source.*unmapped text"),
+            ("uncovered remake", [first, omitted, last], original, spoken + "再看看。", r"remake.*unmapped text"),
+            ("extra remake", [first, omitted, {**last, "remake_clause": "喜欢就选这只再看看"}],
+             original, spoken, r"entry 3: remake"),
+        ):
+            with self.subTest(description=description):
+                with self.assertRaisesRegex(automation.StageFailure, error):
+                    automation._check_clause_mapping("S01", entries, source, remake, {})
 
     def test_vo_and_beat_plan_generate_evidence_and_lint(self):
         from replica_pipeline import automation
@@ -100,7 +165,7 @@ class AutorunTests(unittest.TestCase):
             ref = film / "product.jpg"
             ref.write_bytes(b"product")
             write_json(film / "qa/source.json", {"path": str(source), "duration": 3})
-            write_json(film / "qa/source-asr.json", {"text": "颜色很漂亮"})
+            write_json(film / "qa/source-asr.json", {"text": "颜色呀很漂亮，我现"})
             write_json(film / "qa/cuts.json", {"cuts": []})
             (film / "qa/presenter-place.md").write_text("Presenter at a table.")
             write_json(film / "qa/PRODUCT-REFS.json", {"clean": [ref.name]})
@@ -112,8 +177,12 @@ class AutorunTests(unittest.TestCase):
             })
             vo = {"shots": [{"id": "S01", "spoken": "浅粉白格真好看。", "hook": "浅粉白格",
                              "hook_reason": "", "role": "HOST", "clause_mapping": [
-                                 {"source_clause": "颜色很漂亮", "remake_clause": "浅粉白格真好看",
-                                  "status": "kept", "reason": ""}]}],
+                                 {"source_clause": "颜色", "remake_clause": "浅粉白格", "status": "kept", "reason": ""},
+                                 {"source_clause": "呀", "remake_clause": "", "status": "substituted",
+                                  "reason": "context_not_applicable"},
+                                 {"source_clause": "很漂亮", "remake_clause": "真好看", "status": "kept", "reason": ""},
+                                 {"source_clause": "我现", "remake_clause": "", "status": "substituted",
+                                  "reason": "context_not_applicable"}]}],
                   "facts_exhausted": False, "density_reason": ""}
             reviewed = {"structure_match": True, "rhythm_match": True, "facts_supported": True, "reason": "", "issues": []}
             beats = {"job": "双手托住包展示正面", "product_conflict_note": "", "source_internal_cut": False, "source_internal_cut_times": []}

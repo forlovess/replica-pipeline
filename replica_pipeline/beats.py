@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import re
 import tempfile
 
 try:
@@ -53,6 +54,36 @@ BACKPACK_CARRY_DIRECTION = (
     "Never sling it on one shoulder in front of the body. When the action calls for raising or holding the bag, "
     "keep it in the hands without slinging it."
 )
+_HAND_HELD_ACTION = re.compile(
+    r"提包|手提|手持|举包|拎|开包|拉链|侧袋|前袋|挂件|桌面|"
+    r"\b(?:lift(?:s|ed|ing)?|held|open(?:s|ed)?|unzip(?:s|ped|ping)?|pockets?|table)\b|"
+    r"\bhold(?:s|ing)?\b(?! (?:the )?(?:camera|framing|shot|crop)\b)|"
+    r"\bopening (?:(?:a|the|its) )?(?:bag|backpack)\b"
+)
+_WORN_ACTION = re.compile(
+    r"背上|背戴|双肩背(?!包)|试背|背负|背着|后背|上身效果|背在肩上|"
+    r"\b(?:try[- ]on|on (?:the|her|his|their) back(?! of\b)|"
+    r"over (?:(?:both|the|her|his|their) )?shoulders)\b"
+    r"|\b(?<!not )(?<!without )wear(?:s|ing)? (?:demo\b|display\b|"
+    r"(?:(?!and |while )[a-z-]+ ){0,4}(?:backpack|bag|both straps|it)\b)"
+    r"|\bwearing(?=\n|$)"
+)
+
+
+def carry_direction(row: dict) -> str:
+    beat = row.get("beat") or {}
+    fields = (beat.get("action_category"), beat.get("subject"), beat.get("copy_visual_sync"),
+              beat.get("opening_composition"), row.get("job"))
+    visual = "\n".join(field for field in fields if isinstance(field, str)).casefold()
+    hand_held = _HAND_HELD_ACTION.search(visual)
+    # 上身 alone can refer to where a held bag is displayed, as in 提包到上身旁.
+    if _WORN_ACTION.search(visual) or ("上身" in visual and not hand_held):
+        return ("Place both straps over the shoulders and wear the backpack on the back cleanly above the waist. "
+                "Never sling it on one shoulder in front of the body.")
+    if hand_held:
+        return ("Keep the bag held in the hands or resting as directed with its decorated front visible through the end "
+                "of the shot, maintaining the intended stance and camera-facing posture.")
+    return BACKPACK_CARRY_DIRECTION
 
 
 def check_closeness(value: object) -> str:

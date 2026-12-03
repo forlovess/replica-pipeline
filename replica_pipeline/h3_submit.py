@@ -253,7 +253,7 @@ def _beat_prompt(film: Path, row: dict, image_count: int, *, version: int) -> st
                   f"Use {row['beat']['shot_size']} shot size on the main subject. Remain in the set from <Picture 1>.",
                   _english_directions(film, row)])
     if version >= BEAT_PROMPT_VERSION:
-        lines.append(beats.BACKPACK_CARRY_DIRECTION)
+        lines.append(beats.carry_direction(row))
     if version >= 6:
         lines.append("Maintain the specified shot size throughout. Hold the camera distance and crop through the "
                      "action. Reposition the product within the shot rather than zooming, reframing, or cutting closer.")
@@ -310,7 +310,7 @@ def shot_prompt(film: Path, row: dict, mode: str, image_count: int, *, beat_vers
             "Use one continuous shot. No on-screen text, subtitles, watermarks or price tags.",
         ]
         if beat_version is None:
-            lines.append(beats.BACKPACK_CARRY_DIRECTION)
+            lines.append(beats.carry_direction(row))
         if motion_config(film).get("beat_motion_guide"):
             lines.append("<Video 1> is blurred, silent motion guidance. Use only its general pace. "
                          "Obey the opening image and visual directions for all composition and details.")

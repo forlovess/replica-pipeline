@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -286,6 +287,12 @@ def source_product_rule(person: dict) -> str:
             + (f" The source product is {product}." if product else ""))
 
 
+def still_substitution_prompt(row: dict) -> str:
+    return (f"Documented feature substitution: {row.get('adaptation_reason') or 'none'}. "
+            "Accept documented product-trait substitutions matching Target visual plan and the target product "
+            "references rather than demanding absent source features from beat. ")
+
+
 def still_result(response: dict, context: dict, *, legacy: bool = False) -> dict:
     result = review_policy.still_review(response, context, legacy=legacy)
     return {**result, "issues": [item["evidence"] for item in result["blocking_issues"]],
@@ -372,6 +379,7 @@ def _review_still(film: Path, shot: str, kind: str, provider: str) -> dict:
             schema = BEAT_STILL_SCHEMA
             prompt += (
                 f" {beats.visual_directions(row)} Target visual plan: {row['job']}. "
+                f"{still_substitution_prompt(row)}"
                 f"{review_policy.SHOT_SIZE_PROMPT}"
                 "For opening_composition_match, check spatial relationships described for an own hook; otherwise return true. "
                 "The opening can precede the completed action. Recognize the target presenter from earlier labeled "
@@ -449,6 +457,57 @@ def _checked_still(film: Path, sid: str, entry: dict, kind: str) -> dict:
     if entry.get("product_box") != response["product_box"]:
         raise ValueError(f"{kind} still product_box differs from raw response")
     return response
+
+
+@contextmanager
+def preserve_still_review_bindings(film: Path, shots: set[str]):
+    """Carry passing reviews across lock-file updates for other shots."""
+    if not shots:
+        yield
+        return
+
+    paths = {"size_lock_sha256": film / "qa/SIZE-LOCK.json",
+             "person_lock_sha256": film / "qa/PERSON-LOCK.json"}
+
+    def lock_context(path: Path) -> dict:
+        data = read_strict_json(path)
+        data["shots"] = {sid: data["shots"][sid] for sid in shots}
+        data.pop("updated", None)
+        return data
+
+    contexts = {key: lock_context(path) for key, path in paths.items()}
+    digests = {key: file_sha256(path) for key, path in paths.items()}
+    review_path = film / VLM_STILL_LOCK_NAME
+    doc = read_strict_json(review_path)
+    checked = []
+    for sid in shots:
+        entry = doc["shots"][sid]
+        checked.append((sid, "first", entry, _checked_still(film, sid, entry, "first")))
+        if (shot_row(film, sid).get("generation_mode") or {}).get("mode") == "first_frame":
+            end = entry["end"]
+            checked.append((sid, "end", end, _checked_still(film, sid, end, "end")))
+
+    try:
+        yield
+    finally:
+        changed = {key for key, path in paths.items() if file_sha256(path) != digests[key]}
+        if changed:
+            if any(lock_context(paths[key]) != contexts[key] for key in changed):
+                raise ValueError("Still review lock inputs changed for a passing shot")
+            for sid, kind, entry, response in checked:
+                if changed.isdisjoint(entry):
+                    continue
+                still = film / "first-frames/h3" / f"{sid}-{kind}.jpg"
+                refs, _ = _gather_still_refs(film, sid)
+                inputs = _still_inputs(film, sid, still, refs, end=kind == "end",
+                                       legacy=review_policy.legacy_visual_review(entry))
+                if any(entry.get(key) != value for key, value in inputs.items() if key not in changed):
+                    raise ValueError(f"{sid} {kind}: still review inputs changed for a passing shot")
+                # Keep the original receipt on disk and bind its verified response to the updated lock hashes.
+                review_id = uuid4().hex
+                raw = save_raw(film, sid, review_id, f"still-{kind}", response, entry["provider"], inputs)
+                entry.update(inputs, review_id=review_id, raw=raw)
+            write_json(review_path, doc)
 
 
 def validate_vlm_still_review_data(data: dict, film: Path, shots: list) -> list[str]:

@@ -160,15 +160,39 @@ def _contextual_syllables(tokens: list[str]) -> list[str]:
     return syllables
 
 
-def contains_spoken_phrase(text: str, phrase: str, *, contextual: bool = False) -> bool:
-    tokens, expected = _tokens(text), _tokens(phrase)
+def _follows_amount(text: str, spans: list[tuple[str, int, int]], index: int) -> bool:
+    if not index:
+        return False
+    preceding, start, end = spans[index - 1]
+    # Whitespace is allowed between an amount and its unit. Punctuation ends the context.
+    if text[end:spans[index][1]].strip():
+        return False
+    if preceding.startswith("#"):
+        return True
+    if index >= 2 and preceding in {"几", "幾", "多", "余", "餘", "来", "來"}:
+        number, _, number_end = spans[index - 2]
+        return number.startswith("#") and not text[number_end:start].strip()
+    return False
+
+
+def contains_spoken_phrase(text: str, phrase: str, *, contextual: bool = False,
+                           require_quantity_for_single_cjk: bool = False) -> bool:
+    spans = timed_tokens(text)
+    tokens = [token for token, _, _ in spans]
+    expected = _tokens(phrase)
+    if not expected:
+        return False
+    starts = range(len(tokens) - len(expected) + 1)
+    if require_quantity_for_single_cjk and len(expected) == 1 and re.fullmatch(CJK, expected[0]):
+        starts = [i for i in starts if _follows_amount(text, spans, i)]
+        if not starts:
+            return False
     if contextual:
         tokens, expected = _contextual_syllables(tokens), _contextual_syllables(expected)
-        return bool(expected) and any(tokens[i:i + len(expected)] == expected
-                                      for i in range(len(tokens) - len(expected) + 1))
-    return bool(expected) and any(
+        return any(tokens[i:i + len(expected)] == expected for i in starts)
+    return any(
         all(_same_token(left, right) for left, right in zip(tokens[i:i + len(expected)], expected))
-        for i in range(len(tokens) - len(expected) + 1)
+        for i in starts
     )
 
 

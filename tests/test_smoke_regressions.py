@@ -448,48 +448,203 @@ class SmokeRegressionTests(unittest.TestCase):
                 automation.vo_adapt(film)
             evidence = json.loads((film / "qa/vo-density.json").read_text())
             self.assertEqual([r["status"] for r in evidence["attempts"]], ["fail", "fail", "pass"])
-            self.assertIn("remake/source=0.70", invoke.call_args_list[1].args[1])
-            retry = invoke.call_args_list[3].args[1]
-            for value in (blocking["check"], blocking["evidence"], blocking["fix"]):
-                self.assertIn(value, retry)
-            self.assertNotIn(minor["evidence"], retry)
+            marker = "Fix these issues from the previous attempt: "
+            decoder = json.JSONDecoder()
+            gate_prompt = invoke.call_args_list[1].args[1]
+            gate_feedback, _ = decoder.raw_decode(gate_prompt.split(marker, 1)[1])
+            self.assertIn("remake/source=0.70", gate_feedback["deterministic_gate_failures"][0])
+            self.assertEqual(gate_feedback.get("previous_draft"), short["shots"])
+            review_prompt = invoke.call_args_list[3].args[1]
+            review_feedback, _ = decoder.raw_decode(review_prompt.split(marker, 1)[1])
+            self.assertEqual(review_feedback["blocking_issues"], [{**blocking, "severity": "blocking"}])
+            self.assertEqual(review_feedback.get("previous_draft"), longer["shots"])
+            self.assertNotIn(minor["evidence"], review_prompt)
+            self.assertIn("must fit within three seconds (at most 13 speech units / Chinese characters at 4.4 units/sec)",
+                          review_prompt)
             self.assertEqual(evidence["attempts"][1]["minor_issues"][0]["check"], "cadence")
+
+    def script_vo_retry_fixture(self, film):
+        source = film / "source.mp4"
+        source.write_bytes(b"source")
+        lines = ("你看这款粉格包", "喜欢的拍一个", "走线也挺细", "里面还有分区", "花边也挺好看", "喜欢就下单")
+        write_json(film / "qa/source.json", {"path": str(source), "duration": 18, "beat_sheet_required": True})
+        write_json(film / "qa/source-asr.json", {"text": "，".join(lines)})
+        write_json(film / "qa/BRIEF-RULES.json", {"allowed_claims": ["粉格"]})
+        rows, shots = [], []
+        for i, line in enumerate(lines, 1):
+            sid, start = f"S{i:02d}", (i - 1) * 3
+            rows.append({"id": sid, "t0": start, "t1": start + 3, "sec": 3, "closeness": "other",
+                         "beat": {"t0": start, "t1": start + 3, "source_line": line}})
+            shots.append({"id": sid, "spoken": line + "。", "hook": line if i == 1 else "",
+                          "hook_reason": "", "role": "HOST", "clause_mapping": [
+                              {"source_clause": line, "remake_clause": line, "status": "kept", "reason": ""}]})
+        draft = {"shots": shots, "facts_exhausted": False, "density_reason": ""}
+        passed = dict(structure_match=True, cta_kept=True, rhythm_match=True, facts_supported=True,
+                      hook_kept=True, own_changes_necessary=True, reason="", issues=[])
+        return source, {"shots": rows, "closeness": "other"}, draft, passed
 
     def test_script_vo_retry_includes_reviewer_details_for_failed_flags(self):
         with TemporaryDirectory() as directory:
             film = Path(directory)
+            source, base, draft, passed = self.script_vo_retry_fixture(film)
+            details = [
+                {"check": "mapping_label", "severity": "minor", "evidence": "S02 把购买招呼改成了细节预告",
+                 "fix": "改回购买招呼，例如‘喜欢的拍一个’。"},
+                {"check": "cadence", "severity": "minor", "evidence": "两端之间停顿丢失",
+                 "fix": "还原 S03–S05 的停顿。"},
+            ]
+            for flag, category, editable in (
+                    ("structure_match", "beat_structure", ["S02", "S03", "S04", "S05"]),
+                    ("cta_kept", "cta_type", ["S02", "S03", "S04", "S05", "S06"]),
+                    ("hook_kept", "hook_strength", ["S01", "S02", "S03", "S04", "S05"])):
+                with self.subTest(flag=flag):
+                    failed = {**passed, flag: False, "issues": details}
+                    responses = [(response, "codex:test") for response in (draft, failed, draft, passed)]
+                    with patch.object(automation.beats, "film_plan_base", return_value=base), \
+                            patch.object(automation, "extract_review_frame", return_value=source), \
+                            patch.object(automation, "invoke_vlm", side_effect=responses) as invoke:
+                        automation.vo_adapt(film)
+
+                    first, second = json.loads((film / automation.VO_RUN).read_text())["attempts"][-2:]
+                    self.assertEqual(first["verdict"], "FAIL")
+                    self.assertEqual(first["failure_categories"], [category])
+                    self.assertEqual(second["verdict"], "PASS")
+                    prompt = invoke.call_args_list[2].args[1]
+                    feedback, _ = json.JSONDecoder().raw_decode(prompt.split("Fix these issues from the previous attempt: ", 1)[1])
+                    self.assertEqual(feedback.get("reviewer_details"), details)
+                    self.assertEqual(feedback.get("previous_draft"), draft["shots"])
+                    self.assertEqual(feedback.get("editable_shot_ids"), editable)
+                    self.assertEqual(feedback.get("locked_shot_ids"),
+                                     [row["id"] for row in base["shots"] if row["id"] not in editable])
+                    self.assertIn("copy shots in locked_shot_ids verbatim, field for field", prompt)
+
+    def test_script_vo_retry_leaves_unlocalized_structure_failure_open(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            source, base, draft, passed = self.script_vo_retry_fixture(film)
+            failed = {**passed, "structure_match": False, "hook_kept": False, "issues": [
+                {"check": "cadence", "severity": "minor", "evidence": "整体节奏有变化", "fix": "按原节奏重写。"},
+            ]}
+            with patch.object(automation.beats, "film_plan_base", return_value=base), \
+                    patch.object(automation, "extract_review_frame", return_value=source), \
+                    patch.object(automation, "invoke_vlm", side_effect=[
+                        (response, "codex:test") for response in (draft, failed, draft, passed)]) as invoke:
+                automation.vo_adapt(film)
+            prompt = invoke.call_args_list[2].args[1]
+            feedback, _ = json.JSONDecoder().raw_decode(prompt.split("Fix these issues from the previous attempt: ", 1)[1])
+            self.assertEqual(feedback["previous_draft"], draft["shots"])
+            self.assertNotIn("editable_shot_ids", feedback)
+            self.assertNotIn("locked_shot_ids", feedback)
+
+    def test_vo_resume_reuses_latest_compatible_failure_until_a_pass(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            source, base, draft, passed = self.script_vo_retry_fixture(film)
+            detail = {"check": "cadence", "severity": "minor", "evidence": "节奏变化", "fix": "还原 S03→S05 的停顿。"}
+            failed = {**passed, "structure_match": False, "issues": [detail]}
+            marker = "Fix these issues from the previous attempt: "
+            run_path = film / automation.VO_RUN
+            with patch.object(automation.beats, "film_plan_base", return_value=base), \
+                    patch.object(automation, "extract_review_frame", return_value=source):
+                with patch.object(automation, "invoke_vlm", side_effect=[
+                        (response, "codex:test") for response in (draft, failed) * automation.VO_ATTEMPTS]):
+                    with self.assertRaisesRegex(automation.StageFailure, "structure_match=false"):
+                        automation.vo_adapt(film)
+                history = json.loads(run_path.read_text())["attempts"]
+                latest = history[-1]
+
+                def first_retry_feedback():
+                    with patch.object(automation, "invoke_vlm",
+                                      side_effect=[(draft, "codex:test"), (passed, "codex:test")]) as invoke:
+                        automation.vo_adapt(film)
+                    return invoke.call_args_list[0].args[1].split(marker, 1)[1]
+
+                payload = first_retry_feedback()
+                self.assertTrue(payload.startswith("{"), "A new invocation must start with saved retry feedback")
+                feedback, _ = json.JSONDecoder().raw_decode(payload)
+                self.assertEqual(feedback["previous_draft"], draft["shots"])
+                self.assertEqual(feedback["blocking_issues"], latest["blocking_issues"])
+                self.assertEqual(feedback["reviewer_details"], [detail])
+                self.assertEqual(feedback["deterministic_gate_failures"], [])
+                self.assertEqual(feedback["editable_shot_ids"], ["S03", "S04", "S05"])
+                self.assertRegex(latest["context_sha256"], r"^[0-9a-f]{64}$")
+                self.assertTrue(first_retry_feedback().startswith(". "))
+
+                legacy = {key: value for key, value in latest.items() if key != "context_sha256"}
+                tool_error = {"status": "fail", "failure_categories": ["tool_error"]}
+                wrong_context = {**latest, "context_sha256": "different"}
+                missing_raw = {**latest, "adaptation": {"raw": {"path": "qa/missing.json"}}}
+                write_json(film / "qa/mismatched.json", {"response": {**draft, "shots": draft["shots"][1:]}})
+                mismatched = {**legacy, "adaptation": {"raw": {"path": "qa/mismatched.json"}}}
+                for attempts, expected in (
+                        ([legacy, tool_error], True), ([latest, wrong_context], True),
+                        ([latest, {"status": "pass"}, wrong_context], False),
+                        ([latest, missing_raw], False), ([latest, mismatched], False)):
+                    with self.subTest(attempts=attempts):
+                        write_json(run_path, {"attempts": attempts})
+                        self.assertEqual(first_retry_feedback().startswith("{"), expected)
+
+                write_json(run_path, {"attempts": [latest]})
+                write_json(pipeline.film_pipeline(film), {"vo_pronunciation_repair": {"seed": 10000}})
+                self.assertTrue(first_retry_feedback().startswith(". "))
+
+    def test_vo_retry_keeps_unflagged_h3_rewrite_and_rejects_restored_prior_line(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
             source = film / "source.mp4"
             source.write_bytes(b"source")
-            write_json(film / "qa/source.json", {"path": str(source), "duration": 6, "beat_sheet_required": True})
-            write_json(film / "qa/source-asr.json", {"text": "这款是浅粉白格，喜欢的拍一个"})
-            write_json(film / "qa/BRIEF-RULES.json", {"allowed_claims": ["浅粉白格"]})
-            rows, shots = [], []
-            for sid, start, line in (("S01", 0, "这款是浅粉白格"), ("S34", 3, "喜欢的拍一个")):
-                rows.append({"id": sid, "t0": start, "t1": start + 3, "sec": 3, "closeness": "other",
-                             "beat": {"t0": start, "t1": start + 3, "source_line": line}})
-                shots.append({"id": sid, "spoken": line + "。", "hook": line if sid == "S01" else "",
-                              "hook_reason": "", "role": "HOST", "clause_mapping": [
-                                  {"source_clause": line, "remake_clause": line, "status": "kept", "reason": ""}]})
-            draft = {"shots": shots, "facts_exhausted": False, "density_reason": ""}
-            detail = {"check": "structure", "severity": "minor", "evidence": "S34 把购买招呼改成了细节预告",
-                      "fix": "把 S34 改回购买招呼，例如‘喜欢的拍一个’。"}
+            write_json(film / "qa/source.json", {"path": str(source), "duration": 8, "beat_sheet_required": True})
+            opener, close = "你们看图犯难，来看看这款粉格包。", "直播间买的是这款粉格包。"
+            prior_line = opener.replace("款", "只")
+            write_json(film / "qa/source-asr.json", {"text": opener + close})
+            write_json(film / "qa/BRIEF-RULES.json", {"allowed_claims": ["粉格包"]})
+            write_json(pipeline.film_pipeline(film), {"vo_pronunciation_repair": {"feedback": [
+                {"id": "S01", "prior_line": prior_line, "repeated_misread": ["只"]},
+            ]}})
+            rows = [{"id": sid, "t0": start, "t1": start + 4, "sec": 4, "closeness": "other",
+                     "beat": {"t0": start, "t1": start + 4, "source_line": line}}
+                    for sid, start, line in (("S01", 0, opener), ("S02", 4, close))]
+
+            def draft(first, last):
+                return {"shots": [
+                    {"id": row["id"], "spoken": line, "hook": hook, "hook_reason": "", "role": "HOST",
+                     "clause_mapping": [{"source_clause": row["beat"]["source_line"], "remake_clause": line,
+                                         "status": "kept", "reason": ""}]}
+                    for row, line, hook in zip(rows, (first, last), ("你们看图犯难", ""))
+                ], "facts_exhausted": False, "density_reason": ""}
+
+            first_draft = draft(opener, close.replace("买", "看"))
+            regressed = draft(prior_line.rstrip("。") + "！", close)
+            corrected = draft(opener, close)
             passed = dict(structure_match=True, cta_kept=True, rhythm_match=True, facts_supported=True,
-                          hook_kept=True, own_changes_necessary=True, reason="", issues=[detail])
-            failed = {**passed, "structure_match": False, "cta_kept": False}
-            responses = [(response, "codex:test") for response in (draft, failed, draft, passed)]
+                          hook_kept=True, own_changes_necessary=True, reason="", issues=[])
+            failed = {**passed, "cta_kept": False, "issues": [
+                {"check": "structure", "severity": "minor", "evidence": "S02 购买招呼被改成预告",
+                 "fix": "恢复 S02 的购买招呼。"},
+            ]}
+            responses = [(response, "codex:test") for response in (first_draft, failed, regressed, corrected, passed)]
             with patch.object(automation.beats, "film_plan_base", return_value={"shots": rows, "closeness": "other"}), \
                     patch.object(automation, "extract_review_frame", return_value=source), \
                     patch.object(automation, "invoke_vlm", side_effect=responses) as invoke:
                 automation.vo_adapt(film)
 
-            first, second = json.loads((film / automation.VO_RUN).read_text())["attempts"]
-            self.assertEqual(first["verdict"], "FAIL")
-            self.assertEqual(first["failure_categories"], ["beat_structure", "cta_type"])
-            self.assertEqual(second["verdict"], "PASS")
-            self.assertEqual(second["minor_issues"], [detail])
-            retry_feedback = invoke.call_args_list[2].args[1].split("Fix these issues from the previous attempt: ", 1)[1]
-            self.assertIn(detail["evidence"], retry_feedback)
-            self.assertIn(detail["fix"], retry_feedback)
+            initial, _, retry, final_retry, _ = [call.args[1] for call in invoke.call_args_list]
+            marker = "Fix these issues from the previous attempt: "
+            feedback, _ = json.JSONDecoder().raw_decode(retry.split(marker, 1)[1])
+            self.assertEqual(feedback["previous_draft"], first_draft["shots"])
+            self.assertEqual(feedback["reviewer_details"], failed["issues"])
+            self.assertEqual(feedback.get("editable_shot_ids"), ["S02"])
+            self.assertEqual(feedback.get("locked_shot_ids"), ["S01"])
+            rewrite_instruction = "H3 repeatedly misread these fragments"
+            self.assertIn(rewrite_instruction, initial)
+            self.assertIn("Copy these shots field for field from previous_draft unless retry feedback reports an issue "
+                          "for that shot", retry)
+            self.assertNotIn(rewrite_instruction, retry)
+            self.assertIn("S01: revise the line that H3 repeatedly misread", final_retry)
+            self.assertIn(rewrite_instruction, final_retry)
+            feedback, _ = json.JSONDecoder().raw_decode(final_retry.split(marker, 1)[1])
+            self.assertEqual(feedback.get("editable_shot_ids"), ["S01"])
+            self.assertEqual(feedback.get("locked_shot_ids"), ["S02"])
 
     def test_livestream_vo_mapping_preserves_beats_and_declares_substitutions(self):
         with TemporaryDirectory() as directory:
