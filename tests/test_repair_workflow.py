@@ -1,12 +1,14 @@
 import argparse
 import base64
 import contextlib
+import io
 import json
 import os
 import shutil
 import subprocess
 import tempfile
 import unittest
+from urllib.error import HTTPError
 from pathlib import Path
 from unittest import mock
 
@@ -642,6 +644,329 @@ class RepairWorkflowTests(unittest.TestCase):
         self.assertFalse((self.film / "qa/assemble-check.json").is_file())
         self.assertFalse(h3_submit.generate(self.film, base_seed=31)["ok"])
         self.assertEqual(len(submissions), 4)
+
+    def test_repeated_opening_crops_start_a_four_attempt_hold_retry(self):
+        video = self._assets()
+        self.row.update(beat={"shot_size": "medium", "t0": 0, "t1": 4}, closeness="other",
+                        job="She immediately lifts the bag clear of the table.",
+                        silent=False, spoken="你看这个包。", speech_pace="fast")
+        self._mode("beat")
+        base_seed = 20281148
+        task = self.film / "tasks/S01.task.json"
+        _, _, _, original = h3_submit._generation_inputs(self.film, self.row, beat_version=8)
+        retry_prompt, _, _, retry = h3_submit._generation_inputs(self.film, self.row, beat_version=10)
+        issues = ["0.000s: the bag is cropped.", "The bag is cut off at the left edge."]
+        seeds = [base_seed + 1000 * attempt for attempt in range(4)]
+        for attempt, seed in enumerate(seeds):
+            video.write_bytes(f"original {attempt}".encode())
+            write_json(task, {
+                **original, "state": "NEEDS_ACCEPTANCE", "task_id": f"original-{attempt}",
+                "download_sha256": video_qa.file_sha256(video), "duration_requested": 4, "seed": seed,
+                "generation": {"base_seed": base_seed, "attempt": attempt}, "failure_categories": ["beat_intent"],
+            })
+            candidates.archive_current_shot(self.film, "S01", issues=[issues[attempt % 2]], clear_active=attempt < 3)
+
+        stack = self._mock_generation_media()
+        submissions = []
+
+        def request(_key, path, method="GET", body=None, **_kwargs):
+            if method == "POST":
+                submissions.append(body)
+                return json.dumps({"taskId": f"retry-{len(submissions)}"}).encode()
+            if path.endswith("/file"):
+                return path.encode()
+            return b'{"status":"SUCCEEDED"}'
+
+        def reject(_film, _shot, _video, state, *_args, **_kwargs):
+            attempt = state["generation"]["attempt"]
+            categories = ["beat_intent"]
+            if state["generation_version"] == 10 and attempt == 0:
+                categories.append("asr_meaning")
+            raise h3_submit.AttemptFailed(issues[attempt % 2], *categories)
+
+        stack.enter_context(mock.patch.object(h3_submit, "req", side_effect=request))
+        stack.enter_context(mock.patch.object(h3_submit, "_check_downloaded_shot", side_effect=reject))
+        result = h3_submit.generate(self.film, base_seed=base_seed)
+        self.assertEqual([body["seed"] for body in submissions], seeds[:2] + seeds)
+        self.assertEqual([body["prompt"] for body in submissions[:2]], [retry_prompt] * 2)
+        self.assertIn(self.row["job"], retry_prompt)
+        hold_prompt, _, _, hold = h3_submit._generation_inputs(self.film, self.row, beat_version=11)
+        self.assertEqual([body["prompt"] for body in submissions[2:]], [hold_prompt] * 4)
+        self.assertFalse(result["ok"])
+
+        items = candidates.load_candidates(self.film)["shots"]["S01"]["items"]
+        self.assertEqual([item["prompt_sha256"] for item in items],
+                         [original["prompt_sha256"]] * 4 + [retry["prompt_sha256"]] * 2
+                         + [hold["prompt_sha256"]] * 4)
+        self.assertEqual([item["generation"]["attempt"] for item in items[6:]], list(range(4)))
+        hold_paths = [item["video"] for item in items[6:]]
+        self.assertEqual([item["candidate"] for item in result["attempts"]], hold_paths)
+
+        resumed = h3_submit.generate(self.film, base_seed=base_seed)
+        self.assertFalse(resumed["ok"])
+        self.assertEqual(len(submissions), 6)
+        report = json.loads((self.film / h3_submit.FAILURES_NAME).read_text())
+        self.assertEqual([item["candidate"] for item in report["shots"]["S01"]], hold_paths)
+
+    def test_completion_retry_requires_two_distinct_table_action_failures_and_defers_to_existing_rules(self):
+        row = {"beat": {}, "sec": 1.0, "spoken": "往里看。"}
+        digest = "a" * 64
+        first = {"task_id": "first", "video_sha256": "b" * 64, "prompt_sha256": digest,
+                 "failure_categories": ["beat_action"], "issues": ["The brush stays on the table."]}
+        second = {**first, "task_id": "second", "video_sha256": "c" * 64}
+        for issue in ("The brush is left on the table.", "The brush is still on the TABLETOP.", "长柄刷留在桌面上。"):
+            with self.subTest(issue=issue):
+                takes = [first, {**second, "issues": [issue]}]
+                self.assertEqual(h3_submit._beat_retry_version(row, takes, digest), 14)
+
+        cases = {
+            "one take": [first],
+            "duplicate task": [first, {**second, "task_id": "first"}],
+            "different prompt": [first, {**second, "prompt_sha256": "d" * 64}],
+            "missing video": [first, {**second, "video_sha256": None}],
+            "other category": [first, {**second, "failure_categories": ["beat_intent"]}],
+            "other issue": [first, {**second, "issues": ["The cloth falls out."]}],
+        }
+        for reason, takes in cases.items():
+            with self.subTest(reason=reason):
+                self.assertEqual(h3_submit._beat_retry_version(row, takes, digest), 8)
+
+        for category, issue, expected in (("asr_meaning", "The line is wrong.", 9),
+                                           ("beat_intent", "The product is cropped in the opening frame.", 10)):
+            with self.subTest(category=category):
+                takes = [{**take, "failure_categories": ["beat_action", category],
+                          "issues": [*take["issues"], issue]} for take in (first, second)]
+                self.assertEqual(h3_submit._beat_retry_version(row, takes, digest), expected)
+
+    def test_completion_retry_gets_four_attempts_after_version_eight_is_exhausted(self):
+        video = self._assets()
+        spoken = "往里看。"
+        job = "Make a quick cut as she places the cloth and the long-handled brush into the compartment."
+        completion = ("Use one continuous shot, finish every placement described in the directions so each object "
+                      "that moves into the product ends inside it and does not remain on the table, and do not cut.")
+        self.row.update(beat={"shot_size": "medium", "t0": 0, "t1": 1}, closeness="other", sec=1, t1=1,
+                        job=job, silent=False, spoken=spoken, speech_pace="fast")
+        self._mode("beat")
+        base_seed = 83
+        seeds = [base_seed + 1000 * attempt for attempt in range(4)]
+        task = self.film / "tasks/S01.task.json"
+        original_prompt, _, _, original = h3_submit._generation_inputs(self.film, self.row, beat_version=8)
+        table_issue = "The cloth goes inside, but the long-handled brush stays on the table."
+        asr_issue = "The spoken line is wrong."
+        original_failures = [(table_issue, ["beat_action", "beat_intent"])] * 3 + [(asr_issue, ["asr_meaning"])]
+        for attempt, seed in enumerate(seeds):
+            issue, categories = original_failures[attempt]
+            video.write_bytes(f"original {attempt}".encode())
+            write_json(task, {
+                **original, "state": "NEEDS_ACCEPTANCE", "task_id": f"original-{attempt}",
+                "download_sha256": video_qa.file_sha256(video), "duration_requested": 1, "seed": seed,
+                "generation": {"base_seed": base_seed, "attempt": attempt}, "failure_categories": categories,
+            })
+            candidates.archive_current_shot(self.film, "S01", issues=[issue], clear_active=attempt < 3)
+
+        stack = self._mock_generation_media()
+        submissions = []
+
+        def request(_key, path, method="GET", body=None, **_kwargs):
+            if method == "POST":
+                submissions.append(body)
+                return json.dumps({"taskId": f"retry-{len(submissions)}"}).encode()
+            if path.endswith("/file"):
+                return path.encode()
+            return b'{"status":"SUCCEEDED"}'
+
+        def reject(_film, _shot, _video, state, *_args, **_kwargs):
+            if state["generation_version"] == 8:
+                issue, categories = original_failures[state["generation"]["attempt"]]
+                raise h3_submit.AttemptFailed(issue, *categories)
+            raise h3_submit.AttemptFailed("Opening frame is cropped. " + table_issue,
+                                          "beat_action", "beat_intent", "asr_meaning")
+
+        stack.enter_context(mock.patch.object(h3_submit, "req", side_effect=request))
+        stack.enter_context(mock.patch.object(h3_submit, "ffprobe_duration", return_value=1))
+        stack.enter_context(mock.patch.object(h3_submit, "_check_downloaded_shot", side_effect=reject))
+        result = h3_submit.generate(self.film, base_seed=base_seed)
+
+        self.assertEqual([body["seed"] for body in submissions], seeds)
+        retry_prompt = original_prompt.replace(job, f"{job}\n{completion}", 1)
+        self.assertEqual([body["prompt"] for body in submissions], [retry_prompt] * 4)
+        self.assertEqual(script_lint.extract_dialogue_segments(retry_prompt), [spoken])
+        self.assertEqual(retry_prompt.count(spoken), 1)
+        self.assertIsNone(h3_submit.CJK_TEXT.search(retry_prompt.replace(spoken, "")))
+        state = json.loads(task.read_text())
+        self.assertEqual(state["generation_version"], 14)
+        self.assertNotEqual(state["prompt_sha256"], original["prompt_sha256"])
+        items = candidates.load_candidates(self.film)["shots"]["S01"]["items"]
+        self.assertEqual([item["prompt_sha256"] for item in items],
+                         [original["prompt_sha256"]] * 4 + [state["prompt_sha256"]] * 4)
+        self.assertEqual([item["generation"]["attempt"] for item in items[4:]], list(range(4)))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["prompt_sha256"], state["prompt_sha256"])
+        self.assertEqual([item["candidate"] for item in result["attempts"]], [item["video"] for item in items[4:]])
+
+        resumed = h3_submit.generate(self.film, base_seed=base_seed)
+        self.assertFalse(resumed["ok"])
+        self.assertEqual(len(submissions), 4)
+
+    def test_syllable_retry_requires_two_distinct_low_coverage_takes_on_version_nine(self):
+        self._assets()
+        self.row.update(beat={"shot_size": "medium"}, sec=0.367, silent=False, spoken="从")
+        self._mode("beat")
+        low_coverage = "ASR meaning failed: low ordered speech coverage"
+        cases = (
+            ("one take", {}, [("one", 9, low_coverage)]),
+            ("duplicate task", {}, [("one", 9, low_coverage)] * 2),
+            ("other prompt", {}, [("one", 9, low_coverage), ("two", 8, low_coverage)]),
+            ("changed words", {}, [("one", 9, low_coverage), ("two", 9, "ASR meaning failed: changed words")]),
+            ("longer line", {"spoken": "从这里看"}, [("one", 9, low_coverage), ("two", 9, low_coverage)]),
+            ("one second", {"sec": 1.0}, [("one", 9, low_coverage), ("two", 9, low_coverage)]),
+        )
+        for reason, overrides, retry_takes in cases:
+            with self.subTest(reason=reason):
+                row = {**self.row, **overrides}
+                hashes = {v: h3_submit._generation_inputs(self.film, row, beat_version=v)[3]["prompt_sha256"]
+                          for v in (8, 9)}
+                takes = [("base-0", 8, low_coverage), ("base-1", 8, low_coverage), *retry_takes]
+                items = [{"task_id": task, "video_sha256": "a" * 64, "prompt_sha256": hashes[version],
+                          "failure_categories": ["asr_meaning"], "issues": [issue]}
+                         for task, version, issue in takes]
+                version, _, _ = h3_submit._submission_inputs(self.film, row, items, "auto")
+                self.assertEqual(version, 9)
+
+    def test_syllable_novoice_retry_requires_two_distinct_asr_failures_on_version_twelve(self):
+        self._assets()
+        self.row.update(beat={"shot_size": "medium"}, sec=0.367, silent=False, spoken="从")
+        self._mode("beat")
+        prompt_hash = "a" * 64
+        first = {"task_id": "one", "video_sha256": "b" * 64, "prompt_sha256": prompt_hash,
+                 "failure_categories": ["asr_meaning"]}
+        second = {**first, "task_id": "two"}
+        cases = (
+            ("two ASR failures", {}, [first, second], 13),
+            ("duplicate task", {}, [first, first], 12),
+            ("other prompt", {}, [first, {**second, "prompt_sha256": "c" * 64}], 12),
+            ("other category", {}, [first, {**second, "failure_categories": ["audio"]}], 12),
+            ("longer line", {"spoken": "从这里看"}, [first, second], 12),
+            ("one second", {"sec": 1.0}, [first, second], 12),
+        )
+        for reason, overrides, takes, expected in cases:
+            with self.subTest(reason=reason):
+                row = {**self.row, **overrides}
+                self.assertEqual(h3_submit._beat_retry_version(row, takes, prompt_hash, version=12), expected)
+
+    def test_exhausted_single_syllable_retries_start_four_attempts_without_voice(self):
+        video = self._assets().rename(self.film / "shots/S02.mp4")
+        self.still.rename(self.still.with_name("S02-first.jpg"))
+        self.row.update(id="S02", beat={"shot_size": "medium", "t0": 0, "t1": 0.367}, closeness="other",
+                        sec=0.367, t1=0.367, job="把包举到镜头前。", silent=False, spoken="从", speech_pace="fast")
+        self._mode("beat")
+        write_json(self.plan, {"shots": [{"id": "S01", "spoken": "看这个包"}, self.row]})
+        bootstrap = self.film / "shots/S01.mp4"
+        bootstrap.write_bytes(b"bootstrap video")
+        voice = self.film / "qa/S01-voice.wav"
+        voice.write_bytes(b"voice bank")
+        write_json(self.film / "qa/VOICE-LOCK.json", {
+            "source_shot": "S01", "source_sha256": video_qa.file_sha256(bootstrap),
+            "wav": "qa/S01-voice.wav", "wav_sha256": video_qa.file_sha256(voice),
+        })
+        directions = "Hold the bag in front of the camera."
+        with mock.patch.object(h3_submit, "invoke_vlm", return_value=({"directions": directions}, "codex:test")):
+            h3_submit._ensure_english_directions(self.film, self.row, "codex")
+        base_seed = 83
+        seeds = [base_seed + 1000 * attempt for attempt in range(4)]
+        task = self.film / "tasks/S02.task.json"
+        low_coverage = "S02: ASR meaning failed: low ordered speech coverage"
+        asr_failure = "S02: ASR meaning failed: changed words"
+        for version, attempts in ((8, range(2)), (9, range(3, 7)), (12, range(7, 11))):
+            previous_prompt, _, previous_voice, meta = h3_submit._generation_inputs(self.film, self.row, beat_version=version)
+            for attempt in attempts:
+                video.write_bytes(f"version {version}, attempt {attempt}".encode())
+                write_json(task, {
+                    **meta, "state": "NEEDS_ACCEPTANCE", "task_id": f"v{version}-{attempt}",
+                    "download_sha256": video_qa.file_sha256(video), "duration_requested": self.row["sec"],
+                    "seed": base_seed + 1000 * attempt,
+                    "generation": {"base_seed": base_seed, "attempt": attempt}, "failure_categories": ["asr_meaning"],
+                })
+                issue = asr_failure if version == 12 else low_coverage
+                candidates.archive_current_shot(self.film, "S02", issues=[issue], clear_active=(version, attempt) != (12, 10))
+
+        items = candidates.load_candidates(self.film)["shots"]["S02"]["items"]
+        version, _, _ = h3_submit._submission_inputs(self.film, self.row, items[:4], "codex")
+        self.assertEqual(version, 12)
+        self.assertEqual(previous_voice, voice)
+        self.assertIn("<Audio 1>", previous_prompt)
+
+        stack = self._mock_generation_media()
+        submissions = []
+
+        def request(_key, path, method="GET", body=None, **_kwargs):
+            if method == "POST":
+                submissions.append(body)
+                return json.dumps({"taskId": f"retry-{len(submissions)}"}).encode()
+            if path.endswith("/file"):
+                return path.encode()
+            return b'{"status":"SUCCEEDED"}'
+
+        stack.enter_context(mock.patch.object(h3_submit, "req", side_effect=request))
+        submit_log = stack.enter_context(mock.patch.object(h3_submit, "log"))
+        stack.enter_context(mock.patch.object(h3_submit, "_check_downloaded_shot",
+                                             side_effect=h3_submit.AttemptFailed(asr_failure, "asr_meaning")))
+        result = h3_submit.generate(self.film, shots=["S02"], base_seed=base_seed)
+        self.assertEqual([body["seed"] for body in submissions], seeds)
+        self.assertFalse(any("<Audio 1>" in str(call.args) for call in submit_log.call_args_list))
+        state = json.loads(task.read_text())
+        self.assertEqual(state["generation_version"], 13)
+        self.assertIsNone(state["voice_ref"])
+        self.assertIsNone(state["voice_sha256"])
+        self.assertNotEqual(state["prompt_sha256"], meta["prompt_sha256"])
+        self.assertEqual(state["direction_sha256"], meta["direction_sha256"])
+        self.assertEqual(state["image_sha256"], meta["image_sha256"])
+        prompt = submissions[0]["prompt"]
+        self.assertEqual([body["prompt"] for body in submissions], [prompt] * 4)
+        self.assertEqual(prompt, "\n".join(line for line in previous_prompt.splitlines() if "<Audio 1>" not in line))
+        for body in submissions:
+            self.assertNotIn("referenceAudiosBase64", body)
+            self.assertEqual([base64.b64decode(image) for image in body["referenceImagesBase64"]], [b"first", b"product"])
+        self.assertIn(directions, prompt)
+        self.assertIn(h3_submit.beats.carry_direction(self.row), prompt)
+        self.assertIn("Maintain the specified shot size throughout.", prompt)
+        self.assertIn("Speak only that single tagged syllable, immediately and alone, and do not add any other word.", prompt)
+        self.assertEqual(script_lint.extract_dialogue_segments(prompt), ["从"])
+        self.assertEqual(prompt.count("从"), 1)
+        self.assertNotIn("distribute the words evenly", prompt)
+        self.assertNotIn("enunciate each syllable", prompt)
+        self.assertFalse(result["ok"])
+        self.assertEqual([attempt["seed"] for attempt in result["attempts"]], seeds)
+        items = candidates.load_candidates(self.film)["shots"]["S02"]["items"]
+        self.assertEqual([item["prompt_sha256"] for item in items[-4:]], [state["prompt_sha256"]] * 4)
+        self.assertEqual([item["generation"]["attempt"] for item in items[-4:]], list(range(4)))
+        self.assertFalse(h3_submit.generate(self.film, shots=["S02"], base_seed=base_seed)["ok"])
+        self.assertEqual(len(submissions), 4)
+
+        stack.enter_context(mock.patch.object(h3_submit, "validate_visual_lock_data", return_value=[]))
+        stack.enter_context(mock.patch.object(h3_submit, "validate_meaning_lock_data", return_value=[]))
+        write_json(self.film / "qa/H3-MEANING.json", {"shots": {"S02": {"asr_sha256": "verified"}}})
+        write_json(task, {**state, "state": "DOWNLOADED", "acceptance": "PASS", "technical_decode": "PASS",
+                          "sha256": state["download_sha256"], "acceptance_asr_sha256": "verified"})
+        self.assertEqual(h3_submit.accepted_shot_errors(self.film, self.row), [])
+
+    def test_identical_submission_rejections_are_archived_per_prompt(self):
+        self._assets().unlink()
+        self._mode("motion")
+        stack = self._mock_generation_media()
+        responses = [HTTPError("/v1/videos", 400, "Rejected", {}, io.BytesIO(b"rejected")) for _ in range(8)]
+        request = stack.enter_context(mock.patch.object(h3_submit, "req", side_effect=responses))
+        first = h3_submit.generate(self.film)
+        self.row["job"] = "Show the product in the presenter's hands."
+        self._mode("motion")
+        second = h3_submit.generate(self.film)
+        self.assertFalse(first["ok"])
+        self.assertFalse(second["ok"])
+        self.assertEqual(request.call_count, 8)
+        self.assertEqual([item["seed"] for item in second["attempts"]], [83, 1083, 2083, 3083])
+        self.assertEqual(len({item["candidate"] for result in (first, second) for item in result["attempts"]}), 8)
+        self.assertFalse(h3_submit.generate(self.film)["ok"])
+        self.assertEqual(request.call_count, 8)
 
     def test_successful_unchanged_shot_is_not_resubmitted(self):
         self._assets().unlink()

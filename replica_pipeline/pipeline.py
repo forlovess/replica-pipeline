@@ -588,12 +588,12 @@ def _generated_evidence(film: Path, stage: str) -> dict:
     try:
         from . import review_policy
         from .automation import (PERSON_FLAGS, PRODUCT_FLAGS, VO_ATTEMPTS, VO_REVIEW_SCHEMA, SCRIPT_VO_REVIEW_SCHEMA, _vo_draft,
-                                 still_lock_inputs, vo_requirements, vo_review_rows)
+                                 _still_history_records, still_lock_inputs, vo_requirements, vo_review_rows)
         from .vlm_review import bound_raw_path
     except ImportError:
         import review_policy
         from automation import (PERSON_FLAGS, PRODUCT_FLAGS, VO_ATTEMPTS, VO_REVIEW_SCHEMA, SCRIPT_VO_REVIEW_SCHEMA, _vo_draft,
-                                still_lock_inputs, vo_requirements, vo_review_rows)
+                                _still_history_records, still_lock_inputs, vo_requirements, vo_review_rows)
         from vlm_review import bound_raw_path
 
     snapshot = {}
@@ -724,7 +724,7 @@ def _generated_evidence(film: Path, stage: str) -> dict:
                 raise ValueError(f"{sid}: still locks differ from raw response or policy; rerun product-review")
         path = film / "qa/MAKE-STILLS.json"
         if path.is_file():
-            latest = {(item["shot"], item["kind"]): item for item in read_strict_json(path)["history"]}
+            latest, _ = _still_history_records(read_strict_json(path)["history"])
             rows = read_strict_json(film / "qa/REBEAT-PLAN.json")["shots"]
             for row in rows:
                 kinds = ("first", "end") if (row.get("generation_mode") or {}).get("mode") == "first_frame" else ("first",)

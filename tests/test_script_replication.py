@@ -631,6 +631,89 @@ class ScriptReplicationTests(unittest.TestCase):
             self.assertNotIn("natural phrase pauses brief", retry)
             self.assertNotIn("蝴蝶", retry.split("<d>")[0])
 
+    def test_repeat_opening_crop_retries_require_distinct_matching_takes(self):
+        from replica_pipeline import h3_submit
+
+        row = {"beat": {}, "spoken": "你看这个包。"}
+        digest = "b" * 64
+        take1 = {"task_id": "id1", "video_sha256": "a" * 64, "prompt_sha256": digest,
+                 "failure_categories": ["beat_intent"], "issues": ["0.000s: the bag is cropped."]}
+        take2 = {**take1, "task_id": "id2", "video_sha256": "c" * 64}
+        for issue in ("首帧包身被裁切", "The bag is cropped in the Opening Frame.", "The bag is cut off at the left edge."):
+            with self.subTest(issue=issue):
+                self.assertEqual(h3_submit._beat_retry_version(row, [take1, {**take2, "issues": [issue]}], digest), 10)
+
+        cases = {
+            "one take": [take1],
+            "duplicate task": [take1, take1],
+            "different prompt": [take1, {**take2, "prompt_sha256": "d" * 64}],
+            "missing video": [take1, {**take2, "video_sha256": None}],
+            "other failure category": [take1, {**take2, "failure_categories": ["hook_strength"]}],
+            "later moment": [take1, {**take2, "issues": ["10.000s: the bag turns away."]}],
+        }
+        for reason, candidates in cases.items():
+            with self.subTest(reason=reason):
+                self.assertEqual(h3_submit._beat_retry_version(row, candidates, digest), h3_submit.BEAT_PROMPT_VERSION)
+
+        categories = ["beat_intent", "asr_meaning"]
+        asr_take1, asr_take2 = ({**take, "failure_categories": categories} for take in (take1, take2))
+        self.assertEqual(h3_submit._beat_retry_version(row, [asr_take1, take2], digest), 10)
+        self.assertEqual(h3_submit._beat_retry_version(row, [asr_take1, asr_take2], digest), h3_submit.BEAT_RETRY_VERSION)
+
+    def test_opening_retry_adds_pose_direction_without_changing_dialogue(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from replica_pipeline import h3_submit, script_lint, vlm_review
+
+        spoken = "你看这个包。"
+        row = {"id": "S01", "beat": {"shot_size": "medium"}, "spoken": spoken, "speech_pace": "fast",
+               "job": "The presenter immediately lifts the bag clear of the table."}
+        opening = ("Begin already in <Picture 1>'s pose, with the product fully inside the opening frame and its full "
+                   "outline and straps visible as shown (never start with the product cropped, resting on a surface, "
+                   "or outside the frame), and only then continue the described motion.")
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            vlm_review.write_json(film / "qa/SIZE-LOCK.json", {})
+            original = h3_submit.shot_prompt(film, row, "beat", 2, beat_version=h3_submit.BEAT_PROMPT_VERSION)
+            retry = h3_submit.shot_prompt(film, row, "beat", 2, beat_version=10)
+        self.assertIn(opening + "\nKeep the frame clean", retry)
+        self.assertEqual(retry.replace(opening + "\n", ""), original)
+        self.assertEqual(script_lint.extract_dialogue_segments(retry), [spoken])
+        self.assertEqual(retry.count(spoken), 1)
+        self.assertIn("Speak briskly and naturally.", retry)
+        self.assertNotIn("enunciate each syllable", retry)
+
+    def test_opening_hold_replaces_the_job_and_keeps_dialogue(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from replica_pipeline import h3_submit, script_lint, vlm_review
+
+        spoken = "你看这个包。"
+        row = {"id": "S01", "beat": {"shot_size": "medium"}, "spoken": spoken, "speech_pace": "fast",
+               "job": "She immediately lifts the bag clear of the table."}
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            vlm_review.write_json(film / "qa/SIZE-LOCK.json", {})
+            prompt = h3_submit.shot_prompt(film, row, "beat", 2, beat_version=11)
+            untranslated = h3_submit.shot_prompt(film, {**row, "job": "从桌上提起包。"}, "beat", 2, beat_version=11)
+        self.assertIn("Begin already in <Picture 1>'s pose, with the product held up and fully inside the frame", prompt)
+        self.assertIn("its full outline and straps visible", prompt)
+        self.assertIn("Keep that pose.", prompt)
+        self.assertIn("Do not start with the product on a surface, cropped by the frame, or outside it", prompt)
+        self.assertIn("do not play a lift into view", prompt)
+        self.assertIn("Maintain the specified shot size throughout.", prompt)
+        self.assertIn("Keep the frame clean and unlettered throughout.", prompt)
+        self.assertIn("Speak briskly and naturally.", prompt)
+        self.assertEqual(script_lint.extract_dialogue_segments(prompt), [spoken])
+        self.assertEqual(prompt.count(spoken), 1)
+        for phrase in ("immediately lifts", "resting", "enunciate each syllable"):
+            with self.subTest(phrase=phrase):
+                self.assertNotIn(phrase, prompt)
+        self.assertEqual(untranslated, prompt)
+        self.assertIsNone(h3_submit.CJK_TEXT.search(prompt.replace(spoken, "")))
+
     def test_h3_english_directions_are_translated_once_and_bound_to_the_job(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
@@ -795,6 +878,182 @@ class ScriptReplicationTests(unittest.TestCase):
             state["closeness"] = "own"
             state["stages"]["5_h3"]["status"] = "fail"
             self.assertEqual(automation._prepare_vo_repair(film, state, 83), 83)
+
+    def test_repeat_pronunciation_protects_other_vo_before_any_h3_acceptance(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from replica_pipeline import automation, pipeline, vlm_review
+
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            state = {**pipeline.blank_state("test"), "closeness": "other"}
+            state["stages"]["5_h3"]["status"] = "fail"
+            rows = [{"id": "S01", "spoken": "看看包的正面。"},
+                    {"id": "S02", "spoken": "喜欢的拍一个。", "role": "HOST"}]
+            jobs = [{"id": "S01", "job": "Show the front of the bag", "adaptation_reason": ""},
+                    {"id": "S02", "job": "Hold the bag toward the camera", "adaptation_reason": "改为手提展示"}]
+            draft = {"shots": rows, "facts_exhausted": False, "density_reason": ""}
+            vlm_review.write_json(film / automation.PLAN_NAME, {"shots": [
+                {**row, **job} for row, job in zip(rows, jobs)
+            ]})
+            raw = vlm_review.save_raw(film, "FILM", "passing-vo", "vo-adapt", draft, "codex:test", {})
+            vlm_review.write_json(film / "qa/vo-density.json", {"provider": "codex:test", "raw": raw})
+            vlm_review.write_json(film / "tasks/S01.task.json", {"acceptance": "FAIL"})
+            failures = [{"issues": [f"S01: ASR meaning failed: changed words: 面 → {word}"],
+                         "failure_categories": ["asr_meaning"]} for word in ("观", "半", "边")]
+            vlm_review.write_json(film / "qa/SHOT-FAILURES.json", {"shots": {"S01": failures}})
+
+            repair_seed = automation._prepare_vo_repair(film, state, 83)
+            marker = state["vo_pronunciation_repair"]
+            self.assertEqual(marker["feedback"], [
+                {"id": "S01", "prior_line": rows[0]["spoken"], "repeated_misread": ["面"]},
+            ])
+            self.assertEqual(marker.get("protected_vo"), rows[1:])
+            self.assertIs(marker.get("partial"), True)
+            self.assertEqual(marker.get("visual_jobs"), jobs)
+            self.assertEqual(state["stages"]["2_vo_adapt"]["status"], "pending")
+            state["stages"]["5_h3"]["status"] = "fail"
+            self.assertEqual(automation._prepare_vo_repair(film, state, 83), repair_seed)
+            self.assertIs(state["vo_pronunciation_repair"], marker)
+
+    def test_new_h3_misread_on_rewritten_line_gets_one_protected_followup(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from replica_pipeline import automation, pipeline, vlm_review
+
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            state = {**pipeline.blank_state("test"), "closeness": "other"}
+            state["stages"]["5_h3"]["status"] = "fail"
+            prior_line = "看看包的正面，蝴蝶结在这儿。"
+            protected = {"id": "S02", "spoken": "喜欢的拍一个。", "role": "HOST"}
+            recorded = {"seed": 10056, "base_seed": 83, "partial": True, "protected_vo": [protected],
+                        "feedback": [{"id": "S01", "prior_line": prior_line, "repeated_misread": ["面"]}]}
+            state["vo_pronunciation_repair"] = recorded
+            vlm_review.write_json(film / "tasks/S01.task.json", {"acceptance": "FAIL"})
+            failures = [{"issues": [f"S01: ASR meaning failed: changed words: 蝶 结 → {word}"],
+                         "failure_categories": ["asr_meaning"]} for word in ("多 给", "特 贝", "德 格")]
+            vlm_review.write_json(film / "qa/SHOT-FAILURES.json", {"shots": {"S01": failures}})
+            rows = [{"id": "S01", "spoken": prior_line}, {"id": "S02", "spoken": protected["spoken"]}]
+            jobs = [{"id": "S01", "job": "Show the bow on the bag", "adaptation_reason": "改为展示蝴蝶结"},
+                    {"id": "S02", "job": "Hold the bag toward the camera", "adaptation_reason": ""}]
+
+            def save_passing_vo():
+                vlm_review.write_json(film / automation.PLAN_NAME, {"shots": [
+                    {**row, **job} for row, job in zip(rows, jobs)
+                ]})
+                raw = vlm_review.save_raw(film, "FILM", "passing-vo", "vo-adapt", {"shots": [rows[0], protected]},
+                                          "codex:test", {})
+                vlm_review.write_json(film / "qa/vo-density.json", {"provider": "codex:test", "raw": raw})
+
+            save_passing_vo()
+            self.assertEqual(automation._prepare_vo_repair(film, state, 83), recorded["seed"])
+            self.assertIs(state["vo_pronunciation_repair"], recorded)
+
+            rows[0]["spoken"] = "你看这个包，蝴蝶结在这儿。"
+            save_passing_vo()
+            repair_seed = automation._prepare_vo_repair(film, state, 83)
+            self.assertNotEqual(repair_seed, recorded["seed"])
+            marker = state["vo_pronunciation_repair"]
+            self.assertIs(marker["followup"], True)
+            self.assertIs(marker["partial"], True)
+            self.assertEqual(marker["protected_vo"], [protected])
+            self.assertEqual(marker.get("visual_jobs"), jobs)
+            self.assertEqual(marker["feedback"], [
+                {"id": "S01", "prior_line": rows[0]["spoken"], "repeated_misread": ["蝶结"]},
+            ])
+            self.assertEqual(state["stages"]["2_vo_adapt"]["status"], "pending")
+
+            state["stages"]["5_h3"]["status"] = "fail"
+            rows[0]["spoken"] = "你看包上的花饰。"
+            save_passing_vo()
+            failure = {"issues": ["S01: ASR meaning failed: changed words: 花饰 → 发式"],
+                       "failure_categories": ["asr_meaning"]}
+            vlm_review.write_json(film / "qa/SHOT-FAILURES.json", {"shots": {"S01": [failure, failure]}})
+            self.assertEqual(automation._prepare_vo_repair(film, state, 83), repair_seed)
+            self.assertIs(state["vo_pronunciation_repair"], marker)
+
+    def test_later_shot_gets_one_protected_repair_after_followup_and_h3_acceptance(self):
+        from copy import deepcopy
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from replica_pipeline import asr_verify, automation, pipeline, vlm_review
+
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            state = {**pipeline.blank_state("test"), "closeness": "other"}
+            state["vo_pronunciation_repair"] = {
+                "seed": 20029, "base_seed": 83, "partial": True, "followup": True,
+                "feedback": [{"id": "S02", "prior_line": "看看这只包。", "repeated_misread": ["只"]}],
+            }
+            for stage in pipeline.STAGE_ORDER[:4]:
+                state["stages"][stage]["status"] = "pass"
+            state["stages"]["5_h3"]["status"] = "fail"
+            spoken = "正面这个口袋很好找。"
+            rows = [{"id": f"S{n:02}", "spoken": line, "role": "HOST"} for n, line in enumerate(
+                ("包拿给你看。", "这个包挺轻。", spoken, "喜欢的拍一个。"), 1)]
+            jobs = [{"id": row["id"], "job": job, "adaptation_reason": ""} for row, job in zip(rows, (
+                "Lift the bag", "Hold it with one hand", "Point to the front pocket", "Hold the bag up"))]
+
+            def save_vo():
+                vlm_review.write_json(film / automation.PLAN_NAME, {"shots": [
+                    {**row, **job} for row, job in zip(rows, jobs)
+                ]})
+                raw = vlm_review.save_raw(film, "FILM", "passing-vo", "vo-adapt", {"shots": rows}, "codex:test", {})
+                vlm_review.write_json(film / "qa/vo-density.json", {"provider": "codex:test", "raw": raw})
+
+            def failure(issues):
+                return {"issues": issues, "failure_categories": ["asr_meaning"]}
+
+            failures = {"S01": [failure(["changed words: 包 → 跑"])] * 2,
+                        "S02": [failure(["changed words: 轻 → 金"])] * 2,
+                        "S03": []}
+            for heard in ("缝", "分"):
+                result = asr_verify.compare_meaning(spoken, f"{heard}面这个口带很好找。", strict_additions=True)
+                self.assertEqual(result["verdict"], "FAIL")
+                self.assertEqual(result["homophones_accepted"], ["袋→带"])
+                self.assertEqual(result["issues"], [f"changed words: 正 → {heard}"])
+                failures["S03"].append(failure(result["issues"]))
+            added_word = asr_verify.compare_meaning(spoken, "正面这个口带要很好找。", strict_additions=True)
+            self.assertEqual(added_word["verdict"], "FAIL")
+            self.assertIn("added spoken words: 要", added_word["issues"])
+            vlm_review.write_json(film / "tasks/S01.task.json", {"acceptance": "PASS"})
+            vlm_review.write_json(film / "qa/SHOT-FAILURES.json", {"shots": failures})
+            save_vo()
+
+            with patch.object(pipeline, "_validate_stage", return_value=[]), patch.object(automation, "ask") as ask:
+                repair_seed = automation._prepare_vo_repair(film, state, 83)
+                self.assertNotEqual(repair_seed, 20029)
+                marker = state["vo_pronunciation_repair"]
+                self.assertEqual(marker["feedback"], [{"id": "S03", "prior_line": spoken, "repeated_misread": ["正"]}])
+                self.assertEqual(marker["repaired_shot_ids"], ["S02", "S03"])
+                self.assertEqual(marker["protected_vo"], rows[:2] + rows[3:])
+                self.assertEqual(marker["accepted"], ["S01"])
+                self.assertEqual(marker["visual_jobs"], jobs)
+                self.assertIs(marker["partial"], True)
+                self.assertIs(marker["followup"], True)
+                self.assertEqual([state["stages"][s]["status"] for s in pipeline.STAGE_ORDER[:5]],
+                                 ["pass", "pending", "pending", "pending", "pending"])
+
+                rows[2]["spoken"] = "外侧这个口袋很好找。"
+                save_vo()
+                failures["S03"] = [failure(["changed words: 外 → 卖"])] * 2
+                vlm_review.write_json(film / "qa/SHOT-FAILURES.json", {"shots": failures})
+                for stage in pipeline.STAGE_ORDER[1:4]:
+                    state["stages"][stage]["status"] = "pass"
+                state["stages"]["5_h3"]["status"] = "fail"
+                pipeline.refresh_locks(state)
+                pipeline.save(film, state)
+                state = pipeline.load(film)
+                before = deepcopy(state)
+
+                self.assertEqual(automation._prepare_vo_repair(film, state, 83), repair_seed)
+                self.assertEqual(state, before)
+                ask.assert_not_called()
 
     def test_pronunciation_feedback_includes_carry_failures_for_the_same_shot(self):
         from pathlib import Path

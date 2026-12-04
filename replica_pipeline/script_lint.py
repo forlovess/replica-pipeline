@@ -607,6 +607,7 @@ def lint_prompt(
     mode: str = "first_frame",
     action_adaptations: Sequence[dict] = (),
     allow_reference_video: bool = False,
+    expect_audio_tag: bool = True,
 ) -> dict[str, Any]:
     """Run all Hypit-inspired pre-flight checks on one shot's H3 prompt."""
     errors: list[str] = []
@@ -630,7 +631,7 @@ def lint_prompt(
         errors.append(f"{shot_id}: beat prompt may not refer to a source video")
     errors.extend(adaptation_prompt_errors(text, shot_id, action_adaptations))
 
-    if not is_first_shot and not AUDIO_TAG_RE.search(text):
+    if expect_audio_tag and not is_first_shot and not AUDIO_TAG_RE.search(text):
         warnings.append(
             f"{shot_id}: missing explicit <Audio 1> note (h3_submit will inject default lock)"
         )

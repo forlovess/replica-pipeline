@@ -15,10 +15,11 @@ import re
 import shutil
 import subprocess
 import tempfile
+import unicodedata
 from uuid import uuid4
 
 try:
-    from . import beats, pipeline
+    from . import beats, h3_submit, pipeline
     from .action_adaptations import propose_adaptations
     from .asr_verify import contains_spoken_phrase, transcript_text
     from .config import MAX_SHOT_SEC, MIN_SHOT_SEC
@@ -38,11 +39,13 @@ try:
     from .still_qa import (PRODUCT_LOCK_NAME, apply_product_review, build_product_lock, build_review_sheet, check_still_geometry,
                            extract_review_frame, inspect_film_stills)
     from .video_qa import extract_video_jpeg, file_sha256
-    from .vlm_review import (OUTFIT_RULE, PRODUCT_IDENTITY_RULE, VLM_STILL_LOCK_NAME, _checked_still, _gather_still_refs,
-                             bound_raw_path, invoke_vlm, preserve_still_review_bindings, product_refs,
+    from .vlm_review import (OUTFIT_RULE, PRODUCT_IDENTITY_RULE, RAW_DIR, VLM_STILL_LOCK_NAME, _gather_still_refs,
+                             bound_raw_path, invoke_vlm, presenter_canon_ref, preserve_still_review_bindings,
+                             product_refs, rebind_still_review, require_provider,
                              review_still_with_vlm, save_raw, source_product_rule, still_substitution_prompt, write_json)
 except ImportError:
     import beats
+    import h3_submit
     import pipeline
     from action_adaptations import propose_adaptations
     from asr_verify import contains_spoken_phrase, transcript_text
@@ -63,8 +66,9 @@ except ImportError:
     from still_qa import (PRODUCT_LOCK_NAME, apply_product_review, build_product_lock, build_review_sheet, check_still_geometry,
                           extract_review_frame, inspect_film_stills)
     from video_qa import extract_video_jpeg, file_sha256
-    from vlm_review import (OUTFIT_RULE, PRODUCT_IDENTITY_RULE, VLM_STILL_LOCK_NAME, _checked_still, _gather_still_refs,
-                            bound_raw_path, invoke_vlm, preserve_still_review_bindings, product_refs,
+    from vlm_review import (OUTFIT_RULE, PRODUCT_IDENTITY_RULE, RAW_DIR, VLM_STILL_LOCK_NAME, _gather_still_refs,
+                            bound_raw_path, invoke_vlm, presenter_canon_ref, preserve_still_review_bindings,
+                            product_refs, rebind_still_review, require_provider,
                             review_still_with_vlm, save_raw, source_product_rule, still_substitution_prompt, write_json)
 
 REPORT_NAME = "qa/AUTORUN.json"
@@ -100,6 +104,27 @@ SCRIPT_VO_REVIEW_SCHEMA = object_schema(
 SCRIPT_PLAN_SCHEMA = object_schema(shots={"type": "array", "items": object_schema(
     id=STRING, job=STRING, adaptation_reason=STRING,
 )})
+PLACEMENT_REPAIR_SCHEMA = object_schema(job=STRING, adaptation_reason=STRING)
+PLACEMENT_INSIDE = re.compile(
+    r"\b(?:go(?:es|ing)?|went|slides?|slid|slip(?:s|ped)?|drop(?:s|ped)?|placed|inserted|put|tucked|"
+    r"ends?(?: up)?|finish(?:es|ed)?|lands?|is|was)\s+(?:(?:already|fully|visibly)\s+)?"
+    r"(?:inside\b|into\b|in\s+(?:the|its)\s+(?:main\s+)?(?:bag|pocket|compartment)\b)"
+    r"|\benter(?:s|ed|ing)?\s+(?:the|its)\b"
+    r"|\b(?:places?|puts?|inserts?|tucks?)\s+(?P<object>[^,.;!?]{1,45})\s+(?:inside|into)\b"
+    r"|(?:已|成功|确实|完整)(?:经|地)?(?:放入|放进|装入|塞入|进入|在包内)"
+    r"|(?:放[进入]|装[进入]|塞[进入]|进了)(?:了)?(?:包|主仓|袋|隔层)", re.I)
+PLACEMENT_LEFT_OUTSIDE = re.compile(
+    r"\b(?:stay\w*|remain\w*|left|still|rest\w*|sits?|lies)\b[^.!?。！？]{0,100}"
+    r"(?:on the table|tabletop)|\b(?:is|was)\s+on the (?:table|tabletop)\b"
+    r"|(?:留在|仍在|还在|依旧在|停在|搁在|横放在?)桌面"
+    r"|(?:仍|还|依旧|一直|始终)[^，；。！？]{0,24}桌面", re.I)
+PLACEMENT_NON_RESULT = re.compile(
+    r"\b(?:not|never|no|neither|without|should|could|would|must|expected|required)\b|未|没有|应当|应该", re.I)
+PLACEMENT_JOB_ACTION = re.compile(
+    r"\b(?:(?<!\bin )plac(?:e[sd]?|ing)|put(?:s|ting)?|insert(?:s|ed|ing)?|slip(?:s|ped|ping)?|"
+    r"slid(?:e[sd]?|ing)|tuck(?:s|ed|ing)?|lower(?:s|ed|ing)?|drop(?:s|ped|ping)?)\b", re.I)
+PLACEMENT_CJK_NAMES = ("CJK", "HIRAGANA", "KATAKANA", "HANGUL", "BOPOMOFO", "HALFWIDTH KATAKANA",
+                       "HALFWIDTH HANGUL", "IDEOGRAPHIC")
 BEAT_SCHEMA = object_schema(job=STRING, product_conflict_note=STRING, source_internal_cut=BOOL,
                             source_internal_cut_times={"type": "array", "items": {"type": "number"}})
 PERSON_FLAGS = ("same_person", "same_outfit", "same_place")
@@ -470,31 +495,70 @@ def _prior_vo_response(film: Path) -> dict:
     return read_strict_json(bound_raw_path(film, density))["response"]
 
 
+def _vo_history(path: Path) -> list[dict]:
+    return read_strict_json(path).get("attempts", []) if path.is_file() else []
+
+
+def _passing_vo_for_repair(film: Path, shot_ids: list[str]) -> dict | None:
+    try:
+        response = _prior_vo_response(film)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        response = None
+    if isinstance(response, dict) and _vo_shots_match(response.get("shots"), shot_ids):
+        return response
+    return _latest_passing_vo_response(film, _vo_history(film / VO_RUN), shot_ids)
+
+
 def _prepare_vo_repair(film: Path, state: dict, seed: int) -> int:
     recorded = state.get("vo_pronunciation_repair", {})
-    current_seed = recorded["seed"] if recorded and seed == recorded["base_seed"] else seed
-    if state["closeness"] != "other" or state["stages"]["5_h3"]["status"] != "fail" or recorded.get("partial"):
+    current_seed = recorded.get("seed", seed) if seed == recorded.get("base_seed") else seed
+    if state["closeness"] != "other" or state["stages"]["5_h3"]["status"] != "fail":
         return current_seed
     accepted = {task.name.removesuffix(".task.json") for task in (film / "tasks").glob("*.task.json")
                 if read_strict_json(task).get("acceptance") == "PASS"}
-    if recorded and not accepted:
+    followup = bool(recorded and not accepted)
+    if followup and recorded.get("followup"):
         return current_seed
-    feedback = _pronunciation_feedback(film)
-    feedback = [item for item in feedback if item["id"] not in accepted]
+    recorded_feedback = recorded.get("feedback", [])
+    repaired = set(recorded.get("repaired_shot_ids", []))
+    repaired.update(item["id"] for item in recorded_feedback)
+    # The zero-accepted follow-up can revisit a rewritten shot once for a new misread.
+    excluded = set() if followup else accepted | repaired
+    feedback = [item for item in _pronunciation_feedback(film) if item["id"] not in excluded]
     if not feedback:
         return current_seed
+    if followup:
+        prior_lines = {item["id"]: item["prior_line"] for item in recorded_feedback if "prior_line" in item}
+        prior_fragments = {fragment for item in recorded_feedback for fragment in item.get("repeated_misread", [])}
+        if any(item["id"] not in prior_lines or item["prior_line"] == prior_lines[item["id"]] for item in feedback):
+            return current_seed
+        if not any(fragment not in prior_fragments for item in feedback for fragment in item["repeated_misread"]):
+            return current_seed
     extra = {}
+    to_revise = {item["id"] for item in feedback}
     if accepted:
         for stage in pipeline.STAGE_ORDER[:4]:
             issues = pipeline._validate_stage(film, stage, state=state["stages"][stage])
             if issues:
                 raise StageFailure("; ".join(issues), "gate_error")
-        to_revise = {item["id"] for item in feedback}
-        prior_plan = read_strict_json(film / PLAN_NAME)
-        extra = {"partial": True, "accepted": sorted(accepted),
-                 "protected_vo": [row for row in _prior_vo_response(film)["shots"] if row["id"] not in to_revise],
-                 "visual_jobs": [{key: row[key] for key in ("id", "job", "adaptation_reason")}
-                                 for row in prior_plan["shots"]]}
+    prior_plan = read_strict_json(film / PLAN_NAME)
+    shot_ids = [row["id"] for row in prior_plan["shots"]]
+    prior_response = None
+    if accepted:
+        prior_response = _prior_vo_response(film)
+        extra["accepted"] = sorted(accepted)
+    elif to_revise < set(shot_ids):
+        prior_response = _passing_vo_for_repair(film, shot_ids)
+        if followup and prior_response is None:
+            return current_seed
+    if prior_response is not None or followup:
+        prior_vo = prior_response["shots"] if prior_response is not None else []
+        extra.update(partial=True, protected_vo=[row for row in prior_vo if row["id"] not in to_revise])
+        extra["visual_jobs"] = [
+            {key: row[key] for key in ("id", "job", "adaptation_reason")} for row in prior_plan["shots"]
+        ]
+    if followup or recorded.get("followup"):
+        extra["followup"] = True
     archive = film / "qa/vo-repair-history" / uuid4().hex
     archive.mkdir(parents=True)
     for rel in ("qa/PIPELINE.json", "qa/AUTORUN.json", PLAN_NAME, "qa/VO-REMAKE.md", "qa/vo-density.json",
@@ -504,7 +568,8 @@ def _prepare_vo_repair(film: Path, state: dict, seed: int) -> int:
             shutil.copyfile(original, archive / original.name)
     repair_seed = current_seed + 9973
     state["vo_pronunciation_repair"] = {"feedback": feedback, "archive": str(archive.relative_to(film)),
-                                         "base_seed": seed, "seed": repair_seed, **extra}
+                                         "base_seed": seed, "seed": repair_seed,
+                                         "repaired_shot_ids": sorted(repaired | to_revise), **extra}
     pipeline._reset_stages(state, pipeline.STAGE_ORDER[1:], "repeat H3 pronunciation")
     pipeline.refresh_locks(state)
     return repair_seed
@@ -573,6 +638,17 @@ def _vo_saved_evidence(film: Path, receipt: dict) -> dict:
         return read_strict_json(path)
     except (KeyError, OSError, TypeError, ValueError):
         return {}
+
+
+def _latest_passing_vo_response(film: Path, history: list[dict], shot_ids: list[str]) -> dict | None:
+    for record in reversed(history):
+        if record.get("status") != "pass":
+            continue
+        raw = _vo_saved_evidence(film, record.get("adaptation", {}))
+        response = raw.get("response", raw)
+        if isinstance(response, dict) and _vo_shots_match(response.get("shots"), shot_ids):
+            return response
+    return None
 
 
 def _vo_resume_attempt(film: Path, history: list[dict], context_sha256: str, shot_ids: list[str],
@@ -700,30 +776,43 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                "source_sha256": file_sha256(source),
                "asr_sha256": file_sha256(asr_path) if asr_path.is_file() else None, "brief": rules}
     run_path = film / VO_RUN
-    history = read_strict_json(run_path).get("attempts", []) if run_path.is_file() else []
+    history = _vo_history(run_path)
     attempts = []
     repair = {}
     if script and pipeline.film_pipeline(film).is_file():
         repair = pipeline.load(film).get("vo_pronunciation_repair", {})
     pronunciation = repair.get("feedback", [])
     protected = repair.get("protected_vo", [])
+    shot_ids = [row["id"] for row in rows]
+    repair_ids = {item["id"] for item in pronunciation}
+    recovered_draft = None
+    if "protected_vo" not in repair and repair_ids and repair_ids <= set(shot_ids):
+        recovered_draft = _latest_passing_vo_response(film, history, shot_ids)
+        if recovered_draft is not None:
+            protected = [row for row in recovered_draft["shots"] if row["id"] not in repair_ids]
     if pronunciation:
         binding["h3_pronunciation_feedback"] = pronunciation
     if protected:
         binding["protected_vo"] = protected
-    context = {**binding, "shot_ids": [row["id"] for row in rows], "repair_seed": repair.get("seed")}
+    context = {**binding, "shot_ids": shot_ids, "repair_seed": repair.get("seed")}
     context_sha256 = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
     feedback_data, pending_pronunciation, repaired_pronunciation = {}, pronunciation, []
-    saved = _vo_resume_attempt(film, history, context_sha256, context["shot_ids"], binding, repair)
+    if recovered_draft is not None:
+        saved = {}, recovered_draft
+    else:
+        saved = _vo_resume_attempt(film, history, context_sha256, shot_ids, binding, repair)
     if saved:
-        failed_record, failed_response = saved
-        reviewed = _vo_saved_evidence(film, failed_record.get("review", {})).get("response")
+        previous_record, previous_response = saved
+        reviewed = _vo_saved_evidence(film, previous_record.get("review", {})).get("response")
         feedback_data, pending_pronunciation, repaired_pronunciation = _vo_retry_feedback(
-            failed_record, failed_response, rows, pronunciation,
+            previous_record, previous_response, rows, pronunciation,
             reviewed if isinstance(reviewed, dict) else None, script=script)
     with tempfile.TemporaryDirectory(prefix="replica-vo-") as directory:
         opener = extract_review_frame(source, rows[0]["t0"], Path(directory) / "opening.jpg")
         for _ in range(VO_ATTEMPTS):
+            if recovered_draft is not None:
+                feedback_data.update(editable_shot_ids=[sid for sid in shot_ids if sid in repair_ids],
+                                     locked_shot_ids=[row["id"] for row in protected])
             feedback = json.dumps(feedback_data, ensure_ascii=False) if feedback_data else ""
             record = {"attempt": len(history) + 1, "status": "running", "context_sha256": context_sha256}
             history.append(record)
@@ -793,8 +882,16 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                         raise StageFailure("Keep each protected VO row exactly as supplied", "vo_adapt")
                 for item in pronunciation:
                     revised = next((row["spoken"] for row in plan["shots"] if row["id"] == item["id"]), None)
-                    if revised is not None and speech_chars(revised) == speech_chars(item["prior_line"]):
+                    if revised is None:
+                        continue
+                    spoken = speech_chars(revised)
+                    if spoken == speech_chars(item["prior_line"]):
                         raise StageFailure(f"{item['id']}: revise the line that H3 repeatedly misread", "vo_adapt")
+                    if protected or recovered_draft is not None:
+                        for fragment in item["repeated_misread"]:
+                            if speech_chars(fragment) in spoken:
+                                raise StageFailure(f"{item['id']}: avoid the fragment {fragment!r} that H3 repeatedly misread",
+                                                   "vo_adapt")
                 compile_script_contract(film, write=False, check_prompts=False, draft=(plan, text))
                 measured = {key: value for key, value in density.items() if key != "reason"}
                 if density["facts_exhausted"]:
@@ -855,7 +952,8 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                 if len(attempts) == VO_ATTEMPTS or "tool_error" in categories:
                     raise StageFailure(str(exc), *categories) from exc
                 feedback_data, pending_pronunciation, repaired_pronunciation = _vo_retry_feedback(
-                    record, response, rows, pronunciation, reviewed, script=script)
+                    record, recovered_draft if recovered_draft is not None else response,
+                    rows, pronunciation, reviewed, script=script)
                 continue
             record["status"] = "pass"
             write_json(run_path, {"attempts": history})
@@ -923,12 +1021,96 @@ def _beat_job_inputs(film: Path, rows: list[dict]) -> dict:
                        "spoken": r["spoken"]} for r in rows], "brief": load_brief_rules(film)}
 
 
-def validate_beat_jobs(film: Path, plan: dict) -> None:
-    try:
-        from .vlm_review import bound_raw_path
-    except ImportError:
-        from vlm_review import bound_raw_path
+def _placement_subject(clause: str, outcome: re.Match) -> str:
+    obj = outcome.groupdict().get("object")
+    subject = (obj or re.split(r"[:：]", clause[:outcome.start()])[-1]).strip().lower()
+    subject = re.sub(r"^(?:(?:only|the|a|an)\s+)+", "", subject)
+    return re.sub(r"\s+(?:is|was|gets?|got|has|had)(?:\s+been)?$|(?:被|则)$", "", subject)
 
+
+def _placement_issues(attempts: list[dict]) -> list[str]:
+    matched = []
+    for attempt in attempts:
+        if "beat_action" not in attempt.get("failure_categories", []):
+            continue
+        issues = attempt.get("issues", [])
+        clauses = [clause.strip() for issue in issues
+                   for clause in re.split(r"[,;.!?，；。！？]|\b(?:but|while|whereas)\b|但|而", issue, flags=re.I)]
+        inside = {_placement_subject(clause, outcome) for clause in clauses
+                  if (outcome := PLACEMENT_INSIDE.search(clause)) and not PLACEMENT_NON_RESULT.search(clause)
+                  and not PLACEMENT_LEFT_OUTSIDE.search(clause)}
+        outside = {_placement_subject(clause, outcome) for clause in clauses
+                   if (outcome := PLACEMENT_LEFT_OUTSIDE.search(clause))
+                   and not re.search(r"\b(?:not|never)\s+(?:stay|remain|sit)\w*\b|没(?:有)?留在", clause, re.I)}
+        ambiguous = {"", "it", "same object", "same item", "它", "该物品"}
+        if (inside - ambiguous) and (outside - inside - ambiguous):
+            matched.extend(issues)
+    return list(dict.fromkeys(matched))
+
+
+def _placement_inputs(film: Path, row: dict, original: dict, plan_evidence: dict) -> dict:
+    return {**_beat_job_inputs(film, [row]), "original": original, "beat_plan_evidence": plan_evidence}
+
+
+def _placement_job(response: dict, spoken: str | None = None) -> dict:
+    if not isinstance(response, dict) or response.keys() != PLACEMENT_REPAIR_SCHEMA["properties"].keys():
+        raise ValueError("invalid placement repair response")
+    job, reason = response["job"], response["adaptation_reason"]
+    directions = h3_submit.replace_job_spoken(job, (spoken or "").strip(), " ") if isinstance(job, str) else ""
+    if (not re.search(r"[A-Za-z]", directions)
+            or any(unicodedata.name(char, "").startswith(PLACEMENT_CJK_NAMES) for char in directions)
+            or re.search(r"\bcut(?:s|ting|aways?)?\b|[<>]", directions, re.I)
+            or not isinstance(reason, str) or not h3_submit.CJK_TEXT.search(reason)):
+        raise ValueError("placement repair requires a plain English job without cuts and a Chinese duration reason")
+    actions = list(PLACEMENT_JOB_ACTION.finditer(directions))
+    if len(actions) > 1:
+        raise ValueError("placement repair job must describe a single object placement")
+    if actions:
+        target = re.split(r"\b(?:into|inside|in)\b", directions[actions[0].end():], maxsplit=1, flags=re.I)[0]
+        if re.search(r"\band\s+(?:the|an?|another|both)\b", target, re.I):
+            raise ValueError("placement repair job must describe a single object placement")
+    return response
+
+
+def _placement_receipt_job(doc: dict, expected: dict) -> dict:
+    original = expected["original"]
+    sid = original["id"]
+    inputs = doc["inputs"]
+    if (any(inputs.get(key) != value for key, value in expected.items())
+            or not re.fullmatch(r"[a-f0-9]{64}", inputs.get("exhausted_prompt_sha256", ""))
+            or not _placement_issues(inputs["attempts"])):
+        raise ValueError(f"{sid}: stale placement repair evidence")
+    spoken = compile_shot_text(expected["shots"][0]["spoken"])["spoken"]
+    job = _placement_job(doc["response"], spoken)
+    if job["job"] == original["job"]:
+        raise ValueError(f"{sid}: placement repair must change the job")
+    return job
+
+
+def _checked_placement_job(film: Path, row: dict, original: dict, plan_evidence: dict) -> dict:
+    raw = bound_raw_path(film, row["placement_repair"])
+    if (row["closeness"] != "other" or row["sec"] >= 2 or not raw.stem.startswith(f"{row['id']}-")
+            or not raw.stem.endswith("-placement-repair")):
+        raise ValueError(f"{row['id']}: stale placement repair evidence")
+    expected = _placement_inputs(film, row, original, plan_evidence)
+    return {**original, **_placement_receipt_job(read_strict_json(raw), expected)}
+
+
+def _saved_placement_repair(film: Path, sid: str, expected: dict) -> tuple[dict, dict] | None:
+    for path in sorted((film / RAW_DIR).glob(f"{sid}-*-placement-repair.json")):
+        try:
+            doc = read_strict_json(path)
+            provider = doc["provider"]
+            require_provider(provider)
+            response = _placement_receipt_job(doc, expected)
+            raw = {"path": str(path.relative_to(film)), "sha256": file_sha256(path)}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+        return response, {"provider": provider, "raw": raw}
+    return None
+
+
+def validate_beat_jobs(film: Path, plan: dict) -> None:
     base = beats.film_plan_base(film)
     rows = plan["shots"]
     if (plan.get("source_basis") != base["source_basis"] or plan.get("closeness") != base["closeness"]
@@ -951,8 +1133,97 @@ def validate_beat_jobs(film: Path, plan: dict) -> None:
         raise ValueError("beat-plan: stale target job evidence")
     expected = {"shots": [{"id": row["id"]} for row in rows]}
     _apply_beat_jobs(expected, doc["response"], record)
-    if any(any(row.get(k) != v for k, v in item.items()) for row, item in zip(rows, expected["shots"])):
-        raise ValueError("beat-plan: jobs differ from raw evidence")
+    for row, item in zip(rows, expected["shots"]):
+        if "placement_repair" in row:
+            item = _checked_placement_job(film, row, item, record)
+        if any(row.get(key) != value for key, value in item.items()):
+            raise ValueError(f"{row['id']}: beat-plan jobs differ from raw evidence")
+
+
+def _prepare_placement_repair(film: Path, state: dict, failure: dict, *, provider: str) -> bool:
+    if state["closeness"] != "other" or state["stages"]["5_h3"]["status"] != "fail":
+        return False
+    sid = failure.get("shot")
+    prompt_sha = failure.get("prompt_sha256", "")
+    if failure.get("ok") is not False or not sid or not re.fullmatch(r"[a-f0-9]{64}", prompt_sha):
+        return False
+    attempted = sid in state.get("placement_repair_attempted", [])
+    attempts = failure.get("attempts", [])
+    issues = [] if attempted else _placement_issues(attempts)
+    if not attempted and not issues:
+        return False
+    path = film / PLAN_NAME
+    plan = read_strict_json(path)
+    row = next((item for item in plan["shots"] if item["id"] == sid), None)
+    task = film / "tasks" / f"{sid}.task.json"
+    if (not row or "beat" not in row or row["sec"] >= 2 or "placement_repair" in row
+            or task.is_file() and ((active := read_strict_json(task)).get("acceptance") == "PASS"
+                                   or h3_submit._pending_task(film, sid, active))):
+        return False
+    original = {key: row[key] for key in ("id", "job", "adaptation_reason")}
+    expected = {**_placement_inputs(film, row, original, plan["beat_plan_evidence"]),
+                "exhausted_prompt_sha256": prompt_sha}
+    saved = None
+    if attempted:
+        saved = _saved_placement_repair(film, sid, expected)
+        if saved is None:
+            return False
+    validate_beat_jobs(film, plan)
+    if saved is not None:
+        response, raw = saved
+    else:
+        still = film / "first-frames/h3" / f"{sid}-first.jpg"
+        state.setdefault("placement_repair_attempted", []).append(sid)
+        pipeline.save(film, state)
+        response, raw = ask(
+            film, sid, "placement-repair", [still] if still.is_file() else [],
+            "Repair only this shot's target visual job. Use the current job, opening image if supplied, and the "
+            "exhausted H3 review evidence below. Keep the same opening setup, shot size, setting and dialogue. "
+            "Write job in plain English as one continuous object placement that fits the given duration. "
+            "Place only the object the reviews saw entering. Make it finish fully inside the same compartment. "
+            "Keep the other object where the opening shows it. Describe no cut or second insertion. "
+            "In adaptation_reason, explain in Chinese that the shot is too short for the second placement "
+            "and name the object that stays in its opening position. If the evidence does not show two distinct "
+            "objects with exactly one going in, return empty strings.\n"
+            + json.dumps({"shot": expected["shots"][0], "original": original, "issues": issues}, ensure_ascii=False),
+            PLACEMENT_REPAIR_SCHEMA, provider, {**expected, "attempts": attempts},
+        )
+        response = _placement_job(response, compile_shot_text(row["spoken"])["spoken"])
+    row.update(response, placement_repair=raw)
+    validate_beat_jobs(film, plan)
+
+    prompt = film / "prompts" / f"{sid}.txt"
+    prompt.parent.mkdir(parents=True, exist_ok=True)
+    clean, _ = product_refs(film, read_strict_json(film / "qa/SIZE-LOCK.json"))
+    repaired_prompt = shot_prompt(film, row, "beat", min(4, 1 + len(clean)))
+    script_lock = film / "qa/SCRIPT-LOCK.json"
+    prior = {p: p.read_bytes() if p.is_file() else None for p in (path, prompt, script_lock)}
+    updated = deepcopy(state)
+    accepted = [
+        item["id"] for item in plan["shots"] if item["id"] != sid
+        and (other_task := film / "tasks" / f"{item['id']}.task.json").is_file()
+        and read_strict_json(other_task).get("acceptance") == "PASS"
+    ]
+    updated["placement_repair_accepted"] = {"shots": accepted, "presenter": h3_submit.beat_review_presenter(film)}
+    pipeline._reset_stages(updated, pipeline.STAGE_ORDER[3:], "placement repair")
+    pipeline.refresh_locks(updated)
+    try:
+        write_json(path, plan)
+        prompt.write_text(repaired_prompt + "\n")
+        errors = pipeline._validate_stage(film, "3_beat_plan", record=True, state=updated["stages"]["3_beat_plan"])
+        if errors:
+            raise StageFailure("; ".join(errors), "beat_plan")
+        h3_submit.archive_current_shot(film, sid, note="archived before placement repair", clear_active=True)
+        pipeline.save(film, updated)
+    except ERRORS:
+        for saved, data in prior.items():
+            if data is None:
+                saved.unlink(missing_ok=True)
+            else:
+                saved.write_bytes(data)
+        raise
+    state.update(updated)
+    return True
 
 
 def target_casting(film: Path) -> tuple[dict, str]:
@@ -983,10 +1254,12 @@ def _script_beat_plan(film: Path, provider: str) -> dict:
         f"Mandatory target setting: {place}. The beat describes the source. Preserve only story and geometry, "
         "with any source wardrobe, lighting, background, or location details replaced by the target setup. "
         "If an original product detail is impossible, show a verified analogous feature serving the same beat, "
-        "and explain only that substitution in adaptation_reason. Keep the same selling point category where "
+        "and explain that substitution in adaptation_reason. Keep the same selling point category where "
         "possible. State what the opening image shows and what action or result develops, in visual language "
         "only. No dialogue, captions, precise source hand positions, branding, product names or numbers. "
         "For inside-product reveals specify a clear starting pose and a visible outcome. "
+        "For a shot under 2 seconds that shows object placement, use one continuous placement with no cut. "
+        "Omit any second placement and explain the duration limit and where that object stays in adaptation_reason. "
         "For frontal talking, specify how the presenter stays camera-facing through the end of the shot. "
         "For lifting or hand-held display (提包 / 手持), specify the final hand-held pose and how the presenter "
         "sustains that pose and camera-facing orientation through the end of the shot. "
@@ -1090,8 +1363,8 @@ def _draw_still(film: Path, row: dict, kind: str, feedback: str, *, provider: st
     specs = {k: size[k] for k in ("physical_cm", "phrase", "worn_rule", "user_spec_text") if k in size}
     person_path = film / "qa/PERSON-LOCK.json"
     person = read_strict_json(person_path) if person_path.is_file() else {}
-    if person.get("canon_still"):
-        person_ref = film / person["canon_still"]
+    person_ref = presenter_canon_ref(film, person) if person.get("canon_still") else None
+    if person_ref is not None:
         if person_ref.is_file() and person_ref not in clean and person_ref != parent and person_ref != still:
             clean.append(person_ref)
     prompt = (
@@ -1129,8 +1402,11 @@ def _draw_still(film: Path, row: dict, kind: str, feedback: str, *, provider: st
             "Depict the starting pose for the action. Keep enough target identity visible for review whenever the "
             f"beat requires product visibility: {row['beat']['product_visible']}. "
         )
-        if person.get("canon_still") and film / person["canon_still"] in clean:
+        if person_ref in clean:
             prompt += "The final image is the target presenter canon. Retain that person, outfit and setting. "
+        if "placement_repair" in row:
+            prompt += ("Use the target plan's single placement as the action. Show its opening setup and keep "
+                       "the object named as omitted in adaptation_reason in its opening position. ")
     if not script and (row.get("product_conflict_note") or "").strip():
         prompt += "Show only documented target product features. "
     replacement = None if script else replacement_action_at(row, at)
@@ -1189,7 +1465,7 @@ def still_lock_inputs(film: Path, row: dict, *, legacy: bool = False) -> tuple[d
     refs, size = _gather_still_refs(film, sid)
     person_path = film / "qa/PERSON-LOCK.json"
     person = read_strict_json(person_path)
-    canon = film / person["canon_still"]
+    canon = presenter_canon_ref(film, person)
     if canon != still and canon not in [path for _, path in refs]:
         refs.append(("presenter canon", canon))
     inputs = {"still_sha256": file_sha256(still), "source_time": start, "source_sha256": file_sha256(source),
@@ -1211,7 +1487,6 @@ def _write_still_reviews(film: Path, row: dict, provider: str) -> dict:
                                                                     "Generate a decodable 9:16 still.")])
         raise StageFailure("; ".join(issues), "still_geometry", evidence=decision)
     inputs, source, refs, size, person = still_lock_inputs(film, row)
-    person_path = film / "qa/PERSON-LOCK.json"
     with tempfile.TemporaryDirectory(prefix="replica-locks-") as directory:
         if "beat" in row:
             frames = []
@@ -1248,7 +1523,17 @@ def _write_still_reviews(film: Path, row: dict, provider: str) -> dict:
     except (ValueError, KeyError, TypeError) as exc:
         raise StageFailure(f"{sid}: invalid still-lock review: {exc}", "tool_error", evidence=evidence) from exc
     evidence.update(decision)
-    status = decision["verdict"]
+    _apply_still_lock_review(film, sid, response, evidence, refs, size, person)
+    if decision["blocking_issues"]:
+        issues = decision["blocking_issues"]
+        raise StageFailure(f"{sid}: " + "; ".join(item["evidence"] for item in issues),
+                           *(item["check"] for item in issues), evidence=evidence)
+    return evidence
+
+
+def _apply_still_lock_review(film: Path, sid: str, response: dict, evidence: dict,
+                             refs: list, size: dict, person: dict) -> None:
+    status = evidence["verdict"]
     path = film / PRODUCT_LOCK_NAME
     product = read_strict_json(path) if path.is_file() else build_product_lock()
     product = apply_product_review(film, product, sid, **dict.fromkeys(PRODUCT_FLAGS, True),
@@ -1262,14 +1547,10 @@ def _write_still_reviews(film: Path, row: dict, provider: str) -> dict:
                                  note=response["note"], status=status, film=film)
     product["shots"][sid].update({flag: response[flag] for flag in PRODUCT_FLAGS})
     person["shots"][sid].update({flag: response[flag] for flag in PERSON_FLAGS})
-    for path, lock in ((path, product), (film / "qa/SIZE-LOCK.json", checked_size), (person_path, person)):
+    for path, lock in ((path, product), (film / "qa/SIZE-LOCK.json", checked_size),
+                       (film / "qa/PERSON-LOCK.json", person)):
         lock["shots"][sid]["evidence"] = evidence
         write_json(path, lock)
-    if decision["blocking_issues"]:
-        issues = decision["blocking_issues"]
-        raise StageFailure(f"{sid}: " + "; ".join(item["evidence"] for item in issues),
-                           *(item["check"] for item in issues), evidence=evidence)
-    return evidence
 
 
 def _init_person(film: Path, provider: str, *, resume: bool = False) -> None:
@@ -1307,6 +1588,8 @@ def _init_person(film: Path, provider: str, *, resume: bool = False) -> None:
             saved = read_strict_json(lock_path)
         except ValueError:
             saved = {}
+        if saved.get("placement_canon") and saved.get("canon_still") == lock.get("canon_still"):
+            lock["placement_canon"] = saved["placement_canon"]
         per_run = {"shots", "updated"}
         if ({key: value for key, value in saved.items() if key not in per_run}
                 == {key: value for key, value in lock.items() if key not in per_run}):
@@ -1320,21 +1603,107 @@ def _passing_still_record(film: Path, record: dict, sid: str, kind: str) -> bool
             and file_sha256(still) == record.get("generation", {}).get("still_sha256"))
 
 
-def _reusable_stills(film: Path, rows: list[dict], history: list[dict], canon_sid: str) -> dict:
+def _still_history_records(history: list[dict]) -> tuple[dict, dict]:
+    """Select the latest completed result and track candidates from later unfinished attempts."""
+    records, interrupted = {}, {}
+    for item in history:
+        key = item["shot"], item["kind"]
+        if item["status"] in {"running", "locks_pass"} and records.get(key, {}).get("status") == "pass":
+            digest = item.get("generation", {}).get("still_sha256")
+            if digest:
+                interrupted.setdefault(key, set()).add(digest)
+            continue
+        records[key] = item
+        interrupted.pop(key, None)
+    return records, interrupted
+
+
+def _replay_still_lock_review(film: Path, row: dict, evidence: dict, *,
+                              still_sha256: str | None = None) -> tuple[dict, list, dict, dict]:
+    raw_path = bound_raw_path(film, evidence)
+    raw = read_strict_json(raw_path)
+    legacy = review_policy.legacy_visual_review(raw["inputs"])
+    inputs, _, refs, size, person = still_lock_inputs(film, row, legacy=legacy)
+    if still_sha256 is not None:
+        inputs["still_sha256"] = still_sha256
+    response = raw["response"]
+    decision = review_policy.still_review(response, inputs, legacy=legacy)
+    if (not raw_path.stem.startswith(f"{row['id']}-") or not raw_path.stem.endswith("-still-locks")
+            or any(raw["inputs"].get(key) != value for key, value in inputs.items())
+            or decision["verdict"] != "PASS"
+            or any(evidence.get(key) != value for key, value in decision.items())):
+        raise ValueError("Still locks differ from raw response or policy")
+    return response, refs, size, person
+
+
+_STILL_LOCK_FILES = (PRODUCT_LOCK_NAME, "qa/SIZE-LOCK.json", "qa/PERSON-LOCK.json")
+
+
+def _restore_interrupted_still(film: Path, row: dict, kind: str, record: dict, interrupted: set[str]) -> None:
+    sid = row["id"]
+    still = film / "first-frames/h3" / f"{sid}-{kind}.jpg"
+    generation = record["generation"]
+    digest = generation["still_sha256"]
+    current = file_sha256(still)
+    interrupted = interrupted - {digest}
+    restore = current in interrupted
+    # If a previous recovery stopped after replacing the image, finish writing its locks.
+    repair_locks = kind == "first" and (restore or (current == digest and any(
+        read_strict_json(film / path)["shots"][sid]["still_sha256"] in interrupted
+        for path in _STILL_LOCK_FILES
+    )))
+    if repair_locks:
+        evidence = record["lock_evidence"]
+        response, refs, size, person = _replay_still_lock_review(film, row, evidence, still_sha256=digest)
+    if restore:
+        archive = (film / generation["archive_path"]).resolve()
+        if not archive.is_relative_to((film / "qa/still-candidates").resolve()):
+            raise ValueError("Still archive is outside qa/still-candidates")
+        with tempfile.TemporaryDirectory(dir=still.parent, prefix=".still-restore-") as directory:
+            candidate = Path(directory) / still.name
+            shutil.copyfile(archive, candidate)
+            if file_sha256(candidate) != digest or not check_still_geometry(candidate)[0]:
+                raise ValueError("Passing still archive has changed or has invalid geometry")
+            candidate.replace(still)
+    if repair_locks:
+        _apply_still_lock_review(film, sid, response, evidence, refs, size, person)
+
+
+def _reusable_stills(film: Path, rows: list[dict], history: list[dict], canon_sid: str, *,
+                     stable_canon: bool = False) -> dict:
     if not history:
         return {}
+    latest, interrupted = _still_history_records(history)
+    restore_failed = set()
+    # Downstream receipts may reference the canon bytes.
+    for row in sorted(rows, key=lambda row: row["id"] != canon_sid):
+        sid = row["id"]
+        kinds = ("first", "end") if (row.get("generation_mode") or {}).get("mode") == "first_frame" else ("first",)
+        try:
+            for kind in kinds:
+                key = sid, kind
+                if key in interrupted:
+                    _restore_interrupted_still(film, row, kind, latest[key], interrupted[key])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            if sid == canon_sid and not stable_canon:
+                return {}
+            restore_failed.add(sid)
     try:
-        product, size, person, vlm = [
+        vlm_path = film / VLM_STILL_LOCK_NAME
+        vlm = read_strict_json(vlm_path)
+        product, size, person = [
             read_strict_json(film / name)["shots"]
-            for name in (PRODUCT_LOCK_NAME, "qa/SIZE-LOCK.json", "qa/PERSON-LOCK.json", VLM_STILL_LOCK_NAME)
+            for name in _STILL_LOCK_FILES
         ]
     except (OSError, ValueError, KeyError, TypeError):
         return {}
 
-    latest = {(item["shot"], item["kind"]): item for item in history}
     records = {}
+    rebound = {}
     for row in rows:
         sid = row["id"]
+        if sid in restore_failed:
+            continue
         archived = latest.get((sid, "first"), {})
         try:
             if not _passing_still_record(film, archived, sid, "first"):
@@ -1345,37 +1714,48 @@ def _reusable_stills(film: Path, rows: list[dict], history: list[dict], canon_si
             if any(lock["evidence"] != evidence or lock["status"] != "PASS" or lock["still_sha256"] != digest
                    for lock in locks):
                 raise ValueError("Missing matching passing still locks")
-            raw_path = bound_raw_path(film, evidence)
-            raw = read_strict_json(raw_path)
-            legacy = review_policy.legacy_visual_review(raw["inputs"])
-            inputs = still_lock_inputs(film, row, legacy=legacy)[0]
-            response = raw["response"]
-            decision = review_policy.still_review(response, inputs, legacy=legacy)
+            response, _, _, _ = _replay_still_lock_review(film, row, evidence)
             mode = response["scale"]["mode"]
-            if (not raw_path.stem.startswith(f"{sid}-") or not raw_path.stem.endswith("-still-locks")
-                    or any(raw["inputs"].get(key) != value for key, value in inputs.items())
-                    or decision["verdict"] != "PASS"
-                    or any(evidence.get(key) != value for key, value in decision.items())
-                    or any(locks[0].get(flag) is not response[flag] for flag in PRODUCT_FLAGS)
+            if (any(locks[0].get(flag) is not response[flag] for flag in PRODUCT_FLAGS)
                     or any(locks[2].get(flag) is not response[flag] for flag in PERSON_FLAGS)
                     or locks[1].get("review_measurement") != "numeric"
                     or locks[1].get("mode") != {"held": "handheld", "desk": "other"}.get(mode, mode)):
                 raise ValueError("Still locks differ from raw response or policy")
-            entry = vlm[sid]
-            result = _checked_still(film, sid, entry, "first")
+            entry, result = rebind_still_review(film, sid, vlm["shots"][sid], "first")
             mode = beats.SCRIPT_STILL_MODE if "beat" in row else select_generation_mode(film, row, result["product_box"])
             if row.get("generation_mode") != mode:
                 raise ValueError("Missing or stale generation mode")
             if mode["mode"] == "first_frame":
                 if not _passing_still_record(film, latest.get((sid, "end"), {}), sid, "end"):
                     raise ValueError("Missing passing end still")
-                _checked_still(film, sid, entry["end"], "end")
+                end, _ = rebind_still_review(film, sid, entry["end"], "end")
+                if end is not entry["end"]:
+                    entry = {**entry, "end": end}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            if sid == canon_sid:
+            if sid == canon_sid and not stable_canon:
                 return {}
         else:
             records[sid] = archived
-    return records if canon_sid in records else {}
+            if entry is not vlm["shots"][sid]:
+                rebound[sid] = entry
+    if rebound and (stable_canon or canon_sid in records):
+        vlm["shots"].update(rebound)
+        write_json(vlm_path, vlm)
+    return records if stable_canon or canon_sid in records else {}
+
+
+def _pin_placement_canon(film: Path, person: dict, row: dict, history: list[dict]) -> None:
+    if "placement_repair" not in row or person.get("placement_canon"):
+        return
+    sid = row["id"]
+    latest, _ = _still_history_records(history)
+    record = latest.get((sid, "first"), {})
+    if not _passing_still_record(film, record, sid, "first"):
+        raise StageFailure(f"{sid}: missing passing presenter reference before placement redraw")
+    generation = record["generation"]
+    person["placement_canon"] = {key: generation[key] for key in ("archive_path", "still_sha256")}
+    presenter_canon_ref(film, person)
+    write_json(film / "qa/PERSON-LOCK.json", person)
 
 
 def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATTEMPTS) -> dict:
@@ -1385,10 +1765,13 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
     rows = read_strict_json(film / PLAN_NAME)["shots"]
     previous = read_strict_json(path) if path.is_file() else {}
     _init_person(film, provider, resume=bool(previous.get("history")))
+    stable_canon = False
     if beats.script_film(film):
         person = read_strict_json(film / "qa/PERSON-LOCK.json")
         canon_sid = Path(person["canon_still"]).name.split("-")[0]
         rows.sort(key=lambda row: row["id"] != canon_sid)
+        _pin_placement_canon(film, person, rows[0], previous.get("history", []))
+        stable_canon = bool(person.get("placement_canon"))
     else:
         canon_sid = "S01"
     totals = previous.get("total_attempts", previous.get("attempts", {}))
@@ -1468,10 +1851,10 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
             finally:
                 write_json(path, result)
 
-    records = _reusable_stills(film, rows, result["history"], canon_sid)
+    records = _reusable_stills(film, rows, result["history"], canon_sid, stable_canon=stable_canon)
     redraw = {row["id"]: "" for row in rows if row["id"] not in records}
     while rows:
-        canon_changed = canon_sid in redraw
+        canon_changed = canon_sid in redraw and not stable_canon
         records_needing_review = {row["id"] for row in rows if canon_changed or row["id"] in redraw
                                   or records.get(row["id"], {}).get("status") != "pass"}
         with preserve_still_review_bindings(film, set(records) - records_needing_review if redraw else set()):
@@ -1624,14 +2007,12 @@ def _run_stage(film: Path, stage: str, *, source: Path | None, kit: dict | None,
             raise StageFailure(errors.getvalue().strip())
         repair = pipeline.load(film).get("vo_pronunciation_repair", {})
         if repair.get("partial"):
+            # VO adaptation rebuilds the plan without the script still mode needed for reuse.
             plan = read_strict_json(film / PLAN_NAME)
             for row in plan["shots"]:
                 row["generation_mode"] = beats.SCRIPT_STILL_MODE
             write_json(film / PLAN_NAME, plan)
-            # The regular stage gate replays every existing still lock and raw review.
-            result = None
-        else:
-            result = make_stills(film, provider=provider)
+        result = make_stills(film, provider=provider)
         lint = lint_film_prompts(film)
         if not lint["ok"]:
             raise StageFailure("; ".join(lint["errors"]), "prompt_lint")
@@ -1643,7 +2024,8 @@ def _run_stage(film: Path, stage: str, *, source: Path | None, kit: dict | None,
             last = failures[-1] if failures else {}
             categories = last.get("failure_categories") or ["tool_error"]
             issues = last.get("issues", [])
-            raise StageFailure(f"{result['shot']}: H3 attempts exhausted. " + "; ".join(issues), *categories)
+            raise StageFailure(f"{result['shot']}: H3 attempts exhausted. " + "; ".join(issues), *categories,
+                               evidence={"h3_exhaustion": result})
         if not result["complete"]:
             raise StageFailure("H3 generation completed without accepting every planned shot")
         return result
@@ -1735,7 +2117,8 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
             for stage in selected
         }}
         write_json(path, report)
-        for start_at in (0, 1):
+        start_at = 0
+        while True:
             stage = None
             try:
                 if start_at == 0:
@@ -1794,26 +2177,34 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                         record["attempts_error"] = str(detail_error)
                     _gate_stage(film, stage, "fail", str(exc))
                 write_json(path, failed)
-                if (start_at or repair_prepared or not repair_allowed or value != "other"
-                        or stage != "5_h3" or not isinstance(exc, StageFailure)):
+                if value != "other" or stage != "5_h3" or not isinstance(exc, StageFailure):
                     return failed
 
-                # Prepare after recording the failure so the repair archive includes that run.
                 try:
                     state = pipeline.load(film)
                     previous_repair = state.get("vo_pronunciation_repair")
-                    repair_seed = _prepare_vo_repair(film, state, seed)
-                    if (state.get("vo_pronunciation_repair") == previous_repair
-                            or state["stages"]["5_h3"]["status"] != "pending"):
-                        return failed
-                    pipeline.save(film, state)
+                    if repair_allowed and not repair_prepared and start_at < 3:
+                        active_seed = _prepare_vo_repair(film, state, seed)
+                    if (state.get("vo_pronunciation_repair") != previous_repair
+                            and state["stages"]["5_h3"]["status"] == "pending"):
+                        repair_prepared = True
+                        start_at = 1
+                        pipeline.save(film, state)
+                    else:
+                        exhaustion = (exc.evidence or {}).get("h3_exhaustion")
+                        if not exhaustion:
+                            return failed
+                        with h3_submit._submission_lock(film):
+                            if not _prepare_placement_repair(film, state, exhaustion, provider=provider):
+                                return failed
+                        start_at = 3
+                        resume_after = min(resume_after, start_at)
                 except ERRORS as repair_error:
                     failed["repair_error"] = str(repair_error)
                     write_json(path, failed)
                     return failed
-                active_seed = repair_seed
                 previous_stages = report["stages"].copy()
-                for downstream in selected[1:]:
+                for downstream in selected[start_at:]:
                     report["stages"][downstream] = {
                         "status": "pending", "attempts": previous_stages[downstream]["attempts"],
                     }

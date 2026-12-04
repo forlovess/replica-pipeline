@@ -122,6 +122,7 @@ def archive_current_shot(
         same_video = vid_sha and existing.get("video_sha256") == vid_sha and existing.get("task_id") == task_meta.get("task_id")
         same_failure = (issues and existing.get("issues") == issues and task_meta.get("generation")
                         and existing.get("generation") == task_meta["generation"]
+                        and existing.get("prompt_sha256") == task_meta.get("prompt_sha256")
                         and existing.get("h3_size") == task_meta.get("h3_size")
                         and existing.get("task_id") == task_meta.get("task_id")
                         and (not vid_sha or same_video))

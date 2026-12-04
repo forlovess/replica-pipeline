@@ -310,7 +310,10 @@ class StillResumeTests(unittest.TestCase):
         self.ref = self.film / "product.jpg"
         _make_jpg(self.ref)
         self.write("qa/PRODUCT-REFS.json", {"clean": ["product.jpg"]})
-        self.write("qa/SIZE-LOCK.json", {"source": "first_frame", "canon_still": "first-frames/h3/S01-first.jpg"})
+        self.write("qa/SIZE-LOCK.json", {
+            "source": "first_frame", "canon_still": "first-frames/h3/S01-first.jpg",
+            "physical_cm": {"w": 20, "h": 30, "d": 10}, "worn_rule": "Keep the bag above the waist.",
+        })
         for row in self.rows:
             still = self.still(row["id"])
             still.parent.mkdir(parents=True, exist_ok=True)
@@ -384,19 +387,25 @@ class StillResumeTests(unittest.TestCase):
                 mock.patch.object(vlm_review, "extract_review_frame", return_value=self.ref), \
                 mock.patch.object(automation, "invoke_vlm", return_value=(self.lock_response, "codex:test")), \
                 mock.patch.object(vlm_review, "invoke_vlm", return_value=(self.still_response, "codex:test")):
-            for row in self.rows:
-                automation._write_still_reviews(self.film, row, "auto")
+            lock_evidence = {row["id"]: automation._write_still_reviews(self.film, row, "auto")
+                             for row in self.rows}
             for path in ("qa/SIZE-LOCK.json", "qa/PERSON-LOCK.json"):
                 self.write(path, {**self.read(path), "updated": "2026-01-01T00:00:00+0000"})
             for row in self.rows:
                 sid = row["id"]
                 entry = {} if sid == failed else vlm_review.review_still_with_vlm(self.film, sid)
                 for kind in ("first", "end") if "end" in entry else ("first",):
-                    digest = file_sha256(self.still(sid, kind))
+                    archive = self.film / "qa/still-candidates" / sid / f"{kind}-original.jpg"
+                    archive.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(self.still(sid, kind), archive)
+                    digest = file_sha256(archive)
                     raw = vlm_review.save_raw(self.film, sid, "0" * 32, f"image-{kind}", {}, "codex:test", {})
                     history.append({"shot": sid, "kind": kind, "attempt": 1,
                                     "status": "fail" if sid == failed else "pass",
-                                    "generation": {"still_sha256": digest, "provider": "codex:test", "raw": raw}})
+                                    "generation": {"still_sha256": digest, "provider": "codex:test", "raw": raw,
+                                                   "archive_path": str(archive.relative_to(self.film))}})
+                    if kind == "first":
+                        history[-1]["lock_evidence"] = lock_evidence[sid]
         self.write(automation.STILL_RUN, {"history": history, "total_attempts": {
             row["id"]: {"first": 1, "end": int(any(item["shot"] == row["id"] and item["kind"] == "end"
                                                    for item in history))}
@@ -410,16 +419,20 @@ class StillResumeTests(unittest.TestCase):
         def judge(*args, **kwargs):
             return responses.pop(0) if responses else (self.still_response, "codex:test")
 
-        with mock.patch.object(automation, "edit_image", side_effect=self.edit), \
+        with mock.patch.object(automation, "edit_image", side_effect=self.edit) as image_call, \
                 mock.patch.object(automation, "extract_review_frame", return_value=self.ref), \
                 mock.patch.object(vlm_review, "extract_review_frame", return_value=self.ref), \
-                mock.patch.object(automation, "invoke_vlm", return_value=(self.lock_response, "codex:test")), \
-                mock.patch.object(vlm_review, "invoke_vlm", side_effect=judge), \
+                mock.patch.object(automation, "invoke_vlm", return_value=(self.lock_response, "codex:test")) as lock_call, \
+                mock.patch.object(vlm_review, "invoke_vlm", side_effect=judge) as review_call, \
                 mock.patch.object(automation, "_draw_still", wraps=automation._draw_still) as draw, \
                 mock.patch.object(automation, "_write_still_reviews", wraps=automation._write_still_reviews) as lock, \
                 mock.patch.object(automation, "review_still_with_vlm", wraps=vlm_review.review_still_with_vlm) as review, \
                 mock.patch.object(automation, "inspect_film_stills", wraps=inspect_film_stills) as inspect:
             result = automation.make_stills(self.film)
+        self.assertEqual(image_call.call_count, draw.call_count)
+        self.assertEqual(lock_call.call_count, lock.call_count)
+        if all("beat" in row for row in self.rows):
+            self.assertEqual(review_call.call_count, review.call_count)
         self.assertEqual(validate_stills(self.film), [])
         pipeline._generated_evidence(self.film, "4_stills")
         return (result, [call.args[1]["id"] for call in draw.call_args_list],
@@ -440,6 +453,136 @@ class StillResumeTests(unittest.TestCase):
         self.assertNotEqual(file_sha256(self.film / "qa/SIZE-LOCK.json"), old_size)
         _, drawn, locked, reviewed, inspections = self.resume()
         self.assertEqual((drawn, locked, reviewed, inspections), ([], [], [], 1))
+
+    def test_placement_repair_redraws_only_the_changed_job_even_for_the_canon(self):
+        self.seed_reviews(None)
+        plan = self.read(automation.PLAN_NAME)
+        plan["shots"][0].update(job="Slip the cloth into the compartment.",
+                               adaptation_reason="镜头太短，刷子留在原位。",
+                               placement_repair={"raw": {}})
+        self.write(automation.PLAN_NAME, plan)
+        edited = self.film / "edited.jpg"
+        _make_jpg(edited, w=720, h=1280)
+        old_canon_sha = file_sha256(self.still("S01"))
+
+        def edit(_images, _prompt, output, **_kwargs):
+            shutil.copyfile(edited, output)
+            return {}, "codex:test"
+
+        with mock.patch.object(self, "edit", side_effect=edit):
+            _, drawn, locked, reviewed, _ = self.resume()
+        self.assertEqual((drawn, locked, reviewed), (["S01"], ["S01"], ["S01"]))
+        self.assertNotEqual(file_sha256(self.still("S01")), old_canon_sha)
+        refs, _ = vlm_review._gather_still_refs(self.film, "S02")
+        self.assertEqual(file_sha256(dict(refs)["presenter_canon"]), old_canon_sha)
+
+    def test_resume_rebinds_reviews_after_another_shots_size_entry_changes(self):
+        self.seed_reviews("S12")
+        size_path = "qa/SIZE-LOCK.json"
+        review_path = vlm_review.VLM_STILL_LOCK_NAME
+        old_reviews = self.read(review_path)["shots"]
+        size = self.read(size_path)
+        size["shots"]["S12"]["note"] = "New lock review for S12"
+        self.write(size_path, size)
+        self.assertNotEqual(old_reviews["S01"]["size_lock_sha256"], file_sha256(self.film / size_path))
+        with self.assertRaisesRegex(ValueError, "size_lock_sha256 mismatch"):
+            vlm_review._checked_still(self.film, "S01", old_reviews["S01"], "first")
+
+        _, drawn, locked, reviewed, _ = self.resume()
+        self.assertEqual((drawn, locked, reviewed), (["S12"], ["S12"], ["S12"]))
+        for sid in ("S01", "S02"):
+            entry = self.read(review_path)["shots"][sid]
+            self.assertEqual(entry["size_lock_sha256"], file_sha256(self.film / size_path))
+            self.assertNotEqual(entry["raw"], old_reviews[sid]["raw"])
+            old_raw = vlm_review.bound_raw_path(self.film, old_reviews[sid])
+            self.assertEqual(vlm_review._checked_still(self.film, sid, entry, "first"),
+                             json.loads(old_raw.read_text())["response"])
+
+    def interrupt_attempt(self, sid, status, *, generation=None, lock_evidence=None):
+        run = self.read(automation.STILL_RUN)
+        row = {"shot": sid, "kind": "first", "attempt": 2, "status": status, "parent_sha256": None}
+        if generation is not None:
+            row["generation"] = generation
+        if lock_evidence is not None:
+            row["lock_evidence"] = lock_evidence
+        run["history"].append(row)
+        run["total_attempts"][sid]["first"] = 2
+        self.write(automation.STILL_RUN, run)
+        return row
+
+    def interrupt_canon_redraw(self):
+        # Different decodable bytes, with locks written before the VLM still review ran.
+        _make_jpg(self.still("S01"), w=720, h=1280)
+        with mock.patch.object(automation, "invoke_vlm", return_value=(self.lock_response, "codex:test")):
+            locks = automation._write_still_reviews(self.film, self.rows[0], "auto")
+        digest = file_sha256(self.still("S01"))
+        return self.interrupt_attempt("S01", "locks_pass", generation={"still_sha256": digest}, lock_evidence=locks)
+
+    def test_resume_restores_interrupted_canon_and_reuses_other_passing_stills(self):
+        passing_canon, *_ = self.seed_reviews("S12")
+        interrupted = self.interrupt_canon_redraw()
+        running = self.interrupt_attempt("S02", "running")
+        original = passing_canon["generation"]["still_sha256"]
+        self.assertNotEqual(original, interrupted["generation"]["still_sha256"])
+        self.assertEqual(self.read(vlm_review.VLM_STILL_LOCK_NAME)["shots"]["S01"]["still_sha256"], original)
+
+        result, drawn, locked, reviewed, _ = self.resume()
+        self.assertEqual((drawn, locked, reviewed), (["S12"], ["S12"], ["S12"]))
+        self.assertEqual(result["history"][3:5], [interrupted, running])
+        self.assertEqual(file_sha256(self.still("S01")), original)
+        for name in ("STILL-PRODUCT-LOCK", "SIZE-LOCK", "PERSON-LOCK"):
+            lock = self.read(f"qa/{name}.json")["shots"]["S01"]
+            self.assertEqual(lock["still_sha256"], original)
+            self.assertEqual(lock["evidence"], passing_canon["lock_evidence"])
+            self.assertEqual(lock["status"], "PASS")
+        _, drawn, locked, reviewed, _ = self.resume()
+        self.assertEqual((drawn, locked, reviewed), ([], [], []))
+
+    def test_resume_ignores_running_row_when_still_matches_pass(self):
+        history = self.seed_reviews(None)
+        running = self.interrupt_attempt("S02", "running")
+        result, drawn, locked, reviewed, _ = self.resume()
+        self.assertEqual((drawn, locked, reviewed), ([], [], []))
+        self.assertEqual(result["history"], [*history, running])
+
+    def test_resume_redraws_all_shots_when_interrupted_canon_archive_is_missing(self):
+        passing_canon, *_ = self.seed_reviews("S12")
+        self.interrupt_canon_redraw()
+        (self.film / passing_canon["generation"]["archive_path"]).unlink()
+        _, drawn, locked, reviewed, _ = self.resume()
+        self.assertEqual(drawn, ["S01", "S02", "S12"])
+        self.assertEqual(locked, drawn)
+        self.assertEqual(reviewed, drawn)
+
+    def test_resume_redraws_all_shots_when_archived_canon_locks_fail_policy(self):
+        self.seed_reviews("S12")
+        self.interrupt_canon_redraw()
+        run = self.read(automation.STILL_RUN)
+        evidence = run["history"][0]["lock_evidence"]
+        raw_path = vlm_review.bound_raw_path(self.film, evidence)
+        raw = json.loads(raw_path.read_text())
+        raw["response"]["features_intact"] = False
+        evidence["raw"] = vlm_review.save_raw(self.film, "S01", "f" * 32, "still-locks",
+                                              raw["response"], raw["provider"], raw["inputs"])
+        self.write(automation.STILL_RUN, run)
+        _, drawn, locked, reviewed, _ = self.resume()
+        self.assertEqual(drawn, ["S01", "S02", "S12"])
+        self.assertEqual(locked, drawn)
+        self.assertEqual(reviewed, drawn)
+
+    def test_resume_redraws_all_shots_when_size_context_changes(self):
+        self.seed_reviews("S12")
+        size_path = "qa/SIZE-LOCK.json"
+        size = self.read(size_path)
+        size["physical_cm"]["w"] += 5
+        self.write(size_path, size)
+        previous = self.read(vlm_review.VLM_STILL_LOCK_NAME)["shots"]["S01"]
+        with self.assertRaisesRegex(ValueError, "size mismatch"):
+            vlm_review.rebind_still_review(self.film, "S01", previous, "first")
+        _, drawn, locked, reviewed, _ = self.resume()
+        self.assertEqual(drawn, ["S01", "S02", "S12"])
+        self.assertEqual(locked, drawn)
+        self.assertEqual(reviewed, drawn)
 
     def test_resume_redraws_all_shots_when_canon_failed(self):
         self.seed_reviews("S01")
@@ -498,6 +641,19 @@ class StillResumeTests(unittest.TestCase):
         self.assertEqual(drawn, ["S12"])
         self.assertEqual(locked, drawn)
         self.assertEqual(reviewed, drawn)
+
+    def test_resume_rebinds_legacy_pair_after_person_lock_digest_changes(self):
+        self.use_legacy_plan_with_end_still()
+        self.seed_reviews("S12")
+        person_path = "qa/PERSON-LOCK.json"
+        person = self.read(person_path)
+        person["shots"]["S12"]["note"] = "New lock review for S12"
+        self.write(person_path, person)
+        _, drawn, locked, reviewed, _ = self.resume()
+        self.assertEqual((drawn, locked, reviewed), (["S12"], ["S12"], ["S12"]))
+        entry = self.read(vlm_review.VLM_STILL_LOCK_NAME)["shots"]["S02"]
+        self.assertEqual(entry["person_lock_sha256"], file_sha256(self.film / person_path))
+        self.assertEqual(entry["end"]["person_lock_sha256"], entry["person_lock_sha256"])
 
     def test_resume_redraws_first_frame_pair_with_bad_end_evidence(self):
         self.use_legacy_plan_with_end_still()

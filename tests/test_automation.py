@@ -61,6 +61,30 @@ class AutorunTests(unittest.TestCase):
             self.assertEqual(result["stages"]["5_h3"]["status"], "pending")
             self.assertEqual([call.args[1] for call in run.call_args_list], stages.STAGE_ORDER[:4])
 
+    def test_partial_pronunciation_repair_runs_make_stills(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            state = pipeline.blank_state(film.name)
+            state["vo_pronunciation_repair"] = {"partial": True}
+            pipeline.save(film, state)
+            plan = film / automation.PLAN_NAME
+            write_json(plan, {"shots": [{"id": "S01"}]})
+            still_result = {"total_attempts": {"S01": {"first": 1, "end": 0}}}
+
+            def make_stills(film, *, provider):
+                row = automation.read_strict_json(plan)["shots"][0]
+                self.assertEqual(row["generation_mode"], automation.beats.SCRIPT_STILL_MODE)
+                return still_result
+
+            with patch.object(pipeline, "cmd_require", return_value=0), \
+                    patch.object(automation, "lint_film_prompts", return_value={"ok": True}), \
+                    patch.object(automation, "make_stills", side_effect=make_stills) as make:
+                result = automation._run_stage(film, "4_stills", source=None, kit=None,
+                                               provider="codex", seed=83, assemble=False)
+
+            make.assert_called_once_with(film, provider="codex")
+            self.assertEqual(result, still_result)
+
     def test_cut_boundaries_and_word_assignment(self):
         from replica_pipeline import automation
 

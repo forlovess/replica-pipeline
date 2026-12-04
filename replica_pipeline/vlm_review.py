@@ -154,11 +154,12 @@ def invoke_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *, provi
     chosen = _resolve_provider(provider)
     timeout = _vlm_timeout(kind, row_count)
     if chosen == "codex":
-        for attempt in range(3):
+        attempts = 1 if kind == "placement-repair" else 3
+        for attempt in range(attempts):
             try:
                 return _call_codex_vlm(images, prompt, schema, timeout=timeout)
             except (RuntimeError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
-                if attempt == 2:
+                if attempt + 1 == attempts:
                     raise
     if chosen == "openai":
         return _call_openai_vlm(images, prompt, schema, timeout=timeout)
@@ -245,6 +246,17 @@ def product_refs(film: Path, size: dict) -> tuple[list[Path], Path | None]:
     return refs, diagram_path
 
 
+def presenter_canon_ref(film: Path, person: dict) -> Path:
+    archived = person.get("placement_canon")
+    if archived is None:
+        return film / person["canon_still"]
+    path = (film / archived["archive_path"]).resolve()
+    if (not path.is_relative_to((film / "qa/still-candidates").resolve())
+            or file_sha256(path) != archived["still_sha256"]):
+        raise ValueError("The archived presenter reference changed during placement repair")
+    return path
+
+
 def _gather_still_refs(film: Path, shot: str) -> tuple[list[tuple[str, Path]], dict]:
     size = read_strict_json(film / "qa/SIZE-LOCK.json")
     clean, diagram = product_refs(film, size)
@@ -264,9 +276,11 @@ def _gather_still_refs(film: Path, shot: str) -> tuple[list[tuple[str, Path]], d
                     if key != "canon_still" or not beats.script_film(film):
                         refs.append((key, path))
     if beats.script_film(film):
-        canon = _load_person_lock(film).get("canon_still")
-        if canon and Path(canon).name != f"{shot}-first.jpg":
-            refs.append(("presenter_canon", _resolve_ref(film, canon)))
+        person = _load_person_lock(film)
+        canon = person.get("canon_still")
+        if canon and (Path(canon).name != f"{shot}-first.jpg" or person.get("placement_canon")):
+            path = presenter_canon_ref(film, person) if person.get("placement_canon") else _resolve_ref(film, canon)
+            refs.append(("presenter_canon", path))
     return refs, size
 
 
@@ -287,10 +301,26 @@ def source_product_rule(person: dict) -> str:
             + (f" The source product is {product}." if product else ""))
 
 
+def placement_result_prompt(row: dict) -> str:
+    if "placement_repair" in row:
+        return ("The documented duration reduction defines the required visible result. "
+                "Judge beat_intent and beat_action against the repaired job. "
+                "Accept the source-beat object identified in adaptation_reason when it stays in place. "
+                "Fail if a result required by the repaired job is missing. ")
+    if row.get("sec", 2) < 2 and row.get("adaptation_reason"):
+        return ("If adaptation_reason documents an omitted second placement due to duration, use the target visual "
+                "job as the required result for beat_intent and beat_action. Allow the identified object to stay "
+                "in its opening position and require the placement described in the job. ")
+    return ""
+
+
 def still_substitution_prompt(row: dict) -> str:
     return (f"Documented feature substitution: {row.get('adaptation_reason') or 'none'}. "
             "Accept documented product-trait substitutions matching Target visual plan and the target product "
-            "references rather than demanding absent source features from beat. ")
+            "references rather than demanding absent source features from beat. "
+            + placement_result_prompt(row)
+            + ("For an opening still, require the setup for that result. The placement may occur after "
+               "the opening frame. " if "placement_repair" in row else ""))
 
 
 def still_result(response: dict, context: dict, *, legacy: bool = False) -> dict:
@@ -324,6 +354,8 @@ def _still_inputs(film: Path, shot: str, still: Path, refs: list[tuple[str, Path
     if script:
         inputs.update(beats.review_context(row), job=row["job"],
                       target_person={k: _load_person_lock(film).get(k) for k in ("traits", "place", "canon_still")})
+        if "placement_repair" in row:
+            inputs["placement_repair"] = row["placement_repair"]
     elif person.is_file():
         inputs["person_lock_sha256"] = file_sha256(person)
     if end:
@@ -431,15 +463,17 @@ def review_still_with_vlm(film: Path, shot: str, *, provider: str = "auto", reus
     return {**entry, "generation_mode": mode}
 
 
-def _checked_still(film: Path, sid: str, entry: dict, kind: str) -> dict:
+def _current_still_review_inputs(film: Path, sid: str, entry: dict, kind: str) -> dict:
     if not isinstance(entry, dict) or type(entry.get("review_version")) is not int or entry["review_version"] != STILL_REVIEW_VERSION:
         raise ValueError(f"{kind} still review_version is stale or missing")
     require_provider(entry.get("provider"))
     still = film / "first-frames/h3" / f"{sid}-{kind}.jpg"
     refs, _ = _gather_still_refs(film, sid)
-    end = kind == "end"
-    legacy = review_policy.legacy_visual_review(entry)
-    inputs = _still_inputs(film, sid, still, refs, end=end, legacy=legacy)
+    return _still_inputs(film, sid, still, refs, end=kind == "end",
+                         legacy=review_policy.legacy_visual_review(entry))
+
+
+def _checked_still_response(film: Path, sid: str, entry: dict, kind: str, inputs: dict) -> dict:
     if inputs["refs_sha256"] != entry.get("refs_sha256"):
         raise ValueError(f"{kind} still reference sha256 mismatch; rerun still review")
     for key, digest in inputs.items():
@@ -449,7 +483,7 @@ def _checked_still(film: Path, sid: str, entry: dict, kind: str) -> dict:
     if not isinstance(review_id, str) or not re.fullmatch(r"[0-9a-f]{32}", review_id):
         raise ValueError("invalid still review_id")
     response = read_raw(film, entry.get("raw"), sid, review_id, f"still-{kind}", entry["provider"], inputs)
-    result = still_result(response, inputs, legacy=legacy)
+    result = still_result(response, inputs, legacy=review_policy.legacy_visual_review(inputs))
     if any(entry.get(key) != value for key, value in result.items()):
         raise ValueError(f"{kind} still verdict or issues differ from raw response or current policy")
     if result["verdict"] != "PASS":
@@ -457,6 +491,33 @@ def _checked_still(film: Path, sid: str, entry: dict, kind: str) -> dict:
     if entry.get("product_box") != response["product_box"]:
         raise ValueError(f"{kind} still product_box differs from raw response")
     return response
+
+
+def _checked_still(film: Path, sid: str, entry: dict, kind: str) -> dict:
+    inputs = _current_still_review_inputs(film, sid, entry, kind)
+    return _checked_still_response(film, sid, entry, kind, inputs)
+
+
+_STILL_LOCK_DIGESTS = frozenset({"size_lock_sha256", "person_lock_sha256"})
+
+
+def rebind_still_review(film: Path, sid: str, entry: dict, kind: str, *,
+                        lock_digests: frozenset[str] | set[str] = _STILL_LOCK_DIGESTS) -> tuple[dict, dict]:
+    """Bind a verified PASS to new whole-file lock hashes when its other inputs match."""
+    inputs = _current_still_review_inputs(film, sid, entry, kind)
+    old_hashes = {key: entry[key] for key in _STILL_LOCK_DIGESTS & lock_digests & inputs.keys() & entry.keys()
+                  if entry[key] != inputs[key]}
+    if any(not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+           for digest in old_hashes.values()):
+        raise ValueError(f"{kind} still lock digest is invalid")
+
+    # Verify the original receipt, keeping the current values for every other input.
+    response = _checked_still_response(film, sid, entry, kind, {**inputs, **old_hashes})
+    if not old_hashes:
+        return entry, response
+    review_id = uuid4().hex
+    raw = save_raw(film, sid, review_id, f"still-{kind}", response, entry["provider"], inputs)
+    return {**entry, **inputs, "review_id": review_id, "raw": raw}, response
 
 
 @contextmanager
@@ -482,10 +543,12 @@ def preserve_still_review_bindings(film: Path, shots: set[str]):
     checked = []
     for sid in shots:
         entry = doc["shots"][sid]
-        checked.append((sid, "first", entry, _checked_still(film, sid, entry, "first")))
+        _checked_still(film, sid, entry, "first")
+        checked.append((sid, "first", entry))
         if (shot_row(film, sid).get("generation_mode") or {}).get("mode") == "first_frame":
             end = entry["end"]
-            checked.append((sid, "end", end, _checked_still(film, sid, end, "end")))
+            _checked_still(film, sid, end, "end")
+            checked.append((sid, "end", end))
 
     try:
         yield
@@ -494,19 +557,11 @@ def preserve_still_review_bindings(film: Path, shots: set[str]):
         if changed:
             if any(lock_context(paths[key]) != contexts[key] for key in changed):
                 raise ValueError("Still review lock inputs changed for a passing shot")
-            for sid, kind, entry, response in checked:
+            for sid, kind, entry in checked:
                 if changed.isdisjoint(entry):
                     continue
-                still = film / "first-frames/h3" / f"{sid}-{kind}.jpg"
-                refs, _ = _gather_still_refs(film, sid)
-                inputs = _still_inputs(film, sid, still, refs, end=kind == "end",
-                                       legacy=review_policy.legacy_visual_review(entry))
-                if any(entry.get(key) != value for key, value in inputs.items() if key not in changed):
-                    raise ValueError(f"{sid} {kind}: still review inputs changed for a passing shot")
-                # Keep the original receipt on disk and bind its verified response to the updated lock hashes.
-                review_id = uuid4().hex
-                raw = save_raw(film, sid, review_id, f"still-{kind}", response, entry["provider"], inputs)
-                entry.update(inputs, review_id=review_id, raw=raw)
+                rebound, _ = rebind_still_review(film, sid, entry, kind, lock_digests=changed)
+                entry.update(rebound)
             write_json(review_path, doc)
 
 

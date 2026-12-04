@@ -23,25 +23,25 @@ from uuid import uuid4
 
 try:
     from . import beats
-    from .asr_verify import ASRToolError, validate_meaning_lock_data, verify_shot_meaning, write_meaning
+    from .asr_verify import ASRToolError, CJK, validate_meaning_lock_data, verify_shot_meaning, write_meaning
     from .candidates import archive_current_shot, cache_candidate_asr, load_candidates, save_candidates
     from .config import MAX_SHOT_SEC, MIN_SHOT_SEC, motion_config, parse_h3_size
     from .gate import require as pipeline_require
     from .reference_clip import FPS, PLAN_NAME, SOURCE_REGIONS_NAME, prepare_reference_clip, shot_row, source_info, object_schema
     from .script_lint import SHOT_RE, compile_shot_text, lint_prompt, load_brief_rules, read_strict_json, validate_action_adaptations
-    from .shot_review import checked_review, record_shot_review, review_shot
+    from .shot_review import checked_review, rebind_beat_review, record_shot_review, review_shot
     from .video_qa import CONTACT_DIR_NAME, VISUAL_LOCK_NAME, ffprobe_duration, file_sha256, has_audio_stream, scan_audio_glitches, validate_visual_lock_data
     from .vlm_review import _load_person_traits, bound_raw_path, invoke_vlm, product_refs, save_raw, write_json
     from .voice_lock import ensure_voice_lock, voice_requirements
 except ImportError:  # flat `_pipeline/` on disk
     import beats
-    from asr_verify import ASRToolError, validate_meaning_lock_data, verify_shot_meaning, write_meaning
+    from asr_verify import ASRToolError, CJK, validate_meaning_lock_data, verify_shot_meaning, write_meaning
     from candidates import archive_current_shot, cache_candidate_asr, load_candidates, save_candidates
     from config import MAX_SHOT_SEC, MIN_SHOT_SEC, motion_config, parse_h3_size
     from gate import require as pipeline_require
     from reference_clip import FPS, PLAN_NAME, SOURCE_REGIONS_NAME, prepare_reference_clip, shot_row, source_info, object_schema
     from script_lint import SHOT_RE, compile_shot_text, lint_prompt, load_brief_rules, read_strict_json, validate_action_adaptations
-    from shot_review import checked_review, record_shot_review, review_shot
+    from shot_review import checked_review, rebind_beat_review, record_shot_review, review_shot
     from video_qa import CONTACT_DIR_NAME, VISUAL_LOCK_NAME, ffprobe_duration, file_sha256, has_audio_stream, scan_audio_glitches, validate_visual_lock_data
     from vlm_review import _load_person_traits, bound_raw_path, invoke_vlm, product_refs, save_raw, write_json
     from voice_lock import ensure_voice_lock, voice_requirements
@@ -51,7 +51,17 @@ FAILURES_NAME = "qa/SHOT-FAILURES.json"
 MAX_ATTEMPTS = 4
 BEAT_PROMPT_VERSION = 8
 BEAT_RETRY_VERSION = 9
-BEAT_PROMPT_VERSIONS = {5, 6, 7, BEAT_PROMPT_VERSION, BEAT_RETRY_VERSION}
+BEAT_OPENING_VERSION = 10
+BEAT_OPENING_HOLD_VERSION = 11
+BEAT_SYLLABLE_VERSION = 12
+BEAT_SYLLABLE_NOVOICE_VERSION = 13
+BEAT_COMPLETION_VERSION = 14
+BEAT_PROMPT_VERSIONS = {
+    5, 6, 7, BEAT_PROMPT_VERSION, BEAT_RETRY_VERSION, BEAT_OPENING_VERSION, BEAT_OPENING_HOLD_VERSION,
+    BEAT_SYLLABLE_VERSION, BEAT_SYLLABLE_NOVOICE_VERSION, BEAT_COMPLETION_VERSION,
+}
+BEAT_OPENING_CUE = re.compile(r"(?<![\d.])0\.000(?!\d)|首帧|opening frame|left edge", re.IGNORECASE)
+BEAT_TABLE_CUE = re.compile(r"on the table|tabletop|桌面", re.IGNORECASE)
 CJK_TEXT = re.compile(r"[\u3400-\u9fff]")
 IMPLICIT_TASK_H3_SIZE = {"width": 576, "height": 1024}
 SUCCESS_STATES = {"COMPLETED", "SUCCEEDED", "SUCCESS"}
@@ -191,13 +201,30 @@ def _direction_path(film: Path, row: dict) -> Path:
     return current
 
 
+def replace_job_spoken(job: str, spoken: str, replacement: str) -> str:
+    if not spoken:
+        return job
+    quotes = (("“", "”"), ("‘", "’"), ('"', '"'), ("'", "'"), ("「", "」"), ("『", "』"))
+    forms = [f"{left}{spoken}{right}" for left, right in quotes] + [spoken]
+    return re.sub("|".join(map(re.escape, forms)), lambda _: replacement, job)
+
+
+def _beat_direction_source(row: dict) -> str:
+    job = row["job"]
+    if "placement_repair" in row:
+        # The dialogue tag already carries any spoken line quoted by the repair.
+        spoken = compile_shot_text(row.get("spoken") or "")["spoken"]
+        job = replace_job_spoken(job, spoken, "the scripted line")
+    return job
+
+
 def _english_directions(film: Path, row: dict) -> str:
-    original = row["job"]
-    if not CJK_TEXT.search(original):
-        return original
+    directions = _beat_direction_source(row)
+    if not CJK_TEXT.search(directions):
+        return directions
     stamp = read_strict_json(_direction_path(film, row))
     evidence = read_strict_json(bound_raw_path(film, stamp))
-    if evidence["inputs"] != {"job": original}:
+    if evidence["inputs"] != {"job": row["job"]}:
         raise ValueError(f"{row['id']}: English H3 directions differ from the locked beat plan")
     directions = evidence["response"].get("directions")
     if (not isinstance(directions, str) or not directions.strip() or CJK_TEXT.search(directions)
@@ -207,9 +234,9 @@ def _english_directions(film: Path, row: dict) -> str:
 
 
 def _ensure_english_directions(film: Path, row: dict, provider: str) -> None:
-    original = row["job"]
-    if not CJK_TEXT.search(original):
+    if not CJK_TEXT.search(_beat_direction_source(row)):
         return
+    original = row["job"]
     path = _direction_path(film, row)
     if path.is_file():
         _english_directions(film, row)
@@ -250,27 +277,44 @@ def _beat_prompt(film: Path, row: dict, image_count: int, *, version: int) -> st
     if guide:
         lines.append("<Video 1>: weak_reference - broad pace only.")
     lines.extend(["detailed_description",
-                  f"Use {row['beat']['shot_size']} shot size on the main subject. Remain in the set from <Picture 1>.",
-                  _english_directions(film, row)])
-    if version >= BEAT_PROMPT_VERSION:
-        lines.append(beats.carry_direction(row))
+                  f"Use {row['beat']['shot_size']} shot size on the main subject. Remain in the set from <Picture 1>."])
+    if version != BEAT_OPENING_HOLD_VERSION:
+        lines.append(_english_directions(film, row))
+        if version == BEAT_COMPLETION_VERSION:
+            lines.append("Use one continuous shot, finish every placement described in the directions so each object "
+                         "that moves into the product ends inside it and does not remain on the table, and do not cut.")
+        if version >= BEAT_PROMPT_VERSION:
+            lines.append(beats.carry_direction(row))
     if version >= 6:
-        lines.append("Maintain the specified shot size throughout. Hold the camera distance and crop through the "
-                     "action. Reposition the product within the shot rather than zooming, reframing, or cutting closer.")
+        framing = "Maintain the specified shot size throughout. Hold the camera distance and crop through the action."
+        if version != BEAT_OPENING_HOLD_VERSION:
+            framing += " Reposition the product within the shot rather than zooming, reframing, or cutting closer."
+        lines.append(framing)
     if version in (7, BEAT_RETRY_VERSION):
         lines.append("Keep the product the same physical size relative to the presenter and the set as in <Picture 1>.")
+    if version == BEAT_OPENING_VERSION:
+        lines.append("Begin already in <Picture 1>'s pose, with the product fully inside the opening frame and its full "
+                     "outline and straps visible as shown (never start with the product cropped, resting on a surface, "
+                     "or outside the frame), and only then continue the described motion.")
+    if version == BEAT_OPENING_HOLD_VERSION:
+        lines.append("Begin already in <Picture 1>'s pose, with the product held up and fully inside the frame and "
+                     "its full outline and straps visible. Keep that pose. Do not start with the product on a surface, "
+                     "cropped by the frame, or outside it, and do not play a lift into view.")
     lines.append("Keep the frame clean and unlettered throughout. No on-screen text, subtitles, watermarks or price tags.")
     if spoken:
+        single_syllable = version in (BEAT_SYLLABLE_VERSION, BEAT_SYLLABLE_NOVOICE_VERSION)
         lines.append("Read only the text between the dialogue tags exactly once in Mandarin Chinese. "
                      "Keep every word and pronounce it clearly. All other text is silent direction.")
-        if version in (7, BEAT_RETRY_VERSION):
+        if single_syllable:
+            lines.append("Speak only that single tagged syllable, immediately and alone, and do not add any other word.")
+        elif version in (7, BEAT_RETRY_VERSION):
             lines.append("Begin on the opening frame. Use the punctuation as phrase breaks and distribute the words "
                          "evenly across the shot. Speak clearly at a steady pace and enunciate each syllable of the final "
                          "phrase at full volume, allowing enough time to finish it naturally.")
         elif version >= 6:
             lines.append("Start speaking promptly and deliver the complete line as one connected thought. "
                          "Keep natural phrase pauses brief while performing the visual action.")
-        if row.get("speech_pace") == "fast":
+        if not single_syllable and row.get("speech_pace") == "fast":
             lines.append("Speak briskly and naturally.")
         lines.append(f"(S1) <d>{spoken}</d>")
     lines.extend(["overall_soundscape",
@@ -281,19 +325,46 @@ def _beat_prompt(film: Path, row: dict, image_count: int, *, version: int) -> st
     return "\n".join(lines)
 
 
-def _beat_retry_version(row: dict, candidates: list[dict], prompt_sha256: str) -> int:
-    if "beat" not in row or not compile_shot_text(row.get("spoken") or "")["spoken"]:
-        return BEAT_PROMPT_VERSION
-    failed_takes = {item["task_id"] for item in candidates if item.get("task_id") and item.get("video_sha256")
-                    and item.get("prompt_sha256") == prompt_sha256
-                    and "asr_meaning" in item.get("failure_categories", [])}
-    return BEAT_RETRY_VERSION if len(failed_takes) >= 2 else BEAT_PROMPT_VERSION
+def _beat_retry_version(row: dict, candidates: list[dict], prompt_sha256: str, *,
+                        version: int = BEAT_PROMPT_VERSION) -> int:
+    if "beat" not in row or version not in (
+        BEAT_PROMPT_VERSION, BEAT_RETRY_VERSION, BEAT_OPENING_VERSION, BEAT_SYLLABLE_VERSION,
+    ):
+        return version
+    if version in (BEAT_RETRY_VERSION, BEAT_SYLLABLE_VERSION):
+        spoken = compile_shot_text(row.get("spoken") or "")["spoken"]
+        if row.get("sec", 1) >= 1 or not re.fullmatch(CJK, spoken):
+            return version
+    matching_takes = [item for item in candidates if item.get("task_id") and item.get("video_sha256")
+                      and item.get("prompt_sha256") == prompt_sha256]
+    if version == BEAT_RETRY_VERSION:
+        low_coverage_takes = {item["task_id"] for item in matching_takes
+                              if any("low ordered speech coverage" in issue for issue in item.get("issues", []))}
+        return BEAT_SYLLABLE_VERSION if len(low_coverage_takes) >= 2 else version
+    if version in (BEAT_PROMPT_VERSION, BEAT_SYLLABLE_VERSION):
+        asr_failures = {item["task_id"] for item in matching_takes if "asr_meaning" in item.get("failure_categories", [])}
+        if version == BEAT_SYLLABLE_VERSION:
+            return BEAT_SYLLABLE_NOVOICE_VERSION if len(asr_failures) >= 2 else version
+        if len(asr_failures) >= 2 and compile_shot_text(row.get("spoken") or "")["spoken"]:
+            return BEAT_RETRY_VERSION
+    opening_failures = {item["task_id"] for item in matching_takes
+                        if "beat_intent" in item.get("failure_categories", [])
+                        and any(BEAT_OPENING_CUE.search(issue) for issue in item.get("issues", []))}
+    if len(opening_failures) >= 2:
+        return BEAT_OPENING_HOLD_VERSION if version == BEAT_OPENING_VERSION else BEAT_OPENING_VERSION
+    if version == BEAT_PROMPT_VERSION:
+        completion_failures = {item["task_id"] for item in matching_takes
+                               if "beat_action" in item.get("failure_categories", [])
+                               and any(BEAT_TABLE_CUE.search(issue) for issue in item.get("issues", []))}
+        if len(completion_failures) >= 2:
+            return BEAT_COMPLETION_VERSION
+    return version
 
 
 def shot_prompt(film: Path, row: dict, mode: str, image_count: int, *, beat_version: int | None = None) -> str:
     if mode == "beat":
         if beat_version is None:
-            if not CJK_TEXT.search(row["job"]) or _direction_path(film, row).is_file():
+            if not CJK_TEXT.search(_beat_direction_source(row)) or _direction_path(film, row).is_file():
                 beat_version = BEAT_PROMPT_VERSION
         if beat_version in BEAT_PROMPT_VERSIONS:
             return _beat_prompt(film, row, image_count, version=beat_version)
@@ -306,7 +377,7 @@ def shot_prompt(film: Path, row: dict, mode: str, image_count: int, *, beat_vers
             "Keep its exact setting throughout the shot. Apply visual directions to framing and action.",
             f"{refs} are visual-only product references." if refs else "Keep the product shown in the opening frame.",
             f"Use {row['beat']['shot_size']} shot size on the main subject.",
-            f"Visual directions only: {row['job']}",
+            f"Visual directions only: {_beat_direction_source(row)}",
             "Use one continuous shot. No on-screen text, subtitles, watermarks or price tags.",
         ]
         if beat_version is None:
@@ -414,7 +485,7 @@ def _generation_inputs(film: Path, row: dict, *, beat_version: int = BEAT_PROMPT
     images = frames + clean[:4 - len(frames)]
     prompt = shot_prompt(film, row, mode, len(images), beat_version=beat_version)
     role, bootstrap, voice = voice_requirements(film, sid, strict=False)
-    if sid == bootstrap:
+    if sid == bootstrap or (mode == "beat" and beat_version == BEAT_SYLLABLE_NOVOICE_VERSION):
         voice = None
     if voice is not None:
         prompt = inject_audio_tag(prompt, role=role)
@@ -432,7 +503,8 @@ def _generation_inputs(film: Path, row: dict, *, beat_version: int = BEAT_PROMPT
     }
     if mode == "beat":
         inputs["generation_version"] = beat_version
-        if beat_version >= 5 and CJK_TEXT.search(row["job"]):
+        if (beat_version >= 5 and beat_version != BEAT_OPENING_HOLD_VERSION
+                and CJK_TEXT.search(_beat_direction_source(row))):
             inputs["direction_sha256"] = file_sha256(bound_raw_path(film, read_strict_json(_direction_path(film, row))))
         if config.get("beat_motion_guide"):
             source, _ = source_info(film)
@@ -442,6 +514,18 @@ def _generation_inputs(film: Path, row: dict, *, beat_version: int = BEAT_PROMPT
         inputs.update(source_regions_sha256=file_sha256(film / SOURCE_REGIONS_NAME), motion_config=config,
                       source_span=[row["t0"], row["t1"]], ref_speed=row.get("ref_speed", 1))
     return prompt, images, voice, inputs
+
+
+def _submission_inputs(film: Path, row: dict, items: list[dict], provider: str) -> tuple[int, str, dict]:
+    if "beat" in row:
+        _ensure_english_directions(film, row, provider)
+    version = BEAT_PROMPT_VERSION
+    while True:
+        prompt, _, _, meta = _generation_inputs(film, row, beat_version=version)
+        retry = _beat_retry_version(row, items, meta["prompt_sha256"], version=version)
+        if retry == version:
+            return version, prompt, meta
+        version = retry
 
 
 def build_payload(film: Path, shot: str, duration: float, seed: int = 83, *,
@@ -555,7 +639,8 @@ def accepted_shot_errors(film: Path, row: dict) -> list[str]:
                 or task.get("technical_decode") != "PASS" or task.get("sha256") != file_sha256(video)
                 or task.get("role") != role or task.get("acceptance_asr_sha256") != meaning["asr_sha256"]):
             raise ValueError("missing or stale acceptance; run accept-shot")
-        if role and (bank is None or (sid != bootstrap and not task.get("voice_ref"))):
+        needs_voice_ref = sid != bootstrap and task.get("generation_version") != BEAT_SYLLABLE_NOVOICE_VERSION
+        if role and (bank is None or (needs_voice_ref and not task.get("voice_ref"))):
             raise ValueError(f"{role} voice lock missing or shot did not use its voice bank")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         errors.append(f"{sid}: {exc}")
@@ -765,6 +850,7 @@ def _run(
     reroll: bool = False,
     provider: str = "auto",
     generation: dict | None = None,
+    submission: tuple[int, str, dict] | None = None,
 ) -> int:
     if not SHOT_RE.fullmatch(shot):
         raise ValueError(f"Invalid shot ID: {shot}")
@@ -802,19 +888,15 @@ def _run(
         return 0
 
     if not state.get("task_id"):
-        beat_version = BEAT_PROMPT_VERSION
-        if "beat" in row:
-            _ensure_english_directions(film, row, provider)
-        prompt, _, _, meta = _generation_inputs(film, row, beat_version=beat_version)
-        if "beat" in row:
-            prior = load_candidates(film)["shots"].get(shot, {}).get("items", [])
-            beat_version = _beat_retry_version(row, prior, meta["prompt_sha256"])
-            if beat_version != BEAT_PROMPT_VERSION:
-                prompt, _, _, meta = _generation_inputs(film, row, beat_version=beat_version)
+        if submission is None:
+            prior = load_candidates(film)["shots"].get(shot, {}).get("items", []) if "beat" in row else []
+            submission = _submission_inputs(film, row, prior, provider)
+        beat_version, prompt, meta = submission
         role, bootstrap, _ = voice_requirements(film, shot)
         lint = lint_prompt(prompt, shot_id=shot, shot_sec=duration, is_first_shot=shot == bootstrap,
                            rules=load_brief_rules(film), silent=not role, mode=meta["generation_mode"]["mode"],
                            allow_reference_video="beat_motion_guide" in meta,
+                           expect_audio_tag=beat_version != BEAT_SYLLABLE_NOVOICE_VERSION,
                            action_adaptations=validate_action_adaptations(row))
         for warning in lint["warnings"]:
             log(shot, "PROMPT_WARN", warning)
@@ -998,6 +1080,10 @@ def _recheck_shot(film: Path, row: dict, provider: str, *, h3_size: dict | None 
             if not state.get("task_id") or any(state.get(key) != item.get(key) for key in
                                                ("task_id", "prompt_sha256", "frame_sha256", "mode", "h3_size")):
                 raise ValueError("archived candidate task record mismatch")
+            if "placement_repair" in row and state.get("generation_version") in BEAT_PROMPT_VERSIONS:
+                _, _, inputs = _generation_inputs(film, row, beat_version=state["generation_version"])
+                if state["prompt_sha256"] != inputs["prompt_sha256"]:
+                    continue
             _reset_acceptance(state, shot)
             asr = video.with_name("asr.json")
             cache_candidate_asr(film, shot, digest, asr)
@@ -1076,7 +1162,13 @@ def generation_attempt_counts(film: Path, seed: int) -> dict:
     return counts
 
 
-def _rebind_passed_beat(film: Path, row: dict) -> None:
+def beat_review_presenter(film: Path) -> dict:
+    path = film / "qa/PERSON-LOCK.json"
+    person = read_strict_json(path) if path.is_file() else {}
+    return {key: person.get(key) for key in ("traits", "place", "canon_still")}
+
+
+def _rebind_passed_beat(film: Path, row: dict, *, placement: bool = False) -> None:
     sid = row["id"]
     task = read_strict_json(film / "tasks" / f"{sid}.task.json")
     evidence = read_strict_json(film / "qa/H3-MEANING.json")["shots"][sid]
@@ -1088,7 +1180,9 @@ def _rebind_passed_beat(film: Path, row: dict) -> None:
             or video_sha != task.get("sha256") or video_sha != evidence.get("video_sha256")
             or asr_sha != task.get("acceptance_asr_sha256") or asr_sha != evidence.get("asr_sha256")
             or compile_shot_text(row["spoken"])["spoken"] != evidence.get("expected_spoken")):
-        raise ValueError(f"{sid}: accepted video, dialogue or ASR changed during speech repair")
+        raise ValueError(f"{sid}: accepted video, dialogue or ASR changed during repair")
+    if placement:
+        rebind_beat_review(film, row, _visual_lock(film)["shots"][sid])
     errors = validate_visual_lock_data(_visual_lock(film), film, [row])
     if errors:
         raise ValueError("; ".join(errors))
@@ -1108,14 +1202,21 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
         h3_size = motion_config(film)["h3_size"]
         report = read_strict_json(path) if path.is_file() else {"shots": {}}
         pipeline_doc = film / beats.STATE
-        repair = read_strict_json(pipeline_doc).get("vo_pronunciation_repair", {}) if pipeline_doc.is_file() else {}
-        protected = set(repair.get("accepted", []))
+        state = read_strict_json(pipeline_doc) if pipeline_doc.is_file() else {}
+        protected = set(state.get("vo_pronunciation_repair", {}).get("accepted", []))
+        placement = state.get("placement_repair_accepted", {})
+        placement_protected = set(placement.get("shots", []))
         for row in rows:
             sid = row["id"]
             if shots and sid not in shots:
                 continue
             selected.append(sid)
             if not accepted_shot_errors(film, row):
+                skipped.append(sid)
+            elif sid in placement_protected:
+                if beat_review_presenter(film) != placement["presenter"]:
+                    raise ValueError(f"{sid}: presenter contract changed during placement repair")
+                _rebind_passed_beat(film, row, placement=True)
                 skipped.append(sid)
             elif sid in protected:
                 _rebind_passed_beat(film, row)
@@ -1129,21 +1230,30 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                 if rechecked["tool_errors"]:
                     raise ASRToolError("; ".join(rechecked["tool_errors"]))
                 items = load_candidates(film).get("shots", {}).get(sid, {}).get("items", [])
-                failed = [item for item in items if item.get("issues")
-                          and item.get("h3_size", IMPLICIT_TASK_H3_SIZE) == h3_size
-                          and (item.get("generation") or {}).get("base_seed") == base_seed]
-                attempts = [
-                    {"seed": item["seed"], "candidate": item["video"] or item["task"], "issues": item["issues"],
-                     "failure_categories": item.get("failure_categories", ["tool_error"])}
-                    for item in failed
-                ]
-                next_attempt = 1 + max((item["generation"]["attempt"] for item in failed), default=-1)
-                for attempt in range(next_attempt, MAX_ATTEMPTS):
+                while True:
+                    submission = _submission_inputs(film, row, items, provider)
+                    _, _, meta = submission
+                    failed = [item for item in items if item.get("issues")
+                              and item.get("prompt_sha256") == meta["prompt_sha256"]
+                              and item.get("h3_size", IMPLICIT_TASK_H3_SIZE) == meta["h3_size"]
+                              and (item.get("generation") or {}).get("base_seed") == base_seed]
+                    attempt = 1 + max((item["generation"]["attempt"] for item in failed), default=-1)
+                    if attempt >= MAX_ATTEMPTS:
+                        attempts = [
+                            {"seed": item["seed"], "candidate": item["video"] or item["task"], "issues": item["issues"],
+                             "failure_categories": item.get("failure_categories", ["tool_error"])}
+                            for item in failed
+                        ]
+                        report["shots"][sid] = attempts
+                        write_json(path, report)
+                        return {"ok": False, "shot": sid, "failures": str(path), "attempts": attempts,
+                                "prompt_sha256": meta["prompt_sha256"]}
                     seed = base_seed + 1000 * attempt
                     taskf = film / "tasks" / f"{sid}.task.json"
                     if taskf.is_file():
                         active = read_strict_json(taskf)
                         archived = next((item for item in items if item.get("issues")
+                                         and item.get("prompt_sha256") == active.get("prompt_sha256")
                                          and item.get("h3_size") == active.get("h3_size")
                                          and (item.get("task_id"), item.get("generation"))
                                          == (active.get("task_id"), active.get("generation"))), None)
@@ -1152,20 +1262,16 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                             if archived.get("video_sha256") == (file_sha256(video) if video.is_file() else None):
                                 archive_current_shot(film, sid, note="failed H3 attempt", issues=archived["issues"], clear_active=True)
                     try:
-                        _run(film, sid, seed=seed, provider=provider, generation={"base_seed": base_seed, "attempt": attempt})
+                        _run(film, sid, seed=seed, provider=provider, submission=submission,
+                             generation={"base_seed": base_seed, "attempt": attempt})
                     except AttemptFailed as exc:
                         state = read_strict_json(taskf)
                         issues = ([str(exc)] if "beat" in row else state.get("visual_issues") or [str(exc)])
-                        candidate = archive_current_shot(film, sid, note="failed H3 attempt", issues=issues,
-                                                         clear_active=attempt + 1 < MAX_ATTEMPTS)
-                        attempts.append({"seed": seed, "candidate": candidate["video"] or candidate["task"],
-                                         "issues": issues, "failure_categories": exc.categories})
+                        archive_current_shot(film, sid, note="failed H3 attempt", issues=issues,
+                                             clear_active=attempt + 1 < MAX_ATTEMPTS)
+                        items = load_candidates(film)["shots"][sid]["items"]
                     else:
                         break
-                else:
-                    report["shots"][sid] = attempts
-                    write_json(path, report)
-                    return {"ok": False, "shot": sid, "failures": str(path), "attempts": attempts}
             _clear_shot_failure(path, report, sid)
         complete = all(not accepted_shot_errors(film, row) for row in rows)
     return {"ok": True, "shots": selected, "skipped": skipped, "reused": reused, "complete": complete}

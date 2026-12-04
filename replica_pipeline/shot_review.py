@@ -19,7 +19,8 @@ try:
     from .still_qa import build_review_sheet, extract_review_frame
     from .video_qa import CONTACT_DIR_NAME, VISUAL_LOCK_NAME, ffprobe_duration, file_sha256
     from .vlm_review import (BOOL, OUTFIT_RULE, PRODUCT_IDENTITY_RULE, _gather_still_refs, _load_person_lock,
-                             invoke_vlm, read_raw, require_provider, save_raw, source_product_rule, write_json)
+                             invoke_vlm, placement_result_prompt, read_raw, require_provider, save_raw,
+                             source_product_rule, write_json)
 except ImportError:
     import beats
     import review_policy
@@ -29,7 +30,8 @@ except ImportError:
     from still_qa import build_review_sheet, extract_review_frame
     from video_qa import CONTACT_DIR_NAME, VISUAL_LOCK_NAME, ffprobe_duration, file_sha256
     from vlm_review import (BOOL, OUTFIT_RULE, PRODUCT_IDENTITY_RULE, _gather_still_refs, _load_person_lock,
-                            invoke_vlm, read_raw, require_provider, save_raw, source_product_rule, write_json)
+                            invoke_vlm, placement_result_prompt, read_raw, require_provider, save_raw,
+                            source_product_rule, write_json)
 
 REVIEW_VERSION = 4
 PRODUCT_FLAGS = ("person_consistent", "no_baked_captions", "no_hallucinated_tags")
@@ -252,6 +254,8 @@ def _beat_inputs(film: Path, row: dict, video: Path, refs: list, size: dict, *, 
         inputs["visual_review_schema"] = review_policy.VISUAL_REVIEW_SCHEMA_VERSION
     if person.is_file():
         inputs["person_lock_sha256"] = file_sha256(person)
+    if "placement_repair" in row:
+        inputs["placement_repair"] = row["placement_repair"]
     return inputs
 
 
@@ -299,6 +303,7 @@ def _review_beat(film: Path, row: dict, video: Path, provider: str, *, record: b
         "Check opening_composition_match by spatial relationships for an own hook or true otherwise. "
         f"{beats.visual_directions(row)} Target visual plan: {row['job']}. "
         f"Documented feature substitution: {row['adaptation_reason'] or 'none'}. "
+        f"{placement_result_prompt(row)}"
         "Distinguish visible outcomes from selling claims carried by dialogue. Do not demand extra props, "
         "scenes or graphics just to illustrate a spoken sales context. "
         f"The planned line is {json.dumps(row.get('spoken', ''), ensure_ascii=False)}. Audio is reviewed separately. "
@@ -463,8 +468,7 @@ def record_shot_review(film: Path, shot: str, entry: dict) -> None:
     shutil.copyfile(_sheet_path(film, shot, entry["review_id"], kind), film / CONTACT_DIR_NAME / f"{shot}.jpg")
 
 
-def checked_review(film: Path, row: dict, entry: dict, *, video: Path | None = None) -> tuple[str, list[str]]:
-    sid = row["id"]
+def _checked_review_id(entry: dict) -> str:
     if not isinstance(entry, dict):
         raise ValueError("missing structured review; run vlm-review-video")
     provider = entry.get("provider")
@@ -474,18 +478,56 @@ def checked_review(film: Path, row: dict, entry: dict, *, video: Path | None = N
     review_id = entry.get("review_id")
     if not isinstance(review_id, str) or UUID(review_id).hex != review_id:
         raise ValueError("invalid review_id")
+    return review_id
+
+
+def _checked_beat_response(film: Path, row: dict, entry: dict, video: Path, *,
+                           rebind_locks: bool = False) -> tuple[dict, dict, dict]:
+    sid = row["id"]
+    review_id = _checked_review_id(entry)
     legacy = review_policy.legacy_visual_review(entry)
+    inputs = _beat_inputs(film, row, video, *_beat_refs(film, sid), legacy=legacy)
+    inputs["beat_sheet_sha256"] = file_sha256(_sheet_path(film, sid, review_id, "beat"))
+    recorded = dict(inputs)
+    if rebind_locks:
+        for key in ("size_lock_sha256", "person_lock_sha256"):
+            if key in inputs and key in entry:
+                recorded[key] = entry[key]
+    if any(entry.get(key) != value for key, value in recorded.items()):
+        raise ValueError("beat review inputs changed")
+    response = read_raw(film, entry["raw"].get("beat"), sid, review_id, "beat", entry["provider"], recorded)
+    result = beat_decision(response, recorded, legacy=legacy)
+    if any(entry.get(key) != value for key, value in result.items()):
+        raise ValueError("beat verdict or issues differ from raw response or current policy")
+    return inputs, response, result
+
+
+def rebind_beat_review(film: Path, row: dict, entry: dict) -> None:
+    """Carry forward a verified PASS when only shared still-lock digests changed."""
+    sid = row["id"]
+    inputs, response, decision = _checked_beat_response(
+        film, row, entry, film / "shots" / f"{sid}.mp4", rebind_locks=True,
+    )
+    if decision["status"] != "PASS":
+        raise ValueError(f"{sid}: placement repair needs a passing H3 review to preserve acceptance")
+    if all(entry.get(key) == value for key, value in inputs.items()):
+        return
+    review_id = uuid4().hex
+    raw = save_raw(film, sid, review_id, "beat", response, entry["provider"], inputs)
+    shutil.copyfile(_sheet_path(film, sid, entry["review_id"], "beat"), _sheet_path(film, sid, review_id, "beat"))
+    record_shot_review(film, sid, {**inputs, **decision, "provider": entry["provider"], "review_id": review_id,
+                                  "raw": {"beat": raw}, "previous_review_id": entry["review_id"]})
+
+
+def checked_review(film: Path, row: dict, entry: dict, *, video: Path | None = None) -> tuple[str, list[str]]:
+    sid = row["id"]
     if "beat" in row:
         video = video if video is not None else film / "shots" / f"{sid}.mp4"
-        inputs = _beat_inputs(film, row, video, *_beat_refs(film, sid), legacy=legacy)
-        inputs["beat_sheet_sha256"] = file_sha256(_sheet_path(film, sid, review_id, "beat"))
-        if any(entry.get(key) != value for key, value in inputs.items()):
-            raise ValueError("beat review inputs changed")
-        response = read_raw(film, entry["raw"].get("beat"), sid, review_id, "beat", provider, inputs)
-        result = beat_decision(response, inputs, legacy=legacy)
-        if any(entry.get(key) != value for key, value in result.items()):
-            raise ValueError("beat verdict or issues differ from raw response or current policy")
+        _, _, result = _checked_beat_response(film, row, entry, video)
         return result["status"], result["issues"]
+    review_id = _checked_review_id(entry)
+    provider = entry["provider"]
+    legacy = review_policy.legacy_visual_review(entry)
     inputs = _review_inputs(film, row, video=video, legacy=legacy)[0]
     if inputs["shot_sha256"] != entry.get("shot_sha256"):
         raise ValueError("shot_sha256 mismatch; video changed since review")

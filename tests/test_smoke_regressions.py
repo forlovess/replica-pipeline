@@ -463,11 +463,11 @@ class SmokeRegressionTests(unittest.TestCase):
                           review_prompt)
             self.assertEqual(evidence["attempts"][1]["minor_issues"][0]["check"], "cadence")
 
-    def script_vo_retry_fixture(self, film):
+    def script_vo_retry_fixture(self, film, lines=("你看这款粉格包", "喜欢的拍一个", "走线也挺细",
+                                                   "里面还有分区", "花边也挺好看", "喜欢就下单")):
         source = film / "source.mp4"
         source.write_bytes(b"source")
-        lines = ("你看这款粉格包", "喜欢的拍一个", "走线也挺细", "里面还有分区", "花边也挺好看", "喜欢就下单")
-        write_json(film / "qa/source.json", {"path": str(source), "duration": 18, "beat_sheet_required": True})
+        write_json(film / "qa/source.json", {"path": str(source), "duration": 3 * len(lines), "beat_sheet_required": True})
         write_json(film / "qa/source-asr.json", {"text": "，".join(lines)})
         write_json(film / "qa/BRIEF-RULES.json", {"allowed_claims": ["粉格"]})
         rows, shots = [], []
@@ -587,6 +587,71 @@ class SmokeRegressionTests(unittest.TestCase):
                 write_json(run_path, {"attempts": [latest]})
                 write_json(pipeline.film_pipeline(film), {"vo_pronunciation_repair": {"seed": 10000}})
                 self.assertTrue(first_retry_feedback().startswith(". "))
+
+    def test_vo_resume_recovers_targeted_h3_repair_from_passing_draft(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            source, base, draft, passed = self.script_vo_retry_fixture(film, ("看看包的正面", "喜欢的拍一个"))
+            opener, close = draft["shots"]
+            pronunciation = {"id": "S01", "prior_line": opener["spoken"], "repeated_misread": ["面"]}
+            state = {**pipeline.blank_state("test"), "closeness": "other", "vo_pronunciation_repair": {
+                "feedback": [pronunciation], "base_seed": 83, "seed": 10056,
+            }}
+            pipeline.save(film, state)
+
+            def reword(row, line):
+                return {**row, "spoken": line + "。", "hook": line if row["hook"] else "",
+                        "clause_mapping": [{**row["clause_mapping"][0], "remake_clause": line}]}
+
+            drifted = {**draft, "shots": [reword(opener, "看看包的花纹"), reword(close, "有空就来看看")]}
+            fragment = {**draft, "shots": [reword(opener, "来瞧瞧包的正面"), close]}
+            corrected = {**draft, "shots": [reword(opener, "看看包的样子"), close]}
+            changed_role = {**corrected, "shots": [corrected["shots"][0], {**close, "role": "GUEST"}]}
+            detail = {"check": "structure", "severity": "minor", "evidence": "S02 丢失购买招呼",
+                      "fix": "重写 S02 的结尾。"}
+
+            def adaptation(label, response):
+                raw = vlm_review.save_raw(film, "FILM", label, "vo-adapt", response, "codex:test", {})
+                return {"provider": "codex:test", "raw": raw}
+
+            run_path = film / automation.VO_RUN
+            write_json(run_path, {"attempts": [
+                {"status": "pass", "adaptation": adaptation("passing-vo", draft)},
+                {"status": "pass", "adaptation": adaptation("other-shots", {**draft, "shots": [opener]})},
+                {"status": "fail", "adaptation": adaptation("drifted-vo", drifted), "review": {},
+                 "blocking_issues": [{"check": "beat_structure", "evidence": "structure_match=false",
+                                      "fix": "修复节奏。", "severity": "blocking"}], "minor_issues": [detail]},
+            ]})
+
+            prompts = []
+            responses = iter((changed_role, fragment, corrected))
+
+            def model(images, prompt, schema, *, kind, **kwargs):
+                if kind == "vo-review":
+                    return passed, "codex:test"
+                prompts.append(prompt)
+                return next(responses), "codex:test"
+
+            with patch.object(automation.beats, "film_plan_base", return_value=base), \
+                    patch.object(automation, "extract_review_frame", return_value=source), \
+                    patch.object(automation, "invoke_vlm", side_effect=model):
+                evidence = automation.vo_adapt(film)
+
+            for prompt in prompts:
+                payload = prompt.split("Fix these issues from the previous attempt: ", 1)[1]
+                feedback, _ = json.JSONDecoder().raw_decode(payload)
+                self.assertEqual(feedback["previous_draft"], draft["shots"])
+                self.assertEqual(feedback["editable_shot_ids"], ["S01"])
+                self.assertEqual(feedback["locked_shot_ids"], ["S02"])
+                self.assertIn("Copy these protected response rows field for field", prompt)
+                self.assertNotIn(detail["fix"], prompt)
+
+            attempts = json.loads(run_path.read_text())["attempts"][3:]
+            self.assertEqual([record["status"] for record in attempts], ["fail", "fail", "pass"])
+            protected_failure, fragment_failure, _ = attempts
+            self.assertEqual(protected_failure["reason"], "Keep each protected VO row exactly as supplied")
+            self.assertIn("面", fragment_failure["reason"])
+            self.assertEqual(json.loads((film / evidence["raw"]["path"]).read_text())["response"], corrected)
 
     def test_vo_retry_keeps_unflagged_h3_rewrite_and_rejects_restored_prior_line(self):
         with TemporaryDirectory() as directory:
