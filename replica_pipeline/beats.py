@@ -54,30 +54,72 @@ BACKPACK_CARRY_DIRECTION = (
     "Never sling it on one shoulder in front of the body. When the action calls for raising or holding the bag, "
     "keep it in the hands without slinging it."
 )
+_BAG_PRODUCT = re.compile(r"双肩包|背包|包底|手提包|斜挎包|迷你包|"
+                          r"\b(?:backpacks?|rucksacks?|knapsacks?|handbags?|bags?|satchels?|purses?)\b", re.I)
+_SHOULDER_STRAPS = re.compile(r"肩带|\bshoulder straps?\b", re.I)
 _HAND_HELD_ACTION = re.compile(
     r"提包|手提|手持|举包|拎|开包|拉链|侧袋|前袋|挂件|桌面|"
     r"\b(?:lift(?:s|ed|ing)?|held|open(?:s|ed)?|unzip(?:s|ped|ping)?|pockets?|table)\b|"
     r"\bhold(?:s|ing)?\b(?! (?:the )?(?:camera|framing|shot|crop)\b)|"
     r"\bopening (?:(?:a|the|its) )?(?:bag|backpack)\b"
 )
-_WORN_ACTION = re.compile(
+_WORN_ACTION_PATTERN = (
     r"背上|背戴|双肩背(?!包)|试背|背负|背着|后背|上身效果|背在肩上|"
-    r"\b(?:try[- ]on|on (?:the|her|his|their) back(?! of\b)|"
+    r"\b(?:try[- ]on|on (?:the|her|his|their) back{back_exclusion}|"
     r"over (?:(?:both|the|her|his|their) )?shoulders)\b"
     r"|\b(?<!not )(?<!without )wear(?:s|ing)? (?:demo\b|display\b|"
-    r"(?:(?!and |while )[a-z-]+ ){0,4}(?:backpack|bag|both straps|it)\b)"
+    r"(?:(?!and |while )[a-z-]+ ){{0,4}}(?:backpack|bag|both straps|it)\b)"
     r"|\bwearing(?=\n|$)"
 )
+_WORN_ACTION = re.compile(_WORN_ACTION_PATTERN.format(
+    back_exclusion=r"(?![^\S\n]+(?:of|(?:rim|lining|wall|panel|side|face|surface|edge|pocket|zip(?:per)?|"
+                   r"flap|compartment|part|corner|stitching|seam|loop|strap|top|bottom|interior)s?)\b)",
+))
+_LEGACY_WORN_ACTION = re.compile(_WORN_ACTION_PATTERN.format(back_exclusion=r"(?! of\b)"))
 
 
-def carry_direction(row: dict) -> str:
+def product_is_backpack(*, film: Path | None = None, rules: dict | None = None, size: dict | None = None) -> bool:
+    def metadata(name: str) -> dict:
+        if film is None:
+            return {}
+        path = film / "qa" / f"{name}.json"
+        return read_strict_json(path) if path.is_file() else {}
+
+    kit = metadata("PRODUCT-KIT") if rules is None or size is None else {}
+    if rules is None:
+        rules = {**kit.get("rules", {}), **metadata("BRIEF-RULES")}
+    if size is None:
+        size = {**kit.get("size", {}), **metadata("SIZE-LOCK")}
+    name = " ".join(str(rules.get(key) or "") for key in ("product_name", "product_category", "category")).strip()
+    fit = " ".join(str(size.get(key) or "") for key in ("phrase", "worn_rule", "user_spec_text"))
+    claims = " ".join(claim for claim in rules.get("allowed_claims") or [] if isinstance(claim, str))
+    if _BAG_PRODUCT.search(f"{name} {fit}") or (not name and _BAG_PRODUCT.search(claims)):
+        return True
+    # Shoulder straps alone can also describe apparel. Use this hint for unnamed legacy kits.
+    return not name and bool(_SHOULDER_STRAPS.search(f"{fit} {claims}"))
+
+
+def carry_direction(row: dict, *, film: Path | None = None, is_backpack: bool | None = None,
+                    legacy_back_noun: bool = False) -> str:
+    if is_backpack is None:
+        is_backpack = film is None or product_is_backpack(film=film)
     beat = row.get("beat") or {}
     fields = (beat.get("action_category"), beat.get("subject"), beat.get("copy_visual_sync"),
               beat.get("opening_composition"), row.get("job"))
     visual = "\n".join(field for field in fields if isinstance(field, str)).casefold()
     hand_held = _HAND_HELD_ACTION.search(visual)
     # 上身 alone can refer to where a held bag is displayed, as in 提包到上身旁.
-    if _WORN_ACTION.search(visual) or ("上身" in visual and not hand_held):
+    worn_action = _LEGACY_WORN_ACTION if legacy_back_noun else _WORN_ACTION
+    worn = worn_action.search(visual) or ("上身" in visual and not hand_held)
+    if not is_backpack:
+        if worn:
+            return "Wear or position the target product cleanly as specified, keeping its front details and fit visible."
+        if hand_held:
+            return ("Keep the target product held or resting naturally as directed with its key front details "
+                    "visible through the end of the shot.")
+        return ("Present, wear, or handle the target product naturally as directed, keeping its silhouette "
+                "and key features clearly visible.")
+    if worn:
         return ("Place both straps over the shoulders and wear the backpack on the back cleanly above the waist. "
                 "Never sling it on one shoulder in front of the body.")
     if hand_held:
@@ -338,13 +380,17 @@ def film_plan_base(film: Path) -> dict:
 
 
 def review_context(row: dict) -> dict:
-    return {"beat": row["beat"], "closeness": row["closeness"], "strict_hook": strict_hook(row)}
+    context = {"beat": row["beat"], "closeness": row["closeness"], "strict_hook": strict_hook(row)}
+    if "visible_outcome_repair" in row:
+        context["visible_outcome_repair"] = row["visible_outcome_repair"]
+    return context
 
 
-def visual_directions(row: dict) -> str:
+def visual_directions(row: dict, *, source_intent_context: bool = False) -> str:
     beat = row["beat"]
+    intent_label = "Source beat intent for context" if source_intent_context else "Show this visual result"
     directions = (f"Shot size: {beat['shot_size']}. Subject: {beat['subject']}. "
-                  f"Show this visual result: {beat['intent']}. Action category: {beat['action_category']}.")
+                  f"{intent_label}: {beat['intent']}. Action category: {beat['action_category']}.")
     if visual_hook_required(beat):
         directions += f" Opening visual hook type: {beat['visual_hook_type']}."
     if strict_hook(row):

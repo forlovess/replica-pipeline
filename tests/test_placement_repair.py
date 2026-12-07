@@ -14,6 +14,59 @@ QUOTED_RESPONSE = {
            "below the rim. The long-handled brush stays in its opening position on the light wood table.",
     "adaptation_reason": "镜头只有 1 秒，来不及完成第二次放入动作，长柄刷留在开场时桌面上的原位。",
 }
+S21_JOB = ("In the close-up at the wooden table, slide the dark pouch into the remaining gap in the open "
+           "main compartment until it settles below the rim beside the pale fabric.")
+S21_REPAIRED = {
+    "job": "Keep the same close-up at the wooden table. The dark pouch stays in its opening position in the "
+           "presenter's hand beside the open bag, with the pale fabric visible inside the main compartment.",
+    "adaptation_reason": "镜头只有 0.4 秒，来不及完成放入动作，深色小袋留在开场时手中的原位。",
+}
+S21_SAVED_RESPONSE = {
+    "job": "Close-up in the naturally window-lit, light-gray studio. The pink backpack stands open on the light "
+           "wood table, with pale fabric visible inside. The presenter steadies the backpack with one hand and "
+           "holds the small dark fabric pouch at the same angle over the opening, above the front rim, throughout "
+           "the shot.",
+    "adaptation_reason": "镜头只有 0.4 秒，来不及完成放入动作，因此深色布袋全程由出镜者握住，保持在包口前沿上方的起始位置。",
+}
+S21_ISSUES = (
+    "The dark pouch moves partway into the main compartment. In the last sampled frame it still protrudes above "
+    "the front rim and remains in the presenter's grasp.",
+    "The dark pouch moves into the open main compartment, but in the last frame the presenter is still gripping "
+    "it and part of it remains above the front rim.",
+    "The presenter lowers the dark pouch toward the open main compartment. In the last frame, she still grips "
+    "it and much of the pouch remains above the rim. The sequence ends before it settles beside the pale fabric.",
+    "The pouch moves partway into the open main compartment beside the pale fabric. In the final sampled frame, "
+    "the presenter still grips it and part of it remains above the opening.",
+)
+S28_ISSUES = (
+    "The black bundle visibly passes partway through the bag opening and is raised above it again by the last "
+    "frame. No long-handled item appears, so the sequence never shows a second item sliding in beside the "
+    "bundle and settling below the rim.",
+    "In the final frame at 1.092 s, the brush reaches the opening while its pink handle still projects above "
+    "the rim. No frame shows it settling below the rim beside the bundle.",
+    "The black bundle goes through the bag opening, but the final frame shows only a narrow pink strip "
+    "matching the bag trim. No identifiable long-handled item is shown settling below the rim., The sequence "
+    "shows one identifiable item being loaded. The final hand motion does not visibly load a second kind of item.",
+    "The black bundle reaches partly through the opening and is above the rim again in the final frame. "
+    "No long-handled brush appears or settles below the rim.",
+)
+S27_RESPONSE = {
+    "job": "Close-up in a light-gray studio lit by natural window light. The open pink backpack fills "
+           "the lower part of the frame on the light wood table, with both bottle caps visible inside. "
+           "The presenter steadies the rim with one hand and holds the folded cream umbrella in its "
+           "opening position throughout the shot. The handle stays at the upper right, the umbrella "
+           "angles down toward the right side of the bag opening, and the wrist loop hangs beside the "
+           "handle. She says “包口。”",
+    "adaptation_reason": "镜头太短，来不及放入折叠伞，因此折叠伞全程保持在开场位置。",
+}
+SHORT_INTENT_ISSUES = (
+    "There is no clearly discernible swing in the white lace.",
+    "The frames do not clearly show the brief swing beneath the front pocket.",
+)
+SHORT_INTENT_RESPONSE = {
+    "job": "In the same close-up at the wooden table, turn the bag slightly until its front faces the camera.",
+    "adaptation_reason": "镜头只有 0.767 秒，细微摆动难以辨认，因此简化为转正包身以展示正面。",
+}
 
 
 class PlacementRepairTests(unittest.TestCase):
@@ -43,23 +96,25 @@ class PlacementRepairTests(unittest.TestCase):
         (self.film / "qa/VO-REMAKE.md").write_text(f"S01: 看这个包。\nS08: {SPOKEN}\n")
         self.make_plan(1)
 
-    def make_plan(self, duration):
+    def make_plan(self, duration, *, target="S08", spoken=SPOKEN, job=None, beat=None):
         details = {"shot_size": "close_up", "kind": "content", "presenter_visible": True,
                    "product_visible": True, "visual_hook_type": "", "subject": "主仓"}
         self.base = {"source_basis": "beat sheet", "closeness": "other", "shots": [
             {"id": "S01", "sec": 3, "t0": 0, "t1": 3, "closeness": "other",
              "beat": {**details, "t0": 0, "t1": 3, "intent": "展示主仓", "action_category": "展示"}},
-            {"id": "S08", "sec": duration, "t0": 3, "t1": 3 + duration, "closeness": "other",
+            {"id": target, "sec": duration, "t0": 3, "t1": 3 + duration, "closeness": "other",
              "beat": {**details, "t0": 3, "t1": 3 + duration, "action_category": "混合装载",
-                      "intent": "让观众看见同一主仓可继续容纳软物与长柄装备"}},
+                      "intent": "让观众看见同一主仓可继续容纳软物与长柄装备", **(beat or {})}},
         ]}
         vlm_review.write_json(self.film / beats.SHEET, {"beats": [r["beat"] for r in self.base["shots"]]})
         self.original = copy.deepcopy(self.base)
-        for row, spoken, job in zip(self.original["shots"], ("看这个包。", SPOKEN), (
+        for row, line, directions in zip(self.original["shots"], ("看这个包。", spoken), (
             "Show the open bag at the wooden table.",
-            "In close-up at the wooden table, slip the cloth into the bag, then with a quick cut slide in the brush.",
+            job or "In close-up at the wooden table, slip the cloth into the bag, then with a quick cut slide in the brush.",
         )):
-            row.update(spoken=spoken, job=job, adaptation_reason="", generation_mode=beats.SCRIPT_STILL_MODE)
+            row.update(spoken=line, job=directions, adaptation_reason="", generation_mode=beats.SCRIPT_STILL_MODE)
+            if not line:
+                row["silent"] = True
         inputs = automation._beat_job_inputs(self.film, self.original["shots"])
         inputs["image_sha256"] = [vlm_review.file_sha256(self.film / "product.jpg")]
         jobs = [{k: row[k] for k in ("id", "job", "adaptation_reason")} for row in self.original["shots"]]
@@ -72,6 +127,432 @@ class PlacementRepairTests(unittest.TestCase):
 
     def repair(self):
         return automation._prepare_placement_repair(self.film, self.state, self.failure, provider="codex")
+
+    def make_s21(self, duration=0.4):
+        self.make_plan(duration, target="S21", spoken="", job=S21_JOB)
+        (self.film / "qa/VO-REMAKE.md").write_text("S01: 看这个包。\n")
+        self.attempts = [{"task_id": f"h3-{n}", "candidate": f"take-{n}.mp4", "seed": 83 + 1000 * n,
+                          "failure_categories": ["beat_intent"], "issues": [issue]}
+                         for n, issue in enumerate(S21_ISSUES)]
+        self.failure.update(shot="S21", attempts=self.attempts)
+
+    def make_short_intent(self, duration=0.767):
+        spoken = "看正面。"
+        self.make_plan(duration, target="S33", spoken=spoken,
+                       job="In close-up at the wooden table, turn the bag front toward the camera, leaving a brief "
+                           "swing in the white lace beneath the front pocket.",
+                       beat={"intent": "展示包的正面", "action_category": "展示", "subject": "正面"})
+        (self.film / "qa/VO-REMAKE.md").write_text(f"S01: 看这个包。\nS33: {spoken}\n")
+        self.attempts = [{"task_id": f"h3-{n}", "failure_categories": ["beat_intent"],
+                          "issues": [issue]} for n, issue in enumerate(SHORT_INTENT_ISSUES)]
+        self.failure.update(shot="S33", attempts=self.attempts)
+
+    def test_short_intent_repair_rewrites_job_and_replays_bound_receipt(self):
+        self.make_short_intent()
+        with patch.object(beats, "film_plan_base", return_value=self.base), \
+                patch.object(automation, "invoke_vlm", return_value=(SHORT_INTENT_RESPONSE, "codex:test")) as model:
+            self.assertTrue(self.repair())
+            self.assertEqual(automation._short_intent_repair_issues(self.attempts), list(SHORT_INTENT_ISSUES))
+            plan = self.read_plan()
+            automation.validate_beat_jobs(self.film, plan)
+            evidence = plan["shots"][1]["placement_repair"]
+            self.assertIs(evidence["simplify_short_intent"], True)
+            self.assertNotIn("keep_opening_position", evidence)
+            raw = self.film / evidence["raw"]["path"]
+            self.assertIs(automation.read_strict_json(raw)["inputs"]["simplify_short_intent"], True)
+            expected = copy.deepcopy(self.original)
+            expected["shots"][1].update(SHORT_INTENT_RESPONSE, placement_repair=evidence)
+            self.assertEqual(plan, expected)
+            prompt = model.call_args.args[1]
+            self.assertIn("0.767s", prompt)
+            self.assertIn("Keep the same opening setup, shot size, setting and dialogue", prompt)
+            for issue in SHORT_INTENT_ISSUES:
+                self.assertIn(issue, prompt)
+
+            for edits in ({"simplify_short_intent": False}, {"keep_opening_position": True}):
+                with self.subTest(edits=edits):
+                    tampered = copy.deepcopy(plan)
+                    tampered["shots"][1]["placement_repair"].update(edits)
+                    with self.assertRaisesRegex(ValueError, "stale placement repair evidence"):
+                        automation.validate_beat_jobs(self.film, tampered)
+
+            # Simulate a restart after the raw review was saved and before the plan update.
+            vlm_review.write_json(self.plan_path, self.original)
+            self.state["stages"]["5_h3"]["status"] = "fail"
+            self.failure["attempts"] = []
+            doc = automation.read_strict_json(raw)
+            del doc["inputs"]["simplify_short_intent"]
+            vlm_review.write_json(raw, doc)
+            self.assertFalse(self.repair())
+            doc["inputs"]["simplify_short_intent"] = True
+            vlm_review.write_json(raw, doc)
+            self.assertTrue(self.repair())
+            self.assertEqual(self.read_plan(), expected)
+            automation.validate_beat_jobs(self.film, self.read_plan())
+            model.assert_called_once()
+
+    def test_short_intent_repair_requires_two_distinct_tasks_with_observability_failures(self):
+        self.make_short_intent()
+        first, second = self.attempts
+        with patch.object(automation, "invoke_vlm") as model:
+            for attempts in ([first], [first, {**second, "task_id": first["task_id"]}],
+                             [first, {**second, "issues": ["The expected action is missing."]}],
+                             [first, {**second, "failure_categories": ["beat_intent", "beat_action"]}]):
+                with self.subTest(attempts=attempts):
+                    self.failure["attempts"] = attempts
+                    self.assertFalse(self.repair())
+                    self.assertEqual(automation._short_intent_repair_issues(attempts), [])
+            self.make_short_intent(duration=2)
+            self.assertFalse(self.repair())
+            model.assert_not_called()
+        self.assertEqual(self.read_plan(), self.original)
+
+    def test_short_intent_job_rejects_non_english_directions_cuts_and_invalid_reasons(self):
+        for edits in ({"job": "把包转正。"}, {"job": "Turn the bag. Cut to a close-up."},
+                      {"job": "Turn the bag <now>."}, {"adaptation_reason": "Too short."},
+                      {"adaptation_reason": "很好看。"}, {"adaptation_reason": ""}):
+            with self.subTest(edits=edits):
+                with self.assertRaises(ValueError):
+                    automation._placement_job({**SHORT_INTENT_RESPONSE, **edits}, simplify_short_intent=True)
+
+    def test_short_intent_repair_rejects_unchanged_job(self):
+        self.make_short_intent()
+        response = {**SHORT_INTENT_RESPONSE, "job": self.original["shots"][1]["job"]}
+        with patch.object(beats, "film_plan_base", return_value=self.base), \
+                patch.object(automation, "invoke_vlm", return_value=(response, "codex:test")):
+            with self.assertRaisesRegex(ValueError, "must change the job"):
+                self.repair()
+        self.assertEqual(self.read_plan(), self.original)
+
+    def run_s21_autorun(self, response):
+        real_validate = pipeline._validate_stage
+
+        def validate(film, stage, **kwargs):
+            return real_validate(film, stage, **kwargs) if stage == "3_beat_plan" else []
+
+        def redraw(film, **_kwargs):
+            row = self.read_plan()["shots"][1]
+            self.assertEqual(row["job"], response["job"])
+            self.assertEqual(row["adaptation_reason"], response["adaptation_reason"])
+            self.assertEqual(pipeline.load(film)["stages"]["5_h3"]["status"], "pending")
+            return {"total_attempts": {"S01": 0, "S21": 1}}
+
+        with patch.object(beats, "film_plan_base", return_value=self.base), \
+                patch.object(pipeline, "_validate_stage", side_effect=validate), \
+                patch.object(automation, "make_stills", side_effect=redraw) as stills, \
+                patch.object(automation, "lint_film_prompts", return_value={"ok": True}), \
+                patch.object(automation, "generate", side_effect=[self.failure, {"ok": True, "complete": True}]) as h3, \
+                patch.object(automation, "generation_attempt_counts", return_value={}), \
+                patch.object(automation, "invoke_vlm", return_value=(response, "codex:test")) as model:
+            self.assertEqual(real_validate(self.film, "3_beat_plan", record=True,
+                                           state=self.state["stages"]["3_beat_plan"]), [])
+            pipeline.save(self.film, self.state)
+            result = automation.autorun(self.film, resume_after=4)
+        return result, stills, h3, model
+
+    def test_autorun_keeps_s21_pouch_in_its_opening_position(self):
+        self.make_s21()
+        task = self.film / "tasks/S21.task.json"
+        vlm_review.write_json(task, {"task_id": "h3-3", "acceptance": "FAIL", "state": "DOWNLOADED"})
+        video = self.film / "shots/S21.mp4"
+        video.parent.mkdir()
+        video.write_bytes(b"failed S21 take")
+
+        result, stills, h3, model = self.run_s21_autorun(S21_REPAIRED)
+
+        self.assertEqual(result["verdict"], "PASS", result)
+        model.assert_called_once()
+        prompt = model.call_args.args[1]
+        instructions = prompt.split("\n", 1)[0]
+        self.assertIn("Repair only this shot", instructions)
+        self.assertIn("Keep the same opening setup, shot size, setting and dialogue", instructions)
+        self.assertIn("keep it in its opening position", instructions)
+        self.assertIn("Drop any cut or unshown later item from the original job, and keep each shown object "
+                      "in its opening position throughout the shot.", instructions)
+        self.assertNotIn("two distinct objects", instructions)
+        self.assertNotIn(self.original["shots"][0]["job"], prompt)
+        for issue in S21_ISSUES:
+            self.assertIn(issue, prompt)
+        stills.assert_called_once()
+        self.assertEqual(h3.call_count, 2)
+        plan = self.read_plan()
+        evidence = plan["shots"][1]["placement_repair"]
+        expected = copy.deepcopy(self.original)
+        expected["shots"][1].update(S21_REPAIRED, placement_repair=evidence)
+        self.assertEqual(plan, expected)
+        still_rule = vlm_review.still_substitution_prompt(plan["shots"][1])
+        self.assertIn("Judge beat_intent and beat_action against the repaired job", still_rule)
+        self.assertNotIn("The placement may occur", still_rule)
+        self.assertEqual(automation.read_strict_json(self.film / "tasks/S01.task.json"), {"acceptance": "PASS"})
+        self.assertFalse(task.exists())
+        self.assertFalse(video.exists())
+        archive = h3_submit.load_candidates(self.film)["shots"]["S21"]["items"][0]
+        self.assertEqual((self.film / archive["video"]).read_bytes(), b"failed S21 take")
+        self.assertEqual(automation.read_strict_json(self.film / archive["task"])["acceptance"], "FAIL")
+
+    def test_s21_repaired_job_remains_subject_to_both_visual_review_checks(self):
+        self.make_s21()
+        self.save_repair_receipt("valid", S21_REPAIRED)
+        with patch.object(beats, "film_plan_base", return_value=self.base):
+            self.assertTrue(self.repair())
+        row = self.read_plan()["shots"][1]
+        video = self.film / "new-take.mp4"
+        video.write_bytes(b"new S21 take")
+        bad_review = {**self.review_response(), "beat_intent_shown": False, "action_category_present": False}
+        with patch.object(shot_review, "ffprobe_duration", return_value=0.4), \
+                patch.object(shot_review, "_beat_refs", return_value=([], {})), \
+                patch.object(shot_review, "extract_review_frame"), \
+                patch.object(shot_review, "build_review_sheet", side_effect=self.review_sheet), \
+                patch.object(shot_review, "invoke_vlm", return_value=(bad_review, "codex:test")) as model:
+            reviewed = shot_review._review_beat(self.film, row, video, "codex", record=False)
+        self.assertEqual(reviewed["status"], "FAIL")
+        self.assertTrue({"beat_intent", "beat_action"}.issubset(reviewed["failure_categories"]))
+        prompt = model.call_args.args[1]
+        self.assertIn(S21_REPAIRED["job"], prompt)
+        self.assertIn("Judge beat_intent and beat_action against the repaired job", prompt)
+        self.assertNotIn(S21_JOB, prompt)
+
+    def test_autorun_rejects_a_short_placement_repair_that_still_inserts_the_pouch(self):
+        self.make_s21()
+        before = self.plan_path.read_bytes()
+        response = {**S21_REPAIRED, "job": S21_REPAIRED["job"] + " Then slide the pouch into the bag."}
+
+        result, stills, h3, model = self.run_s21_autorun(response)
+
+        self.assertEqual(result["verdict"], "FAIL", result)
+        self.assertEqual(result["failure_stage"], "5_h3")
+        self.assertIn("opening position", result["repair_error"])
+        self.assertEqual(self.plan_path.read_bytes(), before)
+        self.assertFalse((self.film / "prompts/S21.txt").exists())
+        model.assert_called_once()
+        stills.assert_not_called()
+        h3.assert_called_once()
+
+    def test_short_placement_requires_two_distinct_tasks_with_matching_review_evidence(self):
+        self.make_s21()
+        review_without_evidence = {**self.attempts[1], "issues": ["The expected action is missing."]}
+        wrong_category = {**self.attempts[1], "failure_categories": ["product_identity"]}
+        duplicate_task = {**self.attempts[1], "task_id": self.attempts[0]["task_id"]}
+        with patch.object(automation, "invoke_vlm") as model:
+            for attempts in (self.attempts[:1], [self.attempts[0], duplicate_task],
+                             [self.attempts[0], review_without_evidence], [self.attempts[0], wrong_category]):
+                with self.subTest(attempts=attempts):
+                    self.failure["attempts"] = attempts
+                    self.assertFalse(self.repair())
+            self.make_s21(duration=2)
+            self.assertFalse(self.repair())
+            model.assert_not_called()
+        self.assertEqual(self.read_plan(), self.original)
+
+    def test_s28_reviews_report_unfinished_placement_in_all_four_attempts(self):
+        categories = ("beat_intent", "beat_intent", "beat_action", "beat_intent")
+        attempts = [{"task_id": f"h3-{n}", "failure_categories": [category], "issues": [issue]}
+                    for n, (issue, category) in enumerate(zip(S28_ISSUES, categories))]
+
+        self.assertEqual(automation._placement_repair_issues(attempts), (list(S28_ISSUES), True))
+
+    def test_unfinished_placement_matches_final_frame_and_missing_second_item_wording(self):
+        for issue in ("The brush is above the bag opening by the final sampled frame.",
+                      "The final hand motion does not visibly load a second kind of item."):
+            with self.subTest(issue=issue):
+                self.assertRegex(issue, automation.UNFINISHED_PLACEMENT)
+
+    def test_generic_missing_action_reviews_do_not_trigger_placement_repair(self):
+        issue = "The expected action is missing."
+        attempts = [{"task_id": f"h3-{n}", "failure_categories": ["beat_action"], "issues": [issue]}
+                    for n in range(2)]
+
+        self.assertNotRegex(issue, automation.UNFINISHED_PLACEMENT)
+        self.assertEqual(automation._placement_repair_issues(attempts), ([], False))
+
+    def test_short_placement_rejects_a_below_rim_result_even_in_a_saved_receipt(self):
+        self.make_s21()
+        response = {**S21_REPAIRED, "job": S21_REPAIRED["job"] + " The pouch ends up below the front rim."}
+        self.save_repair_receipt("invalid", response)
+        with patch.object(automation, "invoke_vlm") as model:
+            self.assertFalse(self.repair())
+            model.assert_not_called()
+        self.assertEqual(self.read_plan(), self.original)
+
+    def test_short_placement_replays_a_valid_receipt_with_mixed_review_categories(self):
+        self.make_s21()
+        self.attempts[:] = [
+            {**self.attempts[0], "issues": ["In the last frame the presenter is still holding the dark pouch."]},
+            {**self.attempts[1], "failure_categories": ["beat_action"],
+             "issues": ["The clip ends before the dark pouch comes to rest beside the fabric."]},
+        ]
+        self.save_repair_receipt("valid", S21_REPAIRED)
+        with patch.object(beats, "film_plan_base", return_value=self.base), \
+                patch.object(automation, "invoke_vlm") as model:
+            self.assertTrue(self.repair())
+            automation.validate_beat_jobs(self.film, self.read_plan())
+            model.assert_not_called()
+
+    def test_autorun_replays_s21_saved_above_rim_job_without_asking_again(self):
+        self.make_s21()
+        evidence = self.save_repair_receipt("acdfc6b683e6", S21_SAVED_RESPONSE)
+
+        result, stills, h3, model = self.run_s21_autorun(S21_SAVED_RESPONSE)
+
+        self.assertEqual(result["verdict"], "PASS", result)
+        model.assert_not_called()
+        stills.assert_called_once()
+        self.assertEqual(h3.call_count, 2)
+        self.assertEqual(self.read_plan()["shots"][1]["placement_repair"],
+                         {**evidence, "keep_opening_position": True})
+        self.assertEqual(pipeline.load(self.film)["placement_repair_attempted"], ["S21"])
+
+    def test_autorun_rejects_s21_saved_job_for_a_different_exhausted_prompt(self):
+        self.make_s21()
+        self.save_repair_receipt("stale", S21_SAVED_RESPONSE, prompt_sha256="b" * 64)
+
+        result, stills, h3, model = self.run_s21_autorun(S21_SAVED_RESPONSE)
+
+        self.assertEqual(result["verdict"], "FAIL", result)
+        self.assertEqual(result["failure_stage"], "5_h3")
+        self.assertEqual(self.read_plan(), self.original)
+        self.assertFalse((self.film / "prompts/S21.txt").exists())
+        model.assert_not_called()
+        stills.assert_not_called()
+        h3.assert_called_once()
+
+    def test_short_placement_accepts_holding_or_staying_above_the_opening(self):
+        for job in (S21_SAVED_RESPONSE["job"], "The pouch is held over the bag opening.",
+                    "The pouch remains above the front rim.",
+                    "The pouch is above the rim for the entire shot.",
+                    "Throughout the shot, the pouch is above the bag opening."):
+            with self.subTest(job=job):
+                response = {**S21_SAVED_RESPONSE, "job": job}
+                self.assertEqual(automation._placement_job(response, keep_opening_position=True), response)
+
+    def test_short_placement_accepts_s27_job_with_bottle_caps_visible_inside(self):
+        self.assertEqual(automation._placement_job(S27_RESPONSE, "包口。", keep_opening_position=True), S27_RESPONSE)
+
+    def test_short_placement_accepts_s28_job_above_the_open_backpack(self):
+        response = {
+            "job": "Close-up at the light wood table in the naturally window-lit light-gray studio. "
+                   "The presenter says “还想看哪儿？” while holding the soft black bundle in the upper-left "
+                   "foreground, directly above the open pink checked backpack, with its lower edge at the rim. "
+                   "She keeps the bundle at that same height and angle throughout the shot, with her other hand "
+                   "holding the bag mouth open. The backpack stays upright in the same spot on the table.",
+            "adaptation_reason": "镜头太短，来不及放入布包，因此全程保持开场时的高度和角度。",
+        }
+        self.assertEqual(automation._placement_job(response, "还想看哪儿？", keep_opening_position=True), response)
+
+    def test_short_placement_accepts_keeping_the_same_height_or_pose(self):
+        for job in ("She keeps the bundle at that same height and angle throughout the shot.",
+                    "The bundle stays in that same pose throughout the shot."):
+            with self.subTest(job=job):
+                response = {**S21_SAVED_RESPONSE, "job": job}
+                self.assertEqual(automation._placement_job(response, keep_opening_position=True), response)
+
+    def test_short_placement_accepts_holding_the_object_above_an_open_container(self):
+        for job in ("The pouch is held over the open box.",
+                    "The bundle remains directly above the open small pink checked travel storage backpack."):
+            with self.subTest(job=job):
+                response = {**S21_SAVED_RESPONSE, "job": job}
+                self.assertEqual(automation._placement_job(response, keep_opening_position=True), response)
+
+    def test_short_placement_accepts_stationary_descriptions_near_inside(self):
+        for detail in (
+            "The lower of the two bottle caps sits inside the bag.",
+            "The bag fills the frame's lower half, with both bottle caps inside.",
+            "The umbrella stays in place above the rim, with both bottle caps visible inside.",
+            "The umbrella stays in place above the rim, with both bottle caps inside.",
+            "She moves her free hand along the rim, with both bottle caps visible inside.",
+        ):
+            with self.subTest(detail=detail):
+                response = {**S27_RESPONSE, "job": f"The umbrella stays in its opening position. {detail}"}
+                self.assertEqual(automation._placement_job(response, keep_opening_position=True), response)
+
+    def test_short_placement_above_the_opening_still_rejects_insertion_or_below_rim(self):
+        for ending in ("The pouch slips into the compartment.", "It ends up below the rim.",
+                       "It enters the compartment.", "It rests beneath the rim.", "It comes to rest inside.",
+                       "The pouch slides in.", "The pouch slips through the opening.",
+                       "Place the pouch in the opening.", "It rests below the backpack’s front rim."):
+            with self.subTest(ending=ending), self.assertRaisesRegex(ValueError, "opening position"):
+                response = {**S21_SAVED_RESPONSE, "job": f"{S21_SAVED_RESPONSE['job']} {ending}"}
+                automation._placement_job(response, keep_opening_position=True)
+
+    def test_short_placement_rejects_completion_with_bottle_caps_visible_inside(self):
+        for action in (
+            "She lowers the umbrella inside",
+            "It slides into the opening",
+            "She places it inside the pocket",
+            "She tucks it below the rim",
+            "It is fully inside",
+            "She inserts the umbrella",
+            "It enters the bag",
+        ):
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "without inserting it"):
+                response = {**S27_RESPONSE, "job": "The umbrella starts in its opening position. "
+                            f"{action}, with both bottle caps visible inside."}
+                automation._placement_job(response, keep_opening_position=True)
+
+    def test_short_placement_requires_a_job_that_keeps_the_object_in_position(self):
+        with self.assertRaisesRegex(ValueError, "plain English job"):
+            automation._placement_job({**S21_SAVED_RESPONSE, "job": ""}, keep_opening_position=True)
+        for job in ("Show the open backpack on the table.", "The pouch is above the rim.",
+                    "The presenter holds the backpack. The pouch is above the rim.",
+                    "The pouch is above the open pink checked backpack.",
+                    "The presenter holds the backpack. The pouch is above the open pink checked backpack.",
+                    "The pouch remains above the closed backpack."):
+            with self.subTest(job=job), self.assertRaisesRegex(ValueError, "opening position"):
+                automation._placement_job({**S21_SAVED_RESPONSE, "job": job}, keep_opening_position=True)
+
+    def test_short_placement_above_the_opening_requires_a_chinese_duration_reason(self):
+        response = {**S21_SAVED_RESPONSE, "adaptation_reason": "深色布袋由出镜者握住。"}
+        with self.assertRaisesRegex(ValueError, "shot is too short"):
+            automation._placement_job(response, keep_opening_position=True)
+
+    def test_short_placement_validation_allows_fabric_already_inside_but_rejects_entry(self):
+        response = {**S21_REPAIRED, "job": "In close-up at the wooden table, for the rest of the shot the dark "
+                    "pouch stays where it starts beside the open bag, with pale fabric inside the bag."}
+        self.assertEqual(automation._placement_job(response, keep_opening_position=True), response)
+        for ending in ("The dark pouch enters the main compartment.", "The dark pouch rests beneath the front rim.",
+                       "Guide the dark pouch into the bag."):
+            with self.subTest(ending=ending), self.assertRaisesRegex(ValueError, "opening position"):
+                automation._placement_job({**response, "job": f"{response['job']} {ending}"},
+                                          keep_opening_position=True)
+
+    def test_exhausted_tasks_are_reported_and_old_takes_are_skipped_after_s21_repair(self):
+        self.make_s21()
+        row = self.original["shots"][1]
+        video = self.film / "shots/S21.mp4"
+        video.parent.mkdir()
+        still = self.film / "first-frames/h3/S21-first.jpg"
+        still.parent.mkdir(parents=True)
+        still.write_bytes(b"opening frame")
+        with patch.object(h3_submit, "voice_requirements", return_value=(None, None, None)), \
+                patch.object(h3_submit, "pipeline_require"), \
+                patch.object(h3_submit, "_run", side_effect=AssertionError("unexpected H3 submission")):
+            version, _, meta = h3_submit._submission_inputs(self.film, row, [], "codex")
+            self.assertEqual(version, 8)
+            for n, attempt in enumerate(self.attempts):
+                video.write_bytes(f"failed take {n}".encode())
+                vlm_review.write_json(self.film / "tasks/S21.task.json", {
+                    **meta, "task_id": attempt["task_id"], "seed": attempt["seed"], "state": "DOWNLOADED",
+                    "acceptance": "FAIL", "failure_categories": attempt["failure_categories"],
+                    "generation": {"base_seed": 83, "attempt": n},
+                })
+                h3_submit.archive_current_shot(self.film, "S21", issues=attempt["issues"], clear_active=True)
+            failures = [h3_submit.AttemptFailed(issue, "beat_intent") for issue in reversed(S21_ISSUES)]
+            with patch.object(h3_submit, "_check_downloaded_shot", side_effect=failures):
+                self.failure = h3_submit.generate(self.film, shots=["S21"], provider="codex")
+            self.assertFalse(self.failure["ok"])
+            self.assertEqual([attempt["task_id"] for attempt in self.failure["attempts"]],
+                             [attempt["task_id"] for attempt in self.attempts])
+            self.assertEqual(self.failure["prompt_sha256"], meta["prompt_sha256"])
+
+            result, _, _, _ = self.run_s21_autorun(S21_REPAIRED)
+            self.assertEqual(result["verdict"], "PASS", result)
+            still.write_bytes(b"redrawn opening frame")
+            repaired = self.read_plan()["shots"][1]
+            with patch.object(h3_submit, "_check_downloaded_shot") as review:
+                rechecked = h3_submit._recheck_shot(self.film, repaired, "codex")
+            review.assert_not_called()
+            self.assertIsNone(rechecked["candidate_id"])
+            self.assertFalse(video.exists())
 
     def save_repair_receipt(self, name, response, *, prompt_sha256=None):
         row = self.original["shots"][1]

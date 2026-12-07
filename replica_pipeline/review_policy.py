@@ -4,14 +4,17 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 
 try:
-    from .script_lint import read_strict_json
+    from .script_lint import SHOT_RE, read_strict_json
 except ImportError:
-    from script_lint import read_strict_json
+    from script_lint import SHOT_RE, read_strict_json
 
 POLICY_PATH = Path(__file__).with_suffix(".json")
+SHOT_REFERENCE_RE = re.compile(r"(?<![A-Za-z0-9_])(S[0-9]+)(?:\s*[-–→]\s*(S[0-9]+))?")
+VO_STRUCTURE_CHECKS = ("structure", "beat_structure")
 VISUAL_REVIEW_SCHEMA_VERSION = 2
 ISSUES_SCHEMA = {"type": "array", "items": {
     "type": "object", "additionalProperties": False,
@@ -36,18 +39,21 @@ SCALE_SCHEMA = {
 }
 SCALE_PROMPT = (
     "Return scale with mode (held, worn, desk, detail, other), carry, measurements and bottom_above_waist. "
-    "For carry, use both_shoulders for a backpack on the back with both straps over the shoulders, "
-    "in_hands for a bag held by the hands without slinging it, or not_worn for a desk or detail view or no body. "
-    "Use unnatural for a one-strap carry, a bag hanging in front of the torso or at the hip, a strap across the chest, "
-    "a twisted or detached strap, or an upside-down bag. "
-    "Report each visibly measurable bag height, width, or depth as a pixel ratio to a visible head_height, "
+    "For carry, use both_shoulders when the target product is worn properly per spec, for example a backpack "
+    "on the back with both straps over the shoulders. Use in_hands when held by hand, and not_worn for tabletop "
+    "or detail views or when no body is visible. Use unnatural for an unnatural carry or wear, for example "
+    "a backpack slung by one strap, hanging in front of the torso or at the hip, with a strap across the chest "
+    "or twisted or detached, or held upside down. "
+    "Report each visibly measurable target product height, width, or depth as a pixel ratio to a visible head_height, "
     "torso_width or hand_width at comparable depth, choosing the clearest cue for each dimension. "
-    "Use the extent marked on the size diagram when supplied. For bag body dimensions, exclude loose straps and the carry loop. "
-    "When the bag is held forward, do not use a head or torso behind it for scale. Use a hand at the bag's depth "
+    "Use the extent marked on the size diagram when supplied, excluding loose straps, carry loops or detachable "
+    "accessories from product body dimensions when applicable. For a bag body, for example, exclude loose straps and the carry loop. "
+    "When the product is held forward, do not use a head or torso behind it for scale. Use a hand at the product's depth "
     "only when its width is clearly visible without foreshortening. "
     "Do not substitute the outline of a hood or bulky outerwear for a head or torso measurement. "
     "Measure only fully visible dimensions with little foreshortening. Use [] "
-    "when no cue is visible. Report bottom_above_waist as null unless worn and both bag bottom and waist are visible."
+    "when no cue is visible. Report bottom_above_waist as null unless the product is worn and its bottom and the "
+    "waist are both visible."
 )
 SHOT_SIZE_SCHEMA = {"type": "integer", "minimum": 0}
 SHOT_SIZE_PROMPT = (
@@ -91,7 +97,8 @@ def issue(check: str, evidence: str, fix: str, severity: str = "minor") -> dict:
     return {"check": check, "severity": severity, "evidence": evidence, "fix": fix}
 
 
-def evaluate(reported: object, computed: list[dict] = (), *, policy: dict | None = None) -> dict:
+def evaluate(reported: object, computed: list[dict] = (), *, policy: dict | None = None,
+             advisory_reported: tuple[str, ...] = ()) -> dict:
     policy = load_policy() if policy is None else policy
     if not isinstance(reported, list):
         raise ValueError("Missing structured review issues")
@@ -116,6 +123,8 @@ def evaluate(reported: object, computed: list[dict] = (), *, policy: dict | None
             severity = "minor"
         if rule.get("model_may_escalate") and raw["severity"] == "blocking":
             severity = "blocking"
+        if not deterministic and check in advisory_reported:
+            severity = "minor"
         target = blocking if severity == "blocking" else minor
         item = {**raw, "severity": severity}
         if (item not in target and
@@ -276,13 +285,48 @@ def still_review(response: dict, context: dict, *, policy: dict | None = None, l
     return decision
 
 
-def vo_review(response: dict, *, computed: list[dict] = (), policy: dict | None = None) -> dict:
+def _vo_structure_references_only_locked_shots(response: dict, locked_shot_ids: list[str] | tuple[str, ...]) -> bool:
+    if (not isinstance(locked_shot_ids, (list, tuple))
+            or any(not isinstance(sid, str) or not SHOT_RE.fullmatch(sid) for sid in locked_shot_ids)):
+        raise ValueError("Invalid VO review locked_shot_ids")
+    reports = response.get("issues")
+    if not isinstance(reports, list):
+        return False
+    evidence = [item[field] for item in reports
+                if isinstance(item, dict) and item.get("check") in VO_STRUCTURE_CHECKS
+                for field in ("evidence", "fix") if isinstance(item.get(field), str)]
+    if response["structure_match"] is False:
+        reason = response.get("reason", "")
+        if not isinstance(reason, str):
+            return False
+        evidence.append(reason)
+    references = SHOT_REFERENCE_RE.findall("\n".join(evidence))
+    locked = set(locked_shot_ids)
+    locked_numbers = {int(sid[1:]) for sid in locked}
+    for start, end in references:
+        if start not in locked or (end and end not in locked):
+            return False
+        if end:
+            low, high = sorted((int(start[1:]), int(end[1:])))
+            # Every shot number in the range must be locked, including the interior.
+            if sum(low <= number <= high for number in locked_numbers) != high - low + 1:
+                return False
+    return bool(references)
+
+
+def vo_review(response: dict, *, computed: list[dict] = (), locked_shot_ids: list[str] | tuple[str, ...] = (),
+              policy: dict | None = None) -> dict:
     flags = {"facts_supported": "unsupported_claim"}
     flags.update({"structure_match": "structure", "rhythm_match": "cadence"})
     if "hook_kept" in response:
         flags.update({"structure_match": "beat_structure", "hook_kept": "hook_strength",
                       "cta_kept": "cta_type", "own_changes_necessary": "own_verbatim"})
-    return evaluate(response.get("issues"), [*computed, *flag_issues(response, flags)], policy=policy)
+    findings = flag_issues(response, flags)
+    advisory = ()
+    if locked_shot_ids and _vo_structure_references_only_locked_shots(response, locked_shot_ids):
+        findings = [item for item in findings if item["check"] != flags["structure_match"]]
+        advisory = VO_STRUCTURE_CHECKS
+    return evaluate(response.get("issues"), [*computed, *findings], policy=policy, advisory_reported=advisory)
 
 
 def silent_speech(text: str, language: str, speech: float, confidence: float | None,
@@ -310,7 +354,8 @@ def replay_review(raw: dict, *, policy: dict | None = None) -> dict:
         except ImportError:
             from automation import vo_requirements
         computed = vo_requirements(context["rows"], context["brief"], context.get("source_lines")) if "rows" in context else []
-        result = vo_review(response, computed=computed, policy=policy)
+        result = vo_review(response, computed=computed, locked_shot_ids=context.get("locked_shot_ids", ()),
+                           policy=policy)
     elif kind == "vo-adapt":
         try:
             from .automation import replay_vo_draft

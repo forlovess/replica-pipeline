@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+from collections.abc import Callable
 from decimal import Decimal
 from functools import lru_cache
 from itertools import groupby
@@ -31,6 +32,41 @@ except ImportError:
 
 class ASRToolError(ValueError):
     pass
+
+
+def _short_asr_fragment(word: dict) -> bool:
+    start = word.get("start", word.get("start_seconds"))
+    end = word.get("end", word.get("end_seconds"))
+    score = word.get("score", word.get("probability"))
+    return (all(type(value) in (int, float) for value in (start, end, score))
+            and 0 <= start <= end < math.inf and 0 <= score <= .5
+            and Decimal(str(end)) - Decimal(str(start)) < Decimal("0.05"))
+
+
+def meaning_transcript(data: dict, recognized: str, *, expected: str) -> str:
+    parts = data.get("passages") or data.get("segments") or []
+    words = ([word for part in parts for word in part.get("words") or part.get("word_segments") or []]
+             or data.get("word_segments") or data.get("words") or [])
+    timed = [("".join(char for char in value if char.isalnum()), _short_asr_fragment(word))
+             for word in words if isinstance(word, dict)
+             and isinstance(value := word.get("word") or word.get("text"), str)]
+    if not any(short for _, short in timed):
+        return recognized
+    positions = [i for i, char in enumerate(recognized) if char.isalnum()]
+    # Incomplete word timing cannot account for every recognized character.
+    if "".join(recognized[i] for i in positions) != "".join(chars for chars, _ in timed):
+        return recognized
+    expected_chars = set(unicodedata.normalize("NFKC", expected).casefold().translate(TRADITIONAL_SPEECH_FOLD))
+    kept, offset, start = [], 0, 0
+    for chars, short in timed:
+        end = offset + len(chars)
+        if short and chars:
+            fragment = unicodedata.normalize("NFKC", chars).casefold().translate(TRADITIONAL_SPEECH_FOLD)
+            if expected_chars.isdisjoint(fragment):
+                kept.append(recognized[start:positions[offset]])
+                start = positions[end - 1] + 1
+        offset = end
+    return "".join([*kept, recognized[start:]])
 
 
 def transcript_text(data: dict) -> str:
@@ -149,6 +185,26 @@ def _same_token(left: str, right: str) -> bool:
     return left == right or not _readings(left).isdisjoint(_readings(right))
 
 
+@lru_cache(maxsize=4096)
+def _fuzzy_readings(token: str) -> frozenset[str]:
+    return frozenset(
+        re.sub(r"(iang|uang|ang|eng|ing)$", lambda match: match[0][:-1], re.sub(r"^([zcs])h", r"\1", reading))
+        for reading in _readings(token)
+    )
+
+
+def _is_critical(token: str) -> bool:
+    return bool(CRITICAL.fullmatch(token.translate(TRADITIONAL_SPEECH_FOLD)))
+
+
+def _near_same_token(left: str, right: str) -> bool:
+    if _same_token(left, right):
+        return True
+    return (re.fullmatch(CJK, left) is not None and re.fullmatch(CJK, right) is not None
+            and not _is_critical(left) and not _is_critical(right)
+            and not _fuzzy_readings(left).isdisjoint(_fuzzy_readings(right)))
+
+
 def _contextual_syllables(tokens: list[str]) -> list[str]:
     syllables = []
     for chinese, group in groupby(tokens, key=lambda token: bool(re.fullmatch(CJK, token))):
@@ -196,20 +252,25 @@ def contains_spoken_phrase(text: str, phrase: str, *, contextual: bool = False,
     )
 
 
-def align_tokens(left: list[str], right: list[str]) -> list[tuple[int, int]]:
-    # Prefer exact glyphs when two ordered alignments match the same number of tokens.
-    weight = min(len(left), len(right)) + 1
+def align_tokens(left: list[str], right: list[str], *,
+                 same: Callable[[str, str], bool] = _same_token) -> list[tuple[int, int]]:
+    # Maximize matched tokens before preferring exact glyphs and exact pinyin.
+    weight = (min(len(left), len(right)) + 1) * 3
+
+    def match_score(token: str, other: str) -> int:
+        return weight + (2 if token == other else (1 if _same_token(token, other) else 0))
+
     scores = [[0] * (len(right) + 1) for _ in range(len(left) + 1)]
     for i in range(len(left) - 1, -1, -1):
         for j in range(len(right) - 1, -1, -1):
             best = max(scores[i + 1][j], scores[i][j + 1])
-            if _same_token(left[i], right[j]):
-                best = max(best, scores[i + 1][j + 1] + weight + (left[i] == right[j]))
+            if same(left[i], right[j]):
+                best = max(best, scores[i + 1][j + 1] + match_score(left[i], right[j]))
             scores[i][j] = best
     matches = []
     i = j = 0
     while i < len(left) and j < len(right):
-        if _same_token(left[i], right[j]) and scores[i][j] == scores[i + 1][j + 1] + weight + (left[i] == right[j]):
+        if same(left[i], right[j]) and scores[i][j] == scores[i + 1][j + 1] + match_score(left[i], right[j]):
             matches.append((i, j))
             i += 1
             j += 1
@@ -237,9 +298,9 @@ def compare_meaning(expected: str, recognized: str, *, min_coverage: float = 0.8
         # 哪儿 is one syllable. ASR may write its same interrogative reading as 哪.
         spoken, heard = (re.sub(r"哪\s*[儿兒]", "哪", text) for text in (expected, recognized))
     left, right = _tokens(spoken), _tokens(heard)
-    matches = align_tokens(left, right)
+    matches = align_tokens(left, right, same=_near_same_token)
     coverage = len(matches) / len(left) if left else float(not right)
-    cer = _distance(left, right, equals=_same_token) / max(1, len(left))
+    cer = _distance(left, right, equals=_near_same_token) / max(1, len(left))
     glyphs, heard_glyphs = (GLYPH_RE.findall(unicodedata.normalize("NFKC", text).casefold())
                            for text in (expected, recognized))
     glyph_cer = _distance(glyphs, heard_glyphs) / max(1, len(glyphs))
@@ -251,7 +312,7 @@ def compare_meaning(expected: str, recognized: str, *, min_coverage: float = 0.8
         issues.append("excessive speech edit distance")
     unmatched = [token for tokens, paired in ((left, {i for i, _ in matches}), (right, {j for _, j in matches}))
                  for pos, token in enumerate(tokens) if pos not in paired]
-    if any(CRITICAL.fullmatch(token.translate(TRADITIONAL_SPEECH_FOLD)) for token in unmatched):
+    if any(_is_critical(token) for token in unmatched):
         issues.append("number or negation changed")
     removed, inserted = set(), set()
     start = other_start = 0
@@ -272,10 +333,19 @@ def compare_meaning(expected: str, recognized: str, *, min_coverage: float = 0.8
         issues.append("spoken words reordered")
     for clause in re.split(r"[，。！？；,!?;]|(?<!\d)\.|\.(?!\d)", spoken):
         tokens = _tokens(clause)
-        if len(tokens) >= 2 and not any(all(_same_token(token, other) for token, other in zip(tokens, right[pos:pos + len(tokens)]))
-                                       for pos in range(len(right) - len(tokens) + 1)):
-            if len(align_tokens(tokens, right)) < len(tokens) * min_coverage:
-                issues.append(f"missing or altered clause: {clause.strip()}")
+        if len(tokens) < 2 or any(
+            all(_near_same_token(token, other) for token, other in zip(tokens, right[pos:pos + len(tokens)]))
+            for pos in range(len(right) - len(tokens) + 1)
+        ):
+            continue
+        aligned = align_tokens(tokens, right, same=_near_same_token)
+        if len(aligned) >= len(tokens) * min_coverage:
+            continue
+        if len(tokens) >= 3 and len(aligned) >= len(tokens) - 1 and coverage >= min_coverage:
+            paired = {i for i, _ in aligned}
+            if not any(_is_critical(token) for i, token in enumerate(tokens) if i not in paired):
+                continue
+        issues.append(f"missing or altered clause: {clause.strip()}")
     if not left and right:
         issues.append("unexpected speech on silent shot")
     return {"coverage": coverage, "cer": cer, "glyph_cer": glyph_cer, "homophones_accepted": homophones,
@@ -412,12 +482,13 @@ def _meaning_comparison(expected: str, recognized: str, asr: Path, video: Path, 
                         *, language: str = "zh", min_coverage: float = .80, max_cer: float = .35,
                         strict_additions: bool = False) -> dict:
     if expected:
-        result = compare_meaning(expected, recognized, min_coverage=min_coverage, max_cer=max_cer,
+        compared = meaning_transcript(read_strict_json(asr), recognized, expected=expected)
+        result = compare_meaning(expected, compared, min_coverage=min_coverage, max_cer=max_cer,
                                  strict_additions=strict_additions)
         decision = review_policy.evaluate([], [review_policy.issue("asr_meaning", reason,
                                                                    "Say the planned line clearly.")
                                                 for reason in result["issues"]])
-        return {**result, **decision, "issues": [item["evidence"] for item in decision["blocking_issues"]]}
+        return {**result, **decision, "issues": list(result["issues"]) if decision["blocking_issues"] else []}
     data = read_strict_json(asr)
     words = [word for part in data.get("passages") or data.get("segments") or [data]
              for word in part.get("word_segments") or part.get("words") or [] if isinstance(word, dict)]

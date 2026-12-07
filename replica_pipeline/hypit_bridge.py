@@ -22,17 +22,17 @@ from typing import Any
 from xml.sax.saxutils import escape as xml_escape, quoteattr
 
 try:
-    from .audio_stem import extract_source_stems
+    from .audio_stem import extract_source_stems, read_cached_stems
     from .assemble_tools import build_assembly_timeline
     from .config import DEFAULT_CUT_THRESHOLD
     from .script_lint import DIALOGUE_RE, DUAL_TEXT_RE, ROLE_RE, TAG_PREFIX_RE, speech_chars
-    from .video_qa import extract_video_jpeg, ffprobe_duration
+    from .video_qa import extract_video_jpeg, ffprobe_duration, file_sha256
 except ImportError:
-    from audio_stem import extract_source_stems
+    from audio_stem import extract_source_stems, read_cached_stems
     from assemble_tools import build_assembly_timeline
     from config import DEFAULT_CUT_THRESHOLD
     from script_lint import DIALOGUE_RE, DUAL_TEXT_RE, ROLE_RE, TAG_PREFIX_RE, speech_chars
-    from video_qa import extract_video_jpeg, ffprobe_duration
+    from video_qa import extract_video_jpeg, ffprobe_duration, file_sha256
 
 
 def has_hypit() -> bool:
@@ -251,39 +251,92 @@ def prepare_source(
     project_asr: bool = False,
     script: bool = False,
 ) -> dict[str, Any]:
-    """Run stage-1 source preparation: probe, stem split, cuts, ASR, overview tile."""
+    """Prepare source media and checkpoint each completed stage."""
+    try:
+        from .vlm_review import write_json
+    except ImportError:
+        from vlm_review import write_json
+
     film = Path(film)
     source = Path(source).resolve()
     qa_dir = film / "qa"
     qa_dir.mkdir(parents=True, exist_ok=True)
 
-    probe = probe_source_video(source, use_hypit=use_hypit and not project_asr)
+    checkpoint = qa_dir / "SOURCE-PREP.json"
+    source_sha256 = file_sha256(source)
+    try:
+        steps = json.loads(checkpoint.read_text())
+    except (OSError, ValueError):
+        steps = {}
+    if not isinstance(steps, dict):
+        steps = {}
+
+    def completed(step: str, **settings: Any) -> dict[str, Any]:
+        entry = steps.get(step, {})
+        if isinstance(entry, dict) and entry.get("source_sha256") == source_sha256:
+            if all(entry.get(key) == value for key, value in settings.items()):
+                return entry
+        return {}
+
+    def save_step(step: str, **details: Any) -> None:
+        steps[step] = {"source_sha256": source_sha256, **details}
+        write_json(checkpoint, steps)
+
+    asr_path = qa_dir / "source-asr.json"
+    if steps and not completed("probe"):
+        asr_path.unlink(missing_ok=True)
+        steps = {}
+
+    hypit_probe = use_hypit and not project_asr
+    probe = completed("probe", use_hypit=hypit_probe).get("result")
+    if not isinstance(probe, dict):
+        probe = probe_source_video(source, use_hypit=hypit_probe)
+        save_step("probe", use_hypit=hypit_probe, result=probe)
     dur = float(probe.get("duration") or 0.0)
-    candidates = []
-    cuts = detect_source_boundaries(source, threshold=threshold, evidence=candidates)
+
+    cuts_path = qa_dir / "cuts.json"
+    cut_settings = cut_detection_settings(threshold)
+    cuts = None
+    if completed("cuts", settings=cut_settings):
+        try:
+            cuts = json.loads(cuts_path.read_text()).get("cuts")
+        except (OSError, ValueError, AttributeError):
+            pass
+    if not isinstance(cuts, list):
+        candidates = []
+        cuts = detect_source_boundaries(source, threshold=threshold, evidence=candidates)
+        write_json(cuts_path, {
+            "source": str(source),
+            "duration": dur,
+            **cut_settings,
+            "cuts": cuts,
+            "candidates": candidates,
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        })
+        save_step("cuts", settings=cut_settings)
 
     stem_info: dict[str, Any] | None = None
     transcribe_input = source
+    input_sha256 = source_sha256
     if extract_bgm:
-        stem_info = extract_source_stems(film, source, engine=bgm_engine)
+        if completed("stems", engine=bgm_engine):
+            stem_info = read_cached_stems(film, source_sha256, bgm_engine)
+        if stem_info is None:
+            stem_info = extract_source_stems(film, source, engine=bgm_engine)
+            save_step("stems", engine=bgm_engine)
         voc_rel = stem_info.get("vocals")
         if voc_rel and (film / voc_rel).is_file():
             transcribe_input = film / voc_rel
+            input_sha256 = stem_info.get("vocals_sha256") or file_sha256(transcribe_input)
 
-    cuts_path = qa_dir / "cuts.json"
-    cuts_payload = {
-        "source": str(source),
-        "duration": dur,
-        **cut_detection_settings(threshold),
-        "cuts": cuts,
-        "candidates": candidates,
-        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-    }
-    cuts_path.write_text(json.dumps(cuts_payload, ensure_ascii=False, indent=2) + "\n")
-
-    asr_path = qa_dir / "source-asr.json"
-    asr_chars = 0
-    if transcribe and project_asr:
+    asr_settings = {"language": language, "project_asr": project_asr, "input_sha256": input_sha256}
+    asr_step = completed("asr", **asr_settings)
+    reuse_asr = (
+        bool(asr_step) and asr_path.is_file()
+        and asr_step.get("artifact_sha256") == file_sha256(asr_path)
+    )
+    run_asr = transcribe and not reuse_asr and (project_asr or has_hypit())
+    if run_asr and project_asr:
         try:
             from .asr_verify import _transcribe
             from .script_lint import read_strict_json
@@ -298,7 +351,7 @@ def prepare_source(
         if not (any(isinstance(transcript.get(key), list) for key in ("passages", "segments", "word_segments", "words"))
                 or isinstance(transcript.get("text"), str)):
             raise ValueError("Source ASR did not return a transcript")
-    elif transcribe and has_hypit():
+    elif run_asr:
         subprocess.run(
             [
                 "hypit",
@@ -311,6 +364,10 @@ def prepare_source(
             ],
             check=True,
         )
+    if run_asr and asr_path.is_file():
+        save_step("asr", **asr_settings, artifact_sha256=file_sha256(asr_path))
+
+    asr_chars = 0
     if asr_path.is_file():
         try:
             try:

@@ -279,6 +279,26 @@ def _separate_with_center_cancel(src_wav: Path, work_dir: Path, *, channels: int
     return vocals, bgm
 
 
+def read_cached_stems(film: Path, source_sha256: str, engine: str) -> dict[str, Any] | None:
+    """Return the manifest only when it describes the current stem files."""
+    try:
+        cached = json.loads((film / STEM_MANIFEST_NAME).read_text())
+        if not isinstance(cached, dict) or cached.get("source_sha256") != source_sha256:
+            return None
+        if engine != "auto" and cached.get("engine") != engine:
+            return None
+        for key, relative_path in (("vocals", VOCALS_REL), ("bgm", BGM_REL)):
+            path = film / relative_path
+            if cached.get(key):
+                if cached[key] != relative_path or cached.get(f"{key}_sha256") != file_sha256(path):
+                    return None
+            elif path.exists() or cached.get("has_audio" if key == "vocals" else "usable_bgm"):
+                return None
+        return cached
+    except (OSError, ValueError):
+        return None
+
+
 def extract_source_stems(
     film: Path,
     source: Path,
@@ -300,22 +320,15 @@ def extract_source_stems(
     bgm_dest = film / BGM_REL
     src_sha = file_sha256(source)
 
-    if not force and manifest_p.is_file():
-        try:
-            cached = json.loads(manifest_p.read_text())
-            same_src = cached.get("source_sha256") == src_sha
-            same_eng = engine == "auto" or cached.get("engine") == engine
-            vocals_ok = not cached.get("vocals") or (film / cached["vocals"]).is_file()
-            bgm_ok = not cached.get("usable_bgm") or bgm_dest.is_file()
-            if same_src and same_eng and vocals_ok and bgm_ok:
-                return cached
-        except Exception:
-            pass
+    if not force:
+        cached = read_cached_stems(film, src_sha, engine)
+        if cached is not None:
+            return cached
 
+    vocals_dest.unlink(missing_ok=True)
+    bgm_dest.unlink(missing_ok=True)
     audio_info = probe_audio_stream(source)
     if not audio_info["has_audio"]:
-        bgm_dest.unlink(missing_ok=True)
-        vocals_dest.unlink(missing_ok=True)
         payload = {
             "version": 1,
             "source": str(source),

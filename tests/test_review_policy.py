@@ -31,6 +31,61 @@ class ReviewPolicyTests(unittest.TestCase):
         issues.append({"check": "reversed_meaning", "severity": "minor", "evidence": "opposite", "fix": "reverse"})
         self.assertEqual(review_policy.vo_review(response)["verdict"], "FAIL")
 
+    def test_vo_structure_review_uses_locked_shot_ids_in_live_and_replay(self):
+        locked = ["S01", "S03", "S04", "S05"]
+        locked_finding = review_policy.issue("structure", "S03–S05 侧袋展示顺序变化", "恢复原顺序。", "blocking")
+        cases = (
+            ("locked range", locked_finding, "", []),
+            ("editable range interior", {**locked_finding, "evidence": "S01–S03 漏掉前袋"}, "", ["beat_structure"]),
+            ("editable fix", {**locked_finding, "fix": "恢复 S02 的介绍。"}, "", ["beat_structure"]),
+            ("editable reason", locked_finding, "S02 漏掉前袋", ["beat_structure"]),
+            ("unlisted reference", locked_finding, "S99 漏掉前袋", ["beat_structure"]),
+            ("no references", {**locked_finding, "evidence": "侧袋展示顺序变化"}, "整体结构有变化", ["beat_structure"]),
+            ("reason only", {**locked_finding, "evidence": "侧袋展示顺序变化"}, "S04 展示顺序变化", []),
+        )
+        for name, finding, reason, expected in cases:
+            with self.subTest(name=name):
+                response = dict(facts_supported=True, structure_match=False, rhythm_match=True,
+                                hook_kept=True, cta_kept=True, own_changes_necessary=True,
+                                issues=[finding], reason=reason)
+                result = review_policy.vo_review(response, locked_shot_ids=locked)
+                self.assertEqual([item["check"] for item in result["blocking_issues"]], expected)
+                self.assertEqual(result["verdict"], "FAIL" if expected else "PASS")
+                self.assertEqual(review_policy.replay_review({
+                    "inputs": {"review_kind": "vo", "locked_shot_ids": locked},
+                    "response": response,
+                    "verdict": "FAIL" if result["verdict"] == "PASS" else "PASS",
+                }), result)
+                self.assertIs(response["structure_match"], False)
+                self.assertEqual(response["issues"], [finding])
+
+    def test_vo_locked_structure_findings_are_minor_and_other_gates_still_apply(self):
+        finding = review_policy.issue("beat_structure", "S01 开头结构不同", "恢复 S01 的介绍。", "blocking")
+        response = dict(facts_supported=True, structure_match=False, rhythm_match=True,
+                        hook_kept=True, cta_kept=True, own_changes_necessary=True, issues=[finding], reason="")
+        result = review_policy.vo_review(response, locked_shot_ids=["S01"])
+        self.assertEqual(result["blocking_issues"], [])
+        self.assertEqual(result["minor_issues"], [{**finding, "severity": "minor"}])
+        for flag, check in (("hook_kept", "hook_strength"), ("cta_kept", "cta_type"),
+                            ("facts_supported", "unsupported_claim"), ("rhythm_match", "cadence")):
+            with self.subTest(flag=flag):
+                failed = {**response, flag: False}
+                whole = review_policy.vo_review(failed)
+                scoped = review_policy.vo_review(failed, locked_shot_ids=["S01"])
+                field = "minor_issues" if flag == "rhythm_match" else "blocking_issues"
+                self.assertEqual([item for item in scoped[field] if item["check"] == check],
+                                 [item for item in whole[field] if item["check"] == check])
+                self.assertIn(check, [item["check"] for item in scoped[field]])
+        banned = review_policy.issue("banned_term", "S01 使用禁用词", "删掉禁用词。")
+        result = review_policy.vo_review({**response, "issues": [finding, banned]}, locked_shot_ids=["S01"])
+        self.assertEqual([item["check"] for item in result["blocking_issues"]], ["banned_term"])
+        result = review_policy.replay_review({
+            "inputs": {"review_kind": "vo", "locked_shot_ids": ["S01"],
+                       "brief": {"required_product_name": "粉格包"}, "rows": []},
+            "response": response,
+        })
+        self.assertEqual([item["check"] for item in result["blocking_issues"]], ["required_product_name"])
+
     def test_model_can_escalate_only_enabled_check(self):
         policy = review_policy.load_policy()
         policy["checks"]["other"]["model_may_escalate"] = True

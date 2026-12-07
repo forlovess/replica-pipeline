@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+from math import ceil
 import re
 import shutil
 import subprocess
@@ -21,11 +22,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 try:
     from .action_adaptations import adaptation_report
-    from .asr_verify import align_tokens, timed_tokens
+    from .asr_verify import _transcribe, align_tokens, timed_tokens
     from .gate import require as pipeline_require
+    from .recovery import failure_signature, load_ledger, plan_identity, record_use, save_ledger
     from .script_lint import DIALOGUE_RE, SHOT_RE, audio_windows, compile_shot_text, plan_visual_durations, project_dual_text, read_strict_json, speech_chars
     from .shot_review import validate_visual_lock_data
     from .video_qa import (
@@ -37,8 +40,9 @@ try:
     )
 except ImportError:
     from action_adaptations import adaptation_report
-    from asr_verify import align_tokens, timed_tokens
+    from asr_verify import _transcribe, align_tokens, timed_tokens
     from gate import require as pipeline_require
+    from recovery import failure_signature, load_ledger, plan_identity, record_use, save_ledger
     from script_lint import DIALOGUE_RE, SHOT_RE, audio_windows, compile_shot_text, plan_visual_durations, project_dual_text, read_strict_json, speech_chars
     from shot_review import validate_visual_lock_data
     from video_qa import (
@@ -489,6 +493,17 @@ def asr_chars(asr_path: Path) -> list[dict[str, Any]]:
     return chars
 
 
+class ASRTimingMismatch(ValueError):
+    def __init__(self, shot: str, spoken: str):
+        self.shot = shot
+        self.spoken = spoken
+        super().__init__(f"{shot}: insufficient ASR timing matches for {spoken!r}")
+
+
+class MissingAssemblyASR(FileNotFoundError):
+    pass
+
+
 def _projected_alignment(phrases: list[dict], chars: list[dict], *, shot: str) -> list[tuple[str, dict, dict, float | None]]:
     right_text = " ".join(row["text"] for row in chars)
     positions = [idx for idx, row in enumerate(chars) for _ in row["text"] + " "]
@@ -502,7 +517,7 @@ def _projected_alignment(phrases: list[dict], chars: list[dict], *, shot: str) -
         matched = [mapping[index] for index in range(cursor, cursor + len(tokens)) if index in mapping]
         cursor += len(tokens)
         if not matched or len(matched) < 0.8 * len(tokens):
-            raise ValueError(f"{shot}: insufficient ASR timing matches for {phrase['spoken']!r}")
+            raise ASRTimingMismatch(shot, phrase["spoken"])
         first = chars[positions[right[matched[0]][1]]]
         last = chars[positions[right[matched[-1]][2] - 1]]
         following = matched[-1] + 1
@@ -588,6 +603,7 @@ def align_phrases_to_asr(
     shot: str = "",
     skip_head: int = 0,
     skip_tail: int = 0,
+    window_fallback: bool = False,
 ) -> list[dict[str, Any]]:
     """Align spoken phrases 1-to-1 with ASR char timestamps + audio energy end detection."""
     norm_phrases: list[tuple[str, int]] = []
@@ -613,7 +629,25 @@ def align_phrases_to_asr(
     dbs = audio_db_bins(video_path)
     spans: list[list[Any]] = []
     if projected:
-        aligned = _projected_alignment(phrases, used, shot=shot)
+        try:
+            aligned = _projected_alignment(phrases, used, shot=shot)
+        except ASRTimingMismatch:
+            if not window_fallback:
+                raise
+            # Partition the replacement word timings in source-shot coordinates.
+            # Keeping their absolute times lets the normal trim and offset logic place the cues.
+            windows: dict[int, list[dict]] = {}
+            for word in used:
+                windows.setdefault(int(word["start"] // 6), []).append(word)
+            aligned = []
+            duration = ffprobe_duration(video_path)
+            for index in range(max(1, ceil(duration / 6))):
+                window_end = min(duration, (index + 1) * 6)
+                for text, first, last, following in _projected_alignment(
+                    phrases, windows.get(index, []), shot=shot
+                ):
+                    bound = min(following, window_end) if following is not None else window_end
+                    aligned.append((text, first, last, bound))
     else:
         aligned = []
         pos = 0
@@ -850,6 +884,7 @@ def assemble_film(
     language: str = "zh",
     differentiate: bool = False,
     matrix_seed: str | int | None = None,
+    _timing_asr: tuple[str, Path] | None = None,
 ) -> dict[str, Any]:
     """Trim glitches, concatenate shots, duck BGM, align ASR cues, and emit final deliverables."""
     film = Path(film)
@@ -890,6 +925,7 @@ def assemble_film(
     meaning = read_strict_json(lock_path)["shots"] if not skip_gate else {}
     inputs = {str(plan_path.relative_to(film)): file_sha256(plan_path)}
 
+    timing_shot = _timing_asr[0] if _timing_asr is not None else None
     trim_jobs: list[tuple[dict[str, Any], Path, Path, list[dict[str, Any]], dict[str, Any], list[dict]]] = []
     for s in shots:
         sid = s["id"]
@@ -903,11 +939,19 @@ def assemble_film(
             evidence = meaning[sid]
             if asr_dir is None:
                 asr_cand = film / evidence["asr_path"]
+            if not asr_cand.is_file():
+                raise MissingAssemblyASR(f"{sid}: missing accepted ASR JSON {asr_cand}")
             if file_sha256(asr_cand) != evidence["asr_sha256"]:
                 raise ValueError(f"{sid}: assembly ASR must match accepted meaning evidence")
-        if phrases and asr_cand.is_file():
-            inputs[str(asr_cand.resolve())] = file_sha256(asr_cand)
-        if not asr_cand.is_file() and phrases and shutil.which("hypit"):
+        if _timing_asr is not None and sid == timing_shot:
+            if sid in meaning:
+                spoken = "".join(phrase["spoken"] for phrase in phrases)
+                if speech_chars(spoken) != speech_chars(meaning[sid]["expected_spoken"]):
+                    raise ValueError(f"{sid}: assembly phrases must match accepted spoken text")
+            if phrases and asr_cand.is_file():
+                inputs[str(asr_cand.resolve())] = file_sha256(asr_cand)
+            asr_cand = _timing_asr[1]
+        if sid != timing_shot and not asr_cand.is_file() and phrases and shutil.which("hypit"):
             asr_cand.parent.mkdir(parents=True, exist_ok=True)
             subprocess.run(
                 ["hypit", "transcribe", str(src), "--language", language, "--to", str(asr_cand)],
@@ -915,12 +959,16 @@ def assemble_film(
                 stderr=subprocess.DEVNULL,
                 check=False,
             )
-        if phrases and not asr_cand.is_file() and not allow_uncaptioned:
-            raise FileNotFoundError(
+        if phrases and not asr_cand.is_file() and (sid == timing_shot or not allow_uncaptioned):
+            raise MissingAssemblyASR(
                 f"{sid}: shot has spoken phrases ({len(phrases)}) but missing ASR JSON {asr_cand}; "
                 "provide --asr-dir / hypit transcribe or pass --allow-uncaptioned explicitly"
             )
+        if phrases and asr_cand.is_file():
+            inputs[str(asr_cand.resolve())] = file_sha256(asr_cand)
         chars = asr_chars(asr_cand) if phrases and asr_cand.is_file() else []
+        if phrases and not chars and sid == timing_shot:
+            raise ASRTimingMismatch(sid, phrases[0]["spoken"])
         if phrases and not chars and (not allow_uncaptioned or not skip_gate):
             raise ValueError(f"{sid}: verified ASR needs usable word timestamps for captions")
         if timeline:
@@ -987,6 +1035,7 @@ def assemble_film(
                     offset=offset,
                     shot=sid,
                     skip_head=win["skip_head_chars"],
+                    window_fallback=sid == timing_shot,
                 )
             )
         offset += clip_dur
@@ -995,7 +1044,8 @@ def assemble_film(
         for row, src, _, chars, _, phrases in trim_jobs:
             if chars and phrases:
                 owner_cues[row["id"]] = align_phrases_to_asr(src, chars, phrases, trim_t0=0,
-                                                           clip_dur=ffprobe_duration(src), shot=row["id"])
+                                                           clip_dur=ffprobe_duration(src), shot=row["id"],
+                                                           window_fallback=row["id"] == timing_shot)
         for span in timeline["audio"]:
             for cue in owner_cues.get(span["owner"], []):
                 start = max(cue["start"], span["audio_in"])
@@ -1049,6 +1099,40 @@ def assemble_film(
     (film / "qa" / "assemble-check.json").write_text(json.dumps(chk, ensure_ascii=False, indent=2) + "\n")
     return {"ok": True, "film": film.name, "captioned": str(captioned),
             "action_adaptations": adaptations, "assemble_check": chk}
+
+
+def assemble_with_recovery(film: Path, **options) -> dict[str, Any]:
+    """Retry assembly once, keeping any replacement timestamps separate from accepted evidence."""
+    film = Path(film)
+    try:
+        return assemble_film(film, **options)
+    except ASRTimingMismatch as exc:
+        shot = exc.shot
+        action = "assemble_forced_align"
+        ledger = load_ledger(film)
+        if any(use["signature"].get("shot") == shot and use["action"] == action
+               and use["verdict"] == "fail" for use in ledger["uses"]):
+            raise
+        timing = film / "qa/asr" / f"{shot}.assembly-{uuid4().hex}.json"
+        try:
+            _transcribe(film, shot, film / "shots" / f"{shot}.mp4", timing, options.get("language", "zh"))
+            return assemble_film(film, **options, _timing_asr=(shot, timing))
+        except ASRTimingMismatch as mismatch:
+            timing.unlink(missing_ok=True)
+            if mismatch.shot != shot:
+                raise
+            signature = failure_signature("6_assemble", shot, plan_identity("", exc.spoken), ["asr_timing"])
+            save_ledger(film, record_use(ledger, signature, action, verdict="fail"))
+            raise exc from mismatch
+        except Exception:
+            timing.unlink(missing_ok=True)
+            raise
+    except (MissingAssemblyASR, subprocess.SubprocessError):
+        pass
+    except FileNotFoundError as exc:
+        if exc.filename not in {"ffmpeg", "ffprobe"}:
+            raise
+    return assemble_film(film, **options)
 
 
 def validate_assemble_data(film: Path, *, strict: bool = False) -> list[str]:

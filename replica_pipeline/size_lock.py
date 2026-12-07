@@ -11,7 +11,7 @@ If only first_frame, do not invent cm numbers that fight the picture.
 
 Hard conflict (user_spec + source-t0 swap):
   Source first frame locks person / place / pose / framing ONLY.
-  Do **not** inherit the source product's bbox / travel-bag occupancy.
+  Do **not** inherit the source product's bounding box or frame occupancy.
   Scale comes only from physical_cm + worn_rule + size diagram / worn-scale-ref.
 """
 from __future__ import annotations
@@ -95,7 +95,7 @@ def build_size_lock(
         data["authority"] = (
             "User-specified size is global. Match physical_cm / phrase / worn_rule "
             "on every still; canon_still is a visual board, not a competing scale. "
-            "Source-t0 swap must NOT inherit source product bbox / travel-bag occupancy."
+            "Source-t0 swap must NOT inherit the source product's bounding box or frame occupancy."
         )
     else:
         data["authority"] = (
@@ -392,7 +392,7 @@ def apply_size_review(
         if not data.get("authority"):
             data["authority"] = (
                 "User-specified size is global. Source-t0 swap must NOT inherit "
-                "source product bbox / travel-bag occupancy."
+                "the source product's bounding box or frame occupancy."
             )
     data["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     return data

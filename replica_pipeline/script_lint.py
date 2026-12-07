@@ -293,10 +293,23 @@ def adaptation_prompt_errors(prompt: str, shot: str, adaptations: Sequence[dict]
             for item in adaptations if item["replacement_action"] not in directions]
 
 
+def reviewed_vo_row(row: dict) -> dict:
+    if "silent_speech_repair" not in row:
+        return row
+    prior = row["silent_speech_repair"]["prior_vo"]
+    if (row.get("spoken") != "" or row.get("silent") is not True or not 0 < row["sec"] < 1
+            or any(key in row for key in ("vo", "phrases", "speech_pace"))
+            or not set(prior) <= {"spoken", "vo", "phrases", "speech_pace", "hook_end_sec"} or not prior.get("spoken")):
+        raise ValueError(f"{row['id']}: invalid silent speech repair")
+    # Replay the approved VO and visual job against the original line.
+    restored = {key: value for key, value in row.items() if key not in {"silent_speech_repair", "hook_end_sec"}}
+    return {**restored, **prior, "silent": False}
+
+
 def validate_vo_coverage(film: Path, *, draft: tuple[dict, str] | None = None) -> list[str]:
     plan, remake = draft if draft is not None else (
         read_strict_json(film / "qa/REBEAT-PLAN.json"), (film / "qa/VO-REMAKE.md").read_text())
-    shots = plan["shots"]
+    shots = [reviewed_vo_row(row) for row in plan["shots"]]
     expected = {row["id"]: compile_shot_text(row.get("spoken") or row.get("vo") or "")["spoken"] for row in shots}
     labeled: dict[str, list[str]] = {}
     unlabeled = []

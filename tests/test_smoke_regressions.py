@@ -7,8 +7,20 @@ import unittest
 from unittest.mock import patch
 
 from replica_pipeline import (action_adaptations, asr_verify, automation, h3_submit, hypit_bridge,
-                              pipeline, size_lock, smoke, still_qa, vlm_review)
+                              pipeline, review_policy, size_lock, smoke, still_qa, vlm_review)
 from replica_pipeline.vlm_review import write_json
+
+
+def short_line_asr(prefix="都", *, fragment_end=.273, fragment_score=.5):
+    words = [
+        {"word": prefix, "start": .031, "end": .132, "score": .801},
+        {"word": "看", "start": .15, "end": .23, "score": .95},
+        {"word": "一", "start": .233, "end": fragment_end, "score": fragment_score},
+        {"word": "下", "start": .29, "end": .4, "score": .95},
+        {"word": "包", "start": .41, "end": .6, "score": .95},
+        {"word": "面", "start": .61, "end": .8, "score": .95},
+    ]
+    return {"passages": [{"text": " ".join(word["word"] for word in words), "words": words}]}
 
 
 class SmokeRegressionTests(unittest.TestCase):
@@ -159,7 +171,7 @@ class SmokeRegressionTests(unittest.TestCase):
             with patch.object(automation, "product_refs", return_value=([source], None)), \
                     patch.object(automation, "extract_review_frame", return_value=source), \
                     patch.object(automation, "build_review_sheet", return_value=source), \
-                    patch.object(automation, "invoke_vlm", side_effect=[(beat, "codex:test"), (focus, "codex:test")]), \
+                    patch.object(automation, "invoke_vlm", side_effect=[(beat, "codex:test"), (focus, "codex:test")] * 2), \
                     patch.object(automation, "propose_adaptations") as propose:
                 with self.assertRaisesRegex(automation.StageFailure, "1.18333") as error:
                     automation.beat_plan(film)
@@ -180,11 +192,11 @@ class SmokeRegressionTests(unittest.TestCase):
                 beat = {"job": "Sweep one hand across the green backpack", "product_conflict_note": "",
                         "source_internal_cut": True, "source_internal_cut_times": [1.5]}
                 focus = {"reviews": [{"decision": decision, "reason": "The caption changes as the hand sweeps."}]}
+                responses = [(beat, "codex:test"), (focus, "codex:test")]
                 with patch.object(automation, "product_refs", return_value=([source], None)), \
                         patch.object(automation, "extract_review_frame", return_value=source), \
                         patch.object(automation, "build_review_sheet", return_value=source), \
-                        patch.object(automation, "invoke_vlm", side_effect=[(beat, "codex:test"),
-                                                                           (focus, "codex:test")]) as invoke, \
+                        patch.object(automation, "invoke_vlm", side_effect=responses * (1 if accepted else 2)) as invoke, \
                         patch.object(automation, "propose_adaptations"), \
                         patch.object(pipeline, "load_source_regions", return_value=regions):
                     if accepted:
@@ -202,7 +214,7 @@ class SmokeRegressionTests(unittest.TestCase):
                         self.assertEqual(error.exception.categories, ["source_cut"])
                         self.assertFalse((film / "prompts/S01.txt").exists())
                 self.assertIn("Ignore burned-in subtitles, captions", invoke.call_args.args[1])
-                self.assertEqual(len(list((film / "qa/vlm-raw").glob("*.json"))), 2)
+                self.assertEqual(len(list((film / "qa/vlm-raw").glob("*.json"))), 2 if accepted else 4)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required")
     def test_review_frame_clamps_to_final_decodable_ntsc_frame(self):
@@ -250,13 +262,18 @@ class SmokeRegressionTests(unittest.TestCase):
                 with self.assertRaises(automation.StageFailure) as error:
                     automation.beat_plan(film)
             self.assertEqual(error.exception.categories, ["product_conflict"])
-            propose.assert_called_once()
+            self.assertEqual(propose.call_count, 2)
             self.assertFalse((film / "prompts/S01.txt").exists())
 
     def test_side_pocket_action_uses_kit_fact_and_smaller_prop(self):
         with TemporaryDirectory() as directory:
             film = Path(directory)
             source, _ = self.set_up_shot(film, duration=2.2)
+            write_json(film / "qa/cuts.json", {"cuts": []})
+            write_json(film / "qa/source-regions.json", {
+                "source_sha256": automation.file_sha256(source), "text_regions": [], "product_regions": [],
+                "segments": [{"t0": 0, "t1": 2.2, "kind": "product_demo"}],
+            })
             ref = film / "side-studio.png"
             ref.touch()
             write_json(film / "qa/PRODUCT-REFS.json", {"clean": [ref.name]})
@@ -483,6 +500,649 @@ class SmokeRegressionTests(unittest.TestCase):
                       hook_kept=True, own_changes_necessary=True, reason="", issues=[])
         return source, {"shots": rows, "closeness": "other"}, draft, passed
 
+    def test_meaning_ignores_only_short_low_score_asr_fragments(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            write_json(film / automation.PLAN_NAME, {"shots": [{"id": "S01", "beat": {}, "spoken": "看下包面。"}]})
+            video = film / "shots/S01.mp4"
+            video.parent.mkdir()
+            video.write_bytes(b"video")
+            asr = film / "qa/asr/S01.json"
+            unfiltered_issues = ["excessive speech edit distance", "number or negation changed",
+                                 "added spoken words: 都", "added spoken words: #1"]
+            for prefix, end, score, expected in (
+                ("", .273, .5, []),
+                ("都", .273, .5, ["added spoken words: 都"]),
+                ("都", .283, .5, unfiltered_issues),
+                ("都", .273, .51, unfiltered_issues),
+            ):
+                with self.subTest(prefix=prefix, end=end, score=score):
+                    write_json(asr, short_line_asr(prefix, fragment_end=end, fragment_score=score))
+                    result = asr_verify.verify_shot_meaning(film, "S01", asr_path=asr)
+                    self.assertEqual(result["verdict"], "FAIL" if expected else "PASS")
+                    self.assertIn("一", result["recognized"])
+                    self.assertEqual(result["issues"], expected)
+
+    def test_meaning_keeps_short_low_score_numeral_in_scripted_line(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            spoken = "一眼就能看出来，走线再细一点。"
+            write_json(film / automation.PLAN_NAME, {"shots": [{"id": "S01", "beat": {}, "spoken": spoken}]})
+            video = film / "shots/S01.mp4"
+            video.parent.mkdir()
+            video.write_bytes(b"video")
+            asr = film / "qa/asr/S01.json"
+            write_json(asr, {"passages": [{"text": spoken, "words": [
+                {"word": "一眼就能看出来，走线再细"},
+                {"word": "一", "start": 5.687, "end": 5.727, "score": .5},
+                {"word": "点。"},
+            ]}]})
+
+            result = asr_verify.verify_shot_meaning(film, "S01", asr_path=asr)
+
+            self.assertEqual(result["issues"], [])
+            self.assertEqual(result["verdict"], "PASS")
+            self.assertEqual(asr_verify.validate_meaning_lock_data(film, ["S01"]), [])
+
+    def test_autorun_silences_only_short_rewritten_shots_with_consistent_added_speech(self):
+        for sec, prefixes, resumed in ((.9, "都都都都", True), (.9, "都都都都", False),
+                                        (1, "都都都都", True), (1.2, "都都都都", True),
+                                        (.9, "都都都就", True)):
+            with self.subTest(sec=sec, prefixes=prefixes, resumed=resumed), TemporaryDirectory() as directory:
+                film = Path(directory)
+                sid, seed, repaired_seed = "S02", 83, 10056
+                source, base, draft, passed = self.script_vo_retry_fixture(
+                    film, ("你看这款粉格包", "看下包面", "喜欢的拍一个"))
+                base["source_basis"] = "beat sheet"
+                for row in base["shots"]:
+                    row["beat"]["shot_size"] = "medium"
+                base["shots"][1].update(sec=sec, t1=3 + sec)
+                base["shots"][1]["beat"]["t1"] = 3 + sec
+                write_json(film / automation.beats.SHEET, {})
+                write_json(film / "qa/SIZE-LOCK.json", {"physical_cm": {"w": 20, "h": 30, "d": 10}})
+                write_json(film / "qa/PRODUCT-REFS.json", {"clean": ["product.jpg"], "size_diagram": "diagram.jpg"})
+                for rel in ("product.jpg", "diagram.jpg", "first-frames/h3/S02-first.jpg", "qa/voice-lock/S01-voice.wav"):
+                    asset = film / rel
+                    asset.parent.mkdir(parents=True, exist_ok=True)
+                    asset.write_bytes(rel.encode())
+                state = {**pipeline.blank_state("test"), "closeness": "other"}
+                state["vo_pronunciation_repair"] = {
+                    "base_seed": seed, "seed": repaired_seed, "repaired_shot_ids": [sid],
+                    "feedback": [{"id": sid, "prior_line": "看看包面。", "repeated_added_word": "都",
+                                  "repeated_misread": []}],
+                }
+                for stage in pipeline.STAGE_ORDER[:4]:
+                    state["stages"][stage]["status"] = "pass"
+                if resumed:
+                    state["stages"]["5_h3"]["status"] = "fail"
+                pipeline.save(film, state)
+                plan_path = film / automation.PLAN_NAME
+                with patch.object(automation.beats, "film_plan_base", side_effect=lambda _: json.loads(json.dumps(base))), \
+                        patch.object(automation, "extract_review_frame", return_value=source), \
+                        patch.object(automation, "invoke_vlm", side_effect=[(draft, "codex:test"), (passed, "codex:test")]):
+                    # The draft here is the already-approved rewrite.
+                    with patch.object(pipeline, "load", return_value={"vo_pronunciation_repair": {}}):
+                        automation.vo_adapt(film)
+                plan = json.loads(plan_path.read_text())
+                for row in plan["shots"]:
+                    row["generation_mode"] = {"mode": "beat"}
+                jobs = {"shots": [{"id": row["id"], "job": "Show the front of the bag.", "adaptation_reason": ""}
+                                  for row in plan["shots"]]}
+                job_inputs = {**automation._beat_job_inputs(film, plan["shots"]),
+                              "image_sha256": [automation.file_sha256(film / "product.jpg")]}
+                raw = vlm_review.save_raw(film, "FILM", "passing-jobs", "beat-jobs", jobs, "codex:test", job_inputs)
+                automation._apply_beat_jobs(plan, jobs, {"provider": "codex:test", "raw": raw})
+                write_json(plan_path, plan)
+                row = plan["shots"][1]
+                meta = h3_submit._generation_inputs(film, row, beat_version=9)[3]
+                prompt = film / f"prompts/{sid}.txt"
+                prompt.parent.mkdir()
+                prompt.write_text(h3_submit.shot_prompt(film, row, "beat", 2) + "\n")
+                active = film / f"shots/{sid}.mp4"
+                task_path = film / f"tasks/{sid}.task.json"
+                attempts, rejected = [], []
+                for slot, prefix in enumerate(prefixes):
+                    active.parent.mkdir(exist_ok=True)
+                    active.write_bytes(f"rejected video {slot}".encode())
+                    digest = automation.file_sha256(active)
+                    task = {**meta, "shot": sid, "task_id": f"rejected-{slot}", "state": "DOWNLOADED",
+                            "sha256": digest, "acceptance": "FAIL", "duration_requested": sec,
+                            "seed": repaired_seed + slot * 1000, "failure_categories": ["asr_meaning"],
+                            "generation": {"base_seed": repaired_seed, "attempt": slot}}
+                    write_json(task_path, task)
+                    write_json(film / f"qa/asr/{sid}.json", {**short_line_asr(prefix), "video_sha256": digest})
+                    meaning = asr_verify.verify_shot_meaning(film, sid)
+                    self.assertEqual(meaning["verdict"], "FAIL")
+                    issues = [f"{sid}: ASR meaning failed: excessive speech edit distance"]
+                    item = h3_submit.archive_current_shot(film, sid, issues=issues, clear_active=slot < 3)
+                    rejected.append(item["task"])
+                    attempts.append({"seed": task["seed"], "candidate": item["video"], "task_id": task["task_id"],
+                                     "issues": issues, "failure_categories": ["asr_meaning"]})
+                failure = {"ok": False, "shot": sid, "attempts": attempts, "prompt_sha256": meta["prompt_sha256"]}
+
+                def exhausted():
+                    write_json(film / h3_submit.FAILURES_NAME, {"shots": {sid: attempts}})
+                    return failure
+
+                if resumed:
+                    exhausted()
+                original_validate = pipeline._validate_stage
+
+                def validate(film, stage, **kwargs):
+                    return original_validate(film, stage, **kwargs) if stage in pipeline.STAGE_ORDER[1:3] else []
+
+                def generate(film, *, base_seed, provider):
+                    self.assertEqual(base_seed, repaired_seed)
+                    updated_rows = json.loads(plan_path.read_text())["shots"]
+                    updated = updated_rows[1]
+                    if not updated["silent"]:
+                        return exhausted()
+                    self.assertEqual(updated["spoken"], "")
+                    self.assertEqual(updated["job"], row["job"])
+                    self.assertEqual(updated["sec"], row["sec"])
+                    self.assertFalse(active.exists())
+                    self.assertFalse(task_path.exists())
+                    self.assertIn("Dialogue: none.", prompt.read_text())
+                    self.assertNotIn("<d>", prompt.read_text())
+                    new_prompt, _, voice, inputs = h3_submit._generation_inputs(film, updated)
+                    self.assertIn("Dialogue: none.", new_prompt)
+                    self.assertEqual(inputs["role"], "")
+                    self.assertIsNone(voice)
+                    self.assertEqual(updated_rows[2], plan["shots"][2])
+                    with patch.object(h3_submit, "pipeline_require"), \
+                            patch.object(h3_submit, "_check_downloaded_shot") as check:
+                        self.assertIsNone(h3_submit._recheck_shot(film, updated, provider)["candidate_id"])
+                    check.assert_not_called()
+                    return {"ok": True, "complete": True}
+
+                with patch.object(automation.beats, "film_plan_base", side_effect=lambda _: json.loads(json.dumps(base))), \
+                        patch.object(automation, "invoke_vlm") as invoke, patch.object(h3_submit, "req") as request, \
+                        patch.object(automation, "generate", side_effect=generate) as h3:
+                    for stage in pipeline.STAGE_ORDER[1:3]:
+                        self.assertEqual(original_validate(film, stage, record=True, state=state["stages"][stage]), [])
+                    pipeline.save(film, state)
+                    with patch.object(pipeline, "_validate_stage", side_effect=validate):
+                        result = automation.autorun(film, resume_after=4 if resumed else 1)
+                invoke.assert_not_called()
+                request.assert_not_called()
+                silent = sec < 1 and prefixes == "都都都都"
+                self.assertEqual(result["verdict"], "PASS" if silent else "FAIL", result)
+                self.assertEqual(h3.call_count, 2 if silent and not resumed else 1)
+                self.assertEqual(json.loads(plan_path.read_text())["shots"][1]["silent"], silent)
+                for archived in rejected:
+                    self.assertEqual(json.loads((film / archived).read_text())["acceptance"], "FAIL")
+                self.assertEqual(json.loads((film / "qa/H3-MEANING.json").read_text())["shots"][sid]["verdict"], "FAIL")
+
+    def test_autorun_silences_subsecond_asr_only_exhaustion_without_vo_repair(self):
+        cases = [(None, False), (None, True)] + [(problem, False) for problem in (
+            "visual failure", "different prompt", "different seed", "different size",
+            "stale ASR", "missing retry slot", "different active video")]
+        for problem, resumed in cases:
+            with self.subTest(problem=problem, resumed=resumed), TemporaryDirectory() as directory:
+                film = Path(directory)
+                seed, short_ids = 83, ("S26", "S27")
+                source, base, draft, passed = self.script_vo_retry_fixture(film, ("看看这款", "这个", "这个"))
+                base["source_basis"] = "beat sheet"
+                for index, (sid, row, vo) in enumerate(zip(("S01", *short_ids), base["shots"], draft["shots"])):
+                    row["id"] = vo["id"] = sid
+                    row["beat"]["shot_size"] = "medium"
+                    if index:
+                        row["t1"] = row["beat"]["t1"] = row["t0"] + .367
+                        row["sec"] = .367
+                        vo["spoken"] = "这个"
+                write_json(film / automation.beats.SHEET, {})
+                write_json(film / "qa/SIZE-LOCK.json", {"physical_cm": {"w": 20, "h": 30, "d": 10}})
+                write_json(film / "qa/PRODUCT-REFS.json", {"clean": ["product.jpg"], "size_diagram": "diagram.jpg"})
+                for rel in ("product.jpg", "diagram.jpg", "first-frames/h3/S26-first.jpg",
+                            "first-frames/h3/S27-first.jpg", "shots/S01.mp4", "qa/voice-lock/S01-voice.wav"):
+                    asset = film / rel
+                    asset.parent.mkdir(parents=True, exist_ok=True)
+                    asset.write_bytes(rel.encode())
+                accepted_task = film / "tasks/S01.task.json"
+                write_json(accepted_task, {"acceptance": "PASS", "task_id": "accepted"})
+                original_task = accepted_task.read_bytes()
+                write_json(film / "qa/H3-VISUAL-LOCK.json", {"shots": {"S01": {"status": "PASS"}}})
+                state = {**pipeline.blank_state("test"), "closeness": "other"}
+                for stage in pipeline.STAGE_ORDER[:4]:
+                    state["stages"][stage]["status"] = "pass"
+                pipeline.save(film, state)
+                plan_path = film / automation.PLAN_NAME
+
+                with patch.object(automation.beats, "film_plan_base", side_effect=lambda _: json.loads(json.dumps(base))), \
+                        patch.object(automation, "extract_review_frame", return_value=source), \
+                        patch.object(automation, "invoke_vlm", side_effect=[(draft, "codex:test"), (passed, "codex:test")]):
+                    automation.vo_adapt(film)
+                plan = json.loads(plan_path.read_text())
+                for row in plan["shots"]:
+                    row["generation_mode"] = {"mode": "beat"}
+                job = "Show the product front. The presenter says “这个”."
+                jobs = {"shots": [{"id": row["id"], "job": job if row["id"] in short_ids else "Show the product.",
+                                  "adaptation_reason": ""} for row in plan["shots"]]}
+                job_inputs = {**automation._beat_job_inputs(film, plan["shots"]),
+                              "image_sha256": [automation.file_sha256(film / "product.jpg")]}
+                raw = vlm_review.save_raw(film, "FILM", "passing-jobs", "beat-jobs", jobs, "codex:test", job_inputs)
+                automation._apply_beat_jobs(plan, jobs, {"provider": "codex:test", "raw": raw})
+                write_json(plan_path, plan)
+                accepted_prompt = film / "prompts/S01.txt"
+                accepted_prompt.parent.mkdir()
+                for row in plan["shots"]:
+                    (accepted_prompt.parent / f"{row['id']}.txt").write_text(h3_submit.shot_prompt(film, row, "beat", 2) + "\n")
+                original_prompt = accepted_prompt.read_bytes()
+
+                def exhaust(row):
+                    sid = row["id"]
+                    video, task_path = film / f"shots/{sid}.mp4", film / f"tasks/{sid}.task.json"
+                    meta = h3_submit._generation_inputs(film, row, beat_version=h3_submit.BEAT_RETRY_VERSION)[3]
+                    attempts = []
+                    for slot in range(h3_submit.MAX_ATTEMPTS):
+                        video.write_bytes(f"{sid} video {slot}".encode())
+                        digest = automation.file_sha256(video)
+                        task = {**meta, "shot": sid, "task_id": f"{sid}-{slot}", "state": "NEEDS_ACCEPTANCE",
+                                "download_sha256": digest, "acceptance": "FAIL", "duration_requested": row["sec"],
+                                "seed": seed + slot * 1000, "failure_categories": ["asr_meaning"],
+                                "generation": {"base_seed": seed, "attempt": slot}}
+                        if slot == 1:
+                            if problem == "visual failure":
+                                task["failure_categories"].append("beat_action")
+                            elif problem == "different prompt":
+                                task["prompt_sha256"] = "0" * 64
+                            elif problem == "different seed":
+                                task["generation"]["base_seed"] += 1
+                            elif problem == "different size":
+                                task["h3_size"] = {"width": 720, "height": 1280}
+                            elif problem == "missing retry slot":
+                                task["generation"]["attempt"] = 0
+                        write_json(task_path, task)
+                        asr_path = film / f"qa/asr/{sid}.json"
+                        write_json(asr_path, {"text": "謝謝大家" if slot % 2 else "take off", "video_sha256": digest})
+                        meaning = asr_verify.verify_shot_meaning(film, sid)
+                        self.assertIn("low ordered speech coverage", meaning["issues"])
+                        item = h3_submit.archive_current_shot(
+                            film, sid, issues=meaning["issues"], clear_active=slot < h3_submit.MAX_ATTEMPTS - 1,
+                            visual_status="FAIL" if task["failure_categories"] != ["asr_meaning"] else "PASS")
+                        if slot == 1 and problem == "stale ASR":
+                            write_json((film / item["video"]).with_name("asr.json"), {"text": "take off", "video_sha256": "0" * 64})
+                        attempts.append({"candidate": item["video"], "task_id": task["task_id"],
+                                         "issues": meaning["issues"], "failure_categories": task["failure_categories"]})
+                    if problem == "different active video":
+                        video.write_bytes(b"other video")
+                    write_json(film / h3_submit.FAILURES_NAME, {"shots": {sid: attempts}})
+                    return {"ok": False, "shot": sid, "attempts": attempts, "prompt_sha256": meta["prompt_sha256"]}
+
+                def generate(film, *, base_seed, provider):
+                    self.assertEqual(base_seed, seed)
+                    rows = json.loads(plan_path.read_text())["shots"]
+                    for row in rows[1:]:
+                        sid = row["id"]
+                        if not row["silent"]:
+                            return exhaust(row)
+                        self.assertEqual(row["job"], job)
+                        self.assertEqual(row["silent_speech_repair"]["reason"], "subsecond_asr_exhausted")
+                        self.assertEqual(len(row["silent_speech_repair"]["attempts"]), h3_submit.MAX_ATTEMPTS)
+                        self.assertFalse((film / f"tasks/{sid}.task.json").exists())
+                        self.assertFalse((film / f"shots/{sid}.mp4").exists())
+                        generated = h3_submit._generation_inputs(film, row)[0]
+                        for prompt in (generated, (film / f"prompts/{sid}.txt").read_text()):
+                            self.assertNotRegex(prompt, r"这个|presenter says|<d>")
+                            self.assertIn("Dialogue: none.", prompt)
+                    return {"ok": True, "complete": True}
+
+                original_validate = pipeline._validate_stage
+
+                def validate(film, stage, **kwargs):
+                    return original_validate(film, stage, **kwargs) if stage in pipeline.STAGE_ORDER[1:3] else []
+
+                with patch.object(automation.beats, "film_plan_base", side_effect=lambda _: json.loads(json.dumps(base))), \
+                        patch.object(automation, "generate", side_effect=generate) as h3:
+                    for stage in pipeline.STAGE_ORDER[1:3]:
+                        self.assertEqual(original_validate(film, stage, record=True, state=state["stages"][stage]), [])
+                    if resumed:
+                        exhaust(plan["shots"][1])
+                        state["stages"]["5_h3"]["status"] = "fail"
+                    pipeline.save(film, state)
+                    with patch.object(pipeline, "_validate_stage", side_effect=validate):
+                        result = automation.autorun(film, resume_after=4, seed=seed)
+                    saved = pipeline.load(film)
+                    self.assertEqual(original_validate(film, "3_beat_plan", state=saved["stages"]["3_beat_plan"]), [])
+
+                self.assertEqual(result["verdict"], "PASS" if problem is None else "FAIL", result)
+                self.assertEqual(h3.call_count, 3 - resumed if problem is None else 1)
+                self.assertNotIn("vo_pronunciation_repair", saved)
+                self.assertEqual(accepted_task.read_bytes(), original_task)
+                self.assertEqual(accepted_prompt.read_bytes(), original_prompt)
+                self.assertEqual((film / "shots/S01.mp4").read_bytes(), b"shots/S01.mp4")
+
+    def test_autorun_repairs_repeated_added_word_only_after_exact_dialogue_exhaustion(self):
+        cases = (
+            ("repair", 15, (2, 3), ("都", "都"), "瞧瞧包面。", "3_beat_plan"),
+            ("still contains extra word", 15, (2, 3), ("都", "都"), "都瞧瞧包面。", "2_vo_adapt"),
+            ("same dialogue", 15, (2, 3), ("都", "都"), "看看包面！", "2_vo_adapt"),
+            ("budget remains", 15, (0, 1), ("都", "都"), None, "5_h3"),
+            ("earlier version", 9, (2, 3), ("都", "都"), None, "5_h3"),
+            ("different words", 15, (2, 3), ("都", "就"), None, "5_h3"),
+            ("word changes after a matching pair", 15, (1, 2, 3), ("都", "都", "就"), None, "5_h3"),
+            ("multiple added characters", 15, (2, 3), ("这 都", "这 都"), None, "5_h3"),
+            ("duplicate task", 15, (2, 3), ("都", "都"), None, "5_h3"),
+            ("different prompts", 15, (2, 3), ("都", "都"), None, "5_h3"),
+            ("additional ASR issue", 15, (2, 3), ("都", "都"), None, "5_h3"),
+            ("additional category", 15, (2, 3), ("都", "都"), None, "5_h3"),
+        )
+        for case, version, slots, words, replacement, expected_stage in cases:
+            with self.subTest(case=case), TemporaryDirectory() as directory:
+                film = Path(directory)
+                source, base, draft, passed = self.script_vo_retry_fixture(
+                    film, ("你看这款粉格包", "看看包面", "喜欢的拍一个"))
+                state = {**pipeline.blank_state("test"), "closeness": "other"}
+                for stage in pipeline.STAGE_ORDER[:4]:
+                    state["stages"][stage]["status"] = "pass"
+                state["stages"]["5_h3"]["status"] = "fail"
+                pipeline.save(film, state)
+
+                plan = {"shots": [{**row, **vo, "job": "Show the front of the bag.", "adaptation_reason": "",
+                                   "generation_mode": {"mode": "beat"}, "silent": False,
+                                   "beat": {**row["beat"], "shot_size": "medium"}}
+                                  for row, vo in zip(base["shots"], draft["shots"])]}
+                write_json(film / automation.PLAN_NAME, plan)
+                raw = vlm_review.save_raw(film, "FILM", "passing-vo", "vo-adapt", draft, "codex:test", {})
+                write_json(film / "qa/vo-density.json", {"provider": "codex:test", "raw": raw})
+                write_json(film / "qa/SIZE-LOCK.json", {"physical_cm": {"w": 20, "h": 30, "d": 10}})
+                write_json(film / "qa/PRODUCT-REFS.json", {"clean": ["product.jpg"], "size_diagram": "diagram.jpg"})
+                for rel in ("product.jpg", "diagram.jpg", "first-frames/h3/S02-first.jpg", "qa/voice-lock/S01-voice.wav"):
+                    asset = film / rel
+                    asset.parent.mkdir(parents=True, exist_ok=True)
+                    asset.write_bytes(rel.encode())
+                first, target, last = draft["shots"]
+                for sid in (first["id"], last["id"]):
+                    write_json(film / f"tasks/{sid}.task.json", {"acceptance": "PASS"})
+                meta = h3_submit._generation_inputs(film, plan["shots"][1], beat_version=version)[3]
+                failures = []
+                for i, (slot, word) in enumerate(zip(slots, words)):
+                    task_id = f"h3-{0 if case == 'duplicate task' else i}"
+                    candidate = Path(f"shots/candidates/S02/attempt-{7 + i:03d}/S02.mp4")
+                    issues = [f"S02: ASR meaning failed: added spoken words: {word}"]
+                    categories = ["asr_meaning"]
+                    if i and case == "additional ASR issue":
+                        issues[0] += ", low ordered speech coverage"
+                    if i and case == "additional category":
+                        categories.append("beat_intent")
+                    failures.append({"seed": 83 + slot * 1000, "candidate": str(candidate), "task_id": task_id,
+                                     "issues": issues, "failure_categories": categories})
+                    write_json(film / candidate.with_suffix(".task.json"), {
+                        **meta, "shot": "S02", "task_id": task_id, "acceptance": "FAIL",
+                        "generation": {"base_seed": 83, "attempt": slot},
+                        "prompt_sha256": "a" * 64 if i and case == "different prompts" else meta["prompt_sha256"],
+                    })
+                    (film / candidate).write_bytes(b"rejected video")
+                rejected_task = film / candidate.with_suffix(".task.json")
+                write_json(film / "tasks/S02.task.json", json.loads(rejected_task.read_text()))
+                write_json(film / h3_submit.FAILURES_NAME, {"shots": {"S02": failures}})
+
+                spoken = replacement or target["spoken"]
+                revised = {**target, "spoken": spoken,
+                           "clause_mapping": [{**target["clause_mapping"][0], "remake_clause": spoken}]}
+                proposed = {**draft, "shots": [first, revised, last]}
+
+                def run_stage(film, stage, **kwargs):
+                    if stage == "2_vo_adapt":
+                        return automation.vo_adapt(film, provider=kwargs["provider"])
+                    raise automation.StageFailure("Stop after checking the VO path")
+
+                def model(images, prompt, schema, *, kind, **kwargs):
+                    return (proposed if kind == "vo-adapt" else passed), "codex:test"
+
+                with patch.object(automation.beats, "film_plan_base", return_value=base), \
+                        patch.object(automation, "extract_review_frame", return_value=source), \
+                        patch.object(automation, "invoke_vlm", side_effect=model) as invoke, \
+                        patch.object(pipeline, "_validate_stage", return_value=[]), \
+                        patch.object(automation, "_run_stage", side_effect=run_stage):
+                    result = automation.autorun(film, resume_after=1)
+
+                self.assertEqual(result.get("failure_stage"), expected_stage, result)
+                repair = pipeline.load(film).get("vo_pronunciation_repair")
+                if replacement is None:
+                    self.assertIsNone(repair)
+                    invoke.assert_not_called()
+                else:
+                    item, = repair["feedback"]
+                    self.assertEqual(item["id"], "S02")
+                    self.assertEqual(item["prior_line"], "看看包面。")
+                    self.assertEqual(item["repeated_added_word"], "都")
+                    self.assertEqual(repair["accepted"], ["S01", "S03"])
+                    self.assertEqual(repair["protected_vo"], [first, last])
+                    self.assertIn("都", invoke.call_args_list[0].args[1])
+                    if expected_stage == "2_vo_adapt":
+                        self.assertIn("都" if case == "still contains extra word" else "revise the line", result["reason"])
+                        self.assertEqual(invoke.call_count, automation.VO_ATTEMPTS + 1)
+                    else:
+                        saved = json.loads((film / automation.PLAN_NAME).read_text())["shots"]
+                        self.assertEqual([row["spoken"] for row in saved], [first["spoken"], "瞧瞧包面。", last["spoken"]])
+                        self.assertIn('"prior_line": "看看包面。"', invoke.call_args_list[1].args[1])
+                self.assertEqual(json.loads((film / "tasks/S02.task.json").read_text())["acceptance"], "FAIL")
+                self.assertEqual((film / candidate).read_bytes(), b"rejected video")
+
+    def test_autorun_rewrites_only_the_previously_repaired_shot_for_a_new_misread(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            prior_line = "再看正面这块贴布。"
+            current_line = "再看包上这块贴布。"
+            new_line = "再看包上的贴布。"
+            source, base, draft, passed = self.script_vo_retry_fixture(
+                film, ("你看这款粉格包",) * 21 + ("", prior_line.rstrip("。"), "喜欢就下单"))
+            draft["shots"][21].update(spoken="", role="", clause_mapping=[])
+            sid, seed = "S23", 83
+            state = {**pipeline.blank_state("test"), "closeness": "other"}
+            for stage in pipeline.STAGE_ORDER[:4]:
+                state["stages"][stage]["status"] = "pass"
+            state["stages"]["5_h3"]["status"] = "fail"
+            previous_repair = {
+                "seed": seed + 9973, "base_seed": seed, "repaired_shot_ids": [sid],
+                "feedback": [{"id": sid, "prior_line": prior_line, "repeated_misread": ["正面"]}],
+            }
+            archive = "qa/vo-repair-history/previous"
+            write_json(film / archive / "PIPELINE.json", {"vo_pronunciation_repair": previous_repair})
+            state["vo_pronunciation_repair"] = {
+                **previous_repair, "seed": seed + 2 * 9973, "archive": archive, "repaired_shot_ids": ["S21", sid],
+                "feedback": [{"id": "S21", "prior_line": "你瞧这只粉格包。", "repeated_misread": ["只"]}],
+            }
+            pipeline.save(film, state)
+            protected = draft["shots"][:22]
+            target, last = draft["shots"][22:]
+
+            def reword(line):
+                revised = {**target, "spoken": line, "clause_mapping": [
+                    {**target["clause_mapping"][0], "remake_clause": line}]}
+                return {**draft, "shots": [*protected, revised, last]}
+
+            jobs = [{"id": row["id"], "job": "Show the bag", "adaptation_reason": ""} for row in base["shots"]]
+            current = reword(current_line)
+            write_json(film / automation.PLAN_NAME, {"shots": [
+                {**row, **vo, **job} for row, vo, job in zip(base["shots"], current["shots"], jobs)]})
+            raw = vlm_review.save_raw(film, "FILM", "passing-vo", "vo-adapt", current, "codex:test", {})
+            write_json(film / "qa/vo-density.json", {"provider": "codex:test", "raw": raw})
+            for row in protected:
+                write_json(film / f"tasks/{row['id']}.task.json", {"acceptance": "PASS"})
+            accepted_tasks = {path: path.read_bytes() for path in (film / "tasks").glob("*.task.json")}
+            compared = asr_verify.compare_meaning(current_line, current_line.replace("块", "款"), strict_additions=True)
+            self.assertEqual(compared["verdict"], "FAIL")
+            self.assertEqual(compared["issues"], ["changed words: 块 → 款"])
+            self.assertEqual(compared["homophones_accepted"], [])
+
+            def save_exhaustion(issue):
+                detail = f"{sid}: ASR meaning failed: {issue}; VLM video review failed: side lighting, patch seam, carry pose"
+                attempts = [{"task_id": f"take-{slot}", "issues": [detail],
+                             "failure_categories": ["asr_meaning", "carry_pose"]} for slot in range(4)]
+                write_json(film / h3_submit.FAILURES_NAME, {"shots": {sid: attempts}})
+                return {"ok": False, "shot": sid, "attempts": attempts}
+
+            exhausted = save_exhaustion(compared["issues"][0])
+            failures = json.loads((film / h3_submit.FAILURES_NAME).read_text())
+            failures["shots"]["S24"] = [{"issues": ["S24: ASR meaning failed: changed words: 喜 → 几"],
+                                         "failure_categories": ["asr_meaning"]}] * 2
+            write_json(film / h3_submit.FAILURES_NAME, failures)
+            write_json(film / automation.REPORT_NAME, {"verdict": "FAIL", "failure_stage": "5_h3"})
+            failed_task = film / f"tasks/{sid}.task.json"
+            write_json(failed_task, {"acceptance": "FAIL", "generation_version": 9, "task_id": "take-3"})
+            rejected = film / f"shots/{sid}.mp4"
+            rejected.parent.mkdir()
+            rejected.write_bytes(b"failed take")
+            old_task = failed_task.read_bytes()
+            drafts = iter((current, reword("你看包正面的贴布。"), reword(new_line)))
+
+            real_run_stage = automation._run_stage
+
+            def run_stage(film, stage, **kwargs):
+                if stage in {"2_vo_adapt", "5_h3"}:
+                    return real_run_stage(film, stage, **kwargs)
+
+            def model(images, prompt, schema, *, kind, **kwargs):
+                return (next(drafts) if kind == "vo-adapt" else passed), "codex:test"
+
+            with patch.object(automation.beats, "film_plan_base", return_value=base), \
+                    patch.object(automation, "extract_review_frame", return_value=source), \
+                    patch.object(automation, "invoke_vlm", side_effect=model) as invoke, \
+                    patch.object(pipeline, "_validate_stage", return_value=[]), \
+                    patch.object(automation, "generate", side_effect=lambda *args, **kwargs: exhausted), \
+                    patch.object(automation, "_run_stage", side_effect=run_stage):
+                result = automation.autorun(film, resume_after=1, seed=seed)
+                self.assertEqual(result.get("failure_stage"), "5_h3", result)
+                self.assertEqual(invoke.call_count, 4)
+                repair = pipeline.load(film)["vo_pronunciation_repair"]
+                item, = repair["feedback"]
+                self.assertEqual((item["id"], item["prior_line"], item["repeated_misread"]), (sid, current_line, ["块"]))
+                self.assertEqual(repair["second_repair_shot_id"], sid)
+                self.assertEqual(repair["accepted"], [row["id"] for row in protected])
+                self.assertEqual(repair["protected_vo"], [*protected, last])
+                self.assertEqual(repair["visual_jobs"], jobs)
+                archived = json.loads((film / repair["archive"] / "AUTORUN.json").read_text())
+                self.assertEqual(archived["verdict"], "FAIL")
+                attempts = json.loads((film / automation.VO_RUN).read_text())["attempts"]
+                self.assertIn("revise the line", attempts[0]["reason"])
+                self.assertIn("avoid the fragment '正面'", attempts[1]["reason"])
+                for call in invoke.call_args_list:
+                    if call.kwargs["kind"] == "vo-adapt":
+                        self.assertIn('"avoid_fragments": ["正面", "块"]', call.args[1])
+                saved_plan = (film / automation.PLAN_NAME).read_bytes()
+                self.assertEqual([row["spoken"] for row in json.loads(saved_plan)["shots"]],
+                                 [row["spoken"] for row in reword(new_line)["shots"]])
+
+                for issue in ("changed words: 块 → 款", "changed words: 包 → 跑"):
+                    with self.subTest(issue=issue):
+                        exhausted = save_exhaustion(issue)
+                        result = automation.autorun(film, resume_after=1, seed=seed)
+                        self.assertEqual(result.get("failure_stage"), "5_h3", result)
+                        self.assertEqual(invoke.call_count, 4)
+                        self.assertEqual(pipeline.load(film)["vo_pronunciation_repair"], repair)
+                        self.assertEqual((film / automation.PLAN_NAME).read_bytes(), saved_plan)
+
+            self.assertEqual({path: path.read_bytes() for path in accepted_tasks}, accepted_tasks)
+            self.assertEqual(failed_task.read_bytes(), old_task)
+            self.assertEqual(rejected.read_bytes(), b"failed take")
+
+    def test_autorun_corrects_a_second_rewrite_that_restored_an_old_fragment(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            sid, seed = "S23", 83
+            first_line = "你看包正面这块贴布。"
+            second_line = "你看包上这块贴布。"
+            current_line = "你们看，包正面有美乐蒂贴布。"
+            new_line = "你看包上有美乐蒂贴布。"
+            source, base, draft, passed = self.script_vo_retry_fixture(
+                film, ("你看这款粉格包",) * 22 + (first_line.rstrip("。"), "喜欢就下单"))
+            index = 22
+
+            def reword(line):
+                target = draft["shots"][index]
+                revised = {**target, "spoken": line, "clause_mapping": [
+                    {**target["clause_mapping"][0], "remake_clause": line}]}
+                return {**draft, "shots": [*draft["shots"][:index], revised, *draft["shots"][index + 1:]]}
+
+            first = {"id": sid, "prior_line": first_line, "repeated_misread": ["正面"]}
+            second = {"id": sid, "prior_line": second_line, "repeated_misread": ["块"]}
+            archive = "qa/vo-repair-history/first"
+            write_json(film / archive / "PIPELINE.json", {"vo_pronunciation_repair": {
+                "feedback": [first], "repair_history": {sid: {"count": 1, "feedback": first}},
+            }})
+            state = {**pipeline.blank_state("test"), "closeness": "other"}
+            for stage in pipeline.STAGE_ORDER[:4]:
+                state["stages"][stage]["status"] = "pass"
+            state["stages"]["5_h3"]["status"] = "fail"
+            state["vo_pronunciation_repair"] = {
+                "feedback": [second], "archive": archive, "repair_history": {sid: {"count": 2, "feedback": second}},
+                "second_repair_shot_id": sid, "repaired_shot_ids": [sid], "seed": seed + 2 * 9973, "base_seed": seed,
+            }
+            pipeline.save(film, state)
+
+            current = reword(current_line)
+            write_json(film / automation.PLAN_NAME, {"shots": [
+                {**row, **vo, "job": "Show the bag", "adaptation_reason": ""}
+                for row, vo in zip(base["shots"], current["shots"])]})
+            raw = vlm_review.save_raw(film, "FILM", "passing-vo", "vo-adapt", current, "codex:test", {})
+            write_json(film / "qa/vo-density.json", {"provider": "codex:test", "raw": raw})
+            protected = [row for row in draft["shots"] if row["id"] != sid]
+            accepted_tasks = {film / f"tasks/{row['id']}.task.json": row["id"] for row in protected}
+            for task, shot_id in accepted_tasks.items():
+                write_json(task, {"acceptance": "PASS", "shot": shot_id})
+            failed_task = film / f"tasks/{sid}.task.json"
+            write_json(failed_task, {"acceptance": "FAIL", "generation_version": 9, "task_id": "take-3"})
+            write_json(film / automation.REPORT_NAME, {"verdict": "FAIL", "failure_stage": "5_h3"})
+            old_tasks = {task: task.read_bytes() for task in (*accepted_tasks, failed_task)}
+
+            def save_exhaustion(spoken, original, heard_words):
+                attempts = []
+                for slot, heard in enumerate(heard_words):
+                    result = asr_verify.compare_meaning(spoken, spoken.replace(original, heard), strict_additions=True)
+                    self.assertEqual(result["verdict"], "FAIL")
+                    self.assertEqual(result["issues"], [f"changed words: {original} → {heard}"])
+                    attempts.append({"task_id": f"take-{slot}", "issues": result["issues"],
+                                     "failure_categories": ["asr_meaning"]})
+                write_json(film / h3_submit.FAILURES_NAME, {"shots": {sid: attempts}})
+                return {"ok": False, "shot": sid, "attempts": attempts}
+
+            exhausted = save_exhaustion(current_line, "正", ("粉", "封", "分", "分"))
+            drafts = iter((reword("你看包正面有美乐蒂贴布。"), reword(second_line), reword(new_line)))
+            real_run_stage = automation._run_stage
+
+            def run_stage(film, stage, **kwargs):
+                if stage in {"2_vo_adapt", "5_h3"}:
+                    return real_run_stage(film, stage, **kwargs)
+
+            def model(images, prompt, schema, *, kind, **kwargs):
+                return (next(drafts) if kind == "vo-adapt" else passed), "codex:test"
+
+            with patch.object(automation.beats, "film_plan_base", return_value=base), \
+                    patch.object(automation, "extract_review_frame", return_value=source), \
+                    patch.object(automation, "invoke_vlm", side_effect=model) as invoke, \
+                    patch.object(pipeline, "_validate_stage", return_value=[]), \
+                    patch.object(automation, "generate", side_effect=lambda *args, **kwargs: exhausted), \
+                    patch.object(automation, "_run_stage", side_effect=run_stage):
+                result = automation.autorun(film, resume_after=1, seed=seed)
+                self.assertEqual(result.get("failure_stage"), "5_h3", result)
+                self.assertEqual(invoke.call_count, 4)
+                repair = pipeline.load(film)["vo_pronunciation_repair"]
+                self.assertEqual(repair["repair_history"][sid]["count"], 2)
+                self.assertEqual([item["id"] for item in repair["feedback"]], [sid])
+                self.assertEqual(repair["feedback"][0]["prior_line"], current_line)
+                self.assertEqual(repair["protected_vo"], protected)
+                self.assertEqual(repair["accepted"], [row["id"] for row in protected])
+                attempts = json.loads((film / automation.VO_RUN).read_text())["attempts"]
+                self.assertEqual([attempt["status"] for attempt in attempts], ["fail", "fail", "pass"])
+                self.assertIn("avoid the fragment '正面'", attempts[0]["reason"])
+                self.assertIn("avoid the fragment '块'", attempts[1]["reason"])
+                saved_plan = (film / automation.PLAN_NAME).read_bytes()
+                self.assertEqual([row["spoken"] for row in json.loads(saved_plan)["shots"]],
+                                 [row["spoken"] for row in reword(new_line)["shots"]])
+
+                exhausted = save_exhaustion(new_line, "贴", ("接",) * 4)
+                result = automation.autorun(film, resume_after=1, seed=seed)
+                self.assertEqual(result.get("failure_stage"), "5_h3", result)
+                self.assertEqual(invoke.call_count, 4)
+                self.assertEqual(pipeline.load(film)["vo_pronunciation_repair"], repair)
+                self.assertEqual((film / automation.PLAN_NAME).read_bytes(), saved_plan)
+
+            self.assertEqual({task: task.read_bytes() for task in old_tasks}, old_tasks)
+            archived = json.loads((film / repair["archive"] / "AUTORUN.json").read_text())
+            self.assertEqual(archived["verdict"], "FAIL")
+
     def test_script_vo_retry_includes_reviewer_details_for_failed_flags(self):
         with TemporaryDirectory() as directory:
             film = Path(directory)
@@ -547,7 +1207,7 @@ class SmokeRegressionTests(unittest.TestCase):
             with patch.object(automation.beats, "film_plan_base", return_value=base), \
                     patch.object(automation, "extract_review_frame", return_value=source):
                 with patch.object(automation, "invoke_vlm", side_effect=[
-                        (response, "codex:test") for response in (draft, failed) * automation.VO_ATTEMPTS]):
+                        (response, "codex:test") for response in (draft, failed) * (automation.VO_ATTEMPTS + 1)]):
                     with self.assertRaisesRegex(automation.StageFailure, "structure_match=false"):
                         automation.vo_adapt(film)
                 history = json.loads(run_path.read_text())["attempts"]
@@ -588,11 +1248,34 @@ class SmokeRegressionTests(unittest.TestCase):
                 write_json(pipeline.film_pipeline(film), {"vo_pronunciation_repair": {"seed": 10000}})
                 self.assertTrue(first_retry_feedback().startswith(". "))
 
+    def test_vo_extra_adaptation_locks_unnamed_rows_and_replays_pass(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            source, base, draft, passed = self.script_vo_retry_fixture(film)
+            detail = {"check": "cadence", "severity": "minor", "evidence": "S03 pacing",
+                      "fix": "Adjust S03."}
+            failed = {**passed, "structure_match": False, "issues": [detail]}
+            responses = [*([draft, failed] * automation.VO_ATTEMPTS), draft, passed]
+            with patch.object(automation.beats, "film_plan_base", return_value=base), \
+                    patch.object(automation, "extract_review_frame", return_value=source), \
+                    patch.object(automation, "invoke_vlm", side_effect=[
+                        (response, "codex:test") for response in responses]) as invoke:
+                automation.vo_adapt(film)
+                pipeline._generated_evidence(film, "2_vo_adapt")
+            extra = invoke.call_args_list[-2].args[1].split("Fix these issues from the previous attempt: ", 1)[1]
+            feedback, _ = json.JSONDecoder().raw_decode(extra)
+            self.assertEqual(feedback["editable_shot_ids"], ["S03"])
+            self.assertEqual(feedback["locked_shot_ids"], [row["id"] for row in draft["shots"] if row["id"] != "S03"])
+            attempts = json.loads((film / "qa/vo-density.json").read_text())["attempts"]
+            self.assertEqual(len(attempts), automation.VO_ATTEMPTS + 1)
+            self.assertTrue(attempts[-1]["content_recovery"])
+
     def test_vo_resume_recovers_targeted_h3_repair_from_passing_draft(self):
         with TemporaryDirectory() as directory:
             film = Path(directory)
-            source, base, draft, passed = self.script_vo_retry_fixture(film, ("看看包的正面", "喜欢的拍一个"))
-            opener, close = draft["shots"]
+            source, base, draft, passed = self.script_vo_retry_fixture(
+                film, ("看看包的正面", "走线也挺细", "喜欢的拍一个"))
+            opener, detail_shot, close = draft["shots"]
             pronunciation = {"id": "S01", "prior_line": opener["spoken"], "repeated_misread": ["面"]}
             state = {**pipeline.blank_state("test"), "closeness": "other", "vo_pronunciation_repair": {
                 "feedback": [pronunciation], "base_seed": 83, "seed": 10056,
@@ -603,12 +1286,13 @@ class SmokeRegressionTests(unittest.TestCase):
                 return {**row, "spoken": line + "。", "hook": line if row["hook"] else "",
                         "clause_mapping": [{**row["clause_mapping"][0], "remake_clause": line}]}
 
-            drifted = {**draft, "shots": [reword(opener, "看看包的花纹"), reword(close, "有空就来看看")]}
-            fragment = {**draft, "shots": [reword(opener, "来瞧瞧包的正面"), close]}
-            corrected = {**draft, "shots": [reword(opener, "看看包的样子"), close]}
-            changed_role = {**corrected, "shots": [corrected["shots"][0], {**close, "role": "GUEST"}]}
-            detail = {"check": "structure", "severity": "minor", "evidence": "S02 丢失购买招呼",
-                      "fix": "重写 S02 的结尾。"}
+            drifted = {**draft, "shots": [reword(opener, "看看包的花纹"), detail_shot, reword(close, "有空就来看看")]}
+            fragment = {**draft, "shots": [reword(opener, "来瞧瞧包的正面"), detail_shot, close]}
+            corrected = {**draft, "shots": [reword(opener, "看看包的样子"), detail_shot, close]}
+            changed_role = {**corrected, "shots": [*corrected["shots"][:-1], {**close, "role": "GUEST"}]}
+            detail = {"check": "structure", "severity": "minor", "evidence": "S03 丢失购买招呼",
+                      "fix": "重写 S03 的结尾。"}
+            locked_review = {**passed, "structure_match": False, "reason": "S02–S03 的结构有变化", "issues": [detail]}
 
             def adaptation(label, response):
                 raw = vlm_review.save_raw(film, "FILM", label, "vo-adapt", response, "codex:test", {})
@@ -628,7 +1312,7 @@ class SmokeRegressionTests(unittest.TestCase):
 
             def model(images, prompt, schema, *, kind, **kwargs):
                 if kind == "vo-review":
-                    return passed, "codex:test"
+                    return locked_review, "codex:test"
                 prompts.append(prompt)
                 return next(responses), "codex:test"
 
@@ -636,22 +1320,27 @@ class SmokeRegressionTests(unittest.TestCase):
                     patch.object(automation, "extract_review_frame", return_value=source), \
                     patch.object(automation, "invoke_vlm", side_effect=model):
                 evidence = automation.vo_adapt(film)
+                pipeline._generated_evidence(film, "2_vo_adapt")
 
             for prompt in prompts:
                 payload = prompt.split("Fix these issues from the previous attempt: ", 1)[1]
                 feedback, _ = json.JSONDecoder().raw_decode(payload)
                 self.assertEqual(feedback["previous_draft"], draft["shots"])
                 self.assertEqual(feedback["editable_shot_ids"], ["S01"])
-                self.assertEqual(feedback["locked_shot_ids"], ["S02"])
+                self.assertEqual(feedback["locked_shot_ids"], ["S02", "S03"])
                 self.assertIn("Copy these protected response rows field for field", prompt)
                 self.assertNotIn(detail["fix"], prompt)
 
             attempts = json.loads(run_path.read_text())["attempts"][3:]
             self.assertEqual([record["status"] for record in attempts], ["fail", "fail", "pass"])
-            protected_failure, fragment_failure, _ = attempts
+            protected_failure, fragment_failure, accepted = attempts
             self.assertEqual(protected_failure["reason"], "Keep each protected VO row exactly as supplied")
             self.assertIn("面", fragment_failure["reason"])
             self.assertEqual(json.loads((film / evidence["raw"]["path"]).read_text())["response"], corrected)
+            raw_review = json.loads((film / accepted["review"]["raw"]["path"]).read_text())
+            self.assertEqual(raw_review["response"], locked_review)
+            self.assertEqual(raw_review["inputs"]["locked_shot_ids"], ["S02", "S03"])
+            self.assertEqual(review_policy.replay_review(raw_review)["verdict"], "PASS")
 
     def test_vo_retry_keeps_unflagged_h3_rewrite_and_rejects_restored_prior_line(self):
         with TemporaryDirectory() as directory:
@@ -765,10 +1454,16 @@ class SmokeRegressionTests(unittest.TestCase):
                     patch.object(automation, "invoke_vlm", return_value=(draft, "codex:test")) as invoke:
                 with self.assertRaisesRegex(automation.StageFailure, "vo-density: remake/source="):
                     automation.vo_adapt(film)
-            self.assertEqual(invoke.call_count, 3)
+                self.assertEqual(invoke.call_count, automation.VO_ATTEMPTS + 1)
+                invoke.reset_mock()
+                with self.assertRaisesRegex(automation.StageFailure, "vo-density: remake/source="):
+                    automation.vo_adapt(film)
+                self.assertEqual(invoke.call_count, automation.VO_ATTEMPTS)
             self.assertFalse((film / "qa/VO-REMAKE.md").exists())
             attempts = json.loads((film / automation.VO_RUN).read_text())["attempts"]
-            self.assertEqual([attempt["status"] for attempt in attempts], ["fail"] * 3)
+            self.assertEqual([attempt["status"] for attempt in attempts], ["fail"] * (2 * automation.VO_ATTEMPTS + 1))
+            self.assertEqual([attempt["attempt"] for attempt in attempts if attempt.get("content_recovery")],
+                             [automation.VO_ATTEMPTS + 1])
 
     def test_iteration_three_asr_mapping_accepts_internal_commas_and_misheard_ban(self):
         source = ["上 学 遇 到 下 雨 天", "他 也 是 能 够 做 到 微 繁 云 水 的", "而 且 我 很 喜 欢 他"]
@@ -850,6 +1545,25 @@ class SmokeRegressionTests(unittest.TestCase):
             for rule in ("bag bottom above the waist", "near-square front", "short straps"):
                 self.assertIn(rule, prompt)
             self.assertEqual(automation.STILL_ATTEMPTS, 5)
+
+    def test_apparel_still_uses_product_fit_without_backpack_instructions(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            _, row = self.set_up_shot(film, duration=2.236)
+            row.update(closeness="other", beat={"t0": 0, "shot_size": "medium", "subject": "Jacket",
+                       "intent": "Show the fit", "action_category": "上身展示", "product_visible": True,
+                       "presenter_visible": True}, job="Show the jacket on the presenter.", adaptation_reason="")
+            size = {"worn_rule": "Wear the jacket at its natural length."}
+            write_json(film / "qa/BRIEF-RULES.json", {"product_name": "Jacket"})
+            with patch.object(automation, "_gather_still_refs", return_value=([], size)), \
+                    patch.object(automation, "edit_image", side_effect=RuntimeError("tool stopped")) as edit:
+                with self.assertRaisesRegex(RuntimeError, "tool stopped"):
+                    automation._draw_still(film, row, "first", "", provider="codex")
+            prompt = edit.call_args.args[1]
+            self.assertIn(size["worn_rule"], prompt)
+            self.assertIn("keep the target product's true physical scale", prompt)
+            self.assertIn("Wear or position the target product cleanly", prompt)
+            self.assertNotRegex(prompt, r"backpack|straps|bag bottom|near-square front")
 
     def test_legacy_presenter_receipt_is_preserved_and_wardrobe_is_rescoped(self):
         with TemporaryDirectory() as directory:

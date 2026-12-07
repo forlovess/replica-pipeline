@@ -8,14 +8,114 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
-from replica_pipeline import action_adaptations, automation, pipeline, stages
+from replica_pipeline import action_adaptations, assemble_tools, automation, pipeline, stages, superres, vlm_review
 from replica_pipeline.video_qa import file_sha256
 from replica_pipeline.vlm_review import write_json
 
 
+class VlmTimeoutTests(unittest.TestCase):
+    def test_ask_counts_the_first_nonempty_row_sequence(self):
+        shots = [{"id": f"S{i:02d}"} for i in range(1, 43)]
+        cases = (
+            ("beat-jobs", {"shots": shots}, len(shots)),
+            ("beat-jobs", {"rows": [], "shots": shots, "source_rows": shots[:2]}, len(shots)),
+            ("vo-review", {"rows": shots[:3], "shots": shots}, 3),
+            ("vo-adapt", {"rows": [], "shots": (), "source_rows": shots[:2]}, 2),
+            ("still-locks", {}, 0),
+        )
+        with TemporaryDirectory() as directory, \
+                patch.object(automation, "invoke_vlm", return_value=({}, "codex:cli")) as invoke:
+            for kind, inputs, count in cases:
+                with self.subTest(kind=kind, count=count):
+                    automation.ask(Path(directory), "FILM", kind, [], "prompt", vlm_review.object_schema(),
+                                   "codex", inputs=inputs)
+                    self.assertEqual(invoke.call_args.kwargs["row_count"], count)
+
+    def test_beat_jobs_timeout_scales_for_42_shots(self):
+        with patch.dict(os.environ, {"REPLICA_VLM_TIMEOUT_SEC": ""}):
+            timeout = vlm_review._vlm_timeout("beat-jobs", 42)
+        self.assertEqual(timeout, 376)
+        self.assertGreater(timeout, vlm_review.VLM_BASE_TIMEOUT_SEC)
+
+
 class AutorunTests(unittest.TestCase):
+    def _run_assembled_film(self, film, env, upscale):
+        def execute(film, stage, **kwargs):
+            if stage == "6_assemble":
+                (film / "qa/captioned.mp4").write_bytes(b"assembled video")
+
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(automation, "_run_stage", side_effect=execute), \
+                patch.object(automation, "generation_attempt_counts", return_value={}), \
+                patch.object(pipeline, "_validate_stage", return_value=[]), \
+                patch.object(superres, "run_superres", side_effect=upscale) as run:
+            report = automation.autorun(film, assemble=True)
+        self.assertEqual(automation.read_strict_json(film / automation.REPORT_NAME), report)
+        return report, run
+
+    def test_autorun_superres_retries_timeout_and_passes(self):
+        for url_var in ("SUPERRES_BASE_URL", "H3_SUPERRES_URL"):
+            with self.subTest(url_var=url_var), TemporaryDirectory() as directory:
+                film = Path(directory).resolve()
+                attempts = iter([TimeoutError("still processing"), None])
+
+                def upscale(film, *, resume):
+                    self.assertEqual(pipeline.load(film)["stages"]["6_assemble"]["status"], "pass")
+                    self.assertEqual(automation.read_strict_json(film / "qa/superres-allow.json"),
+                                     {"allow": True, "by": "autorun"})
+                    error = next(attempts)
+                    if error:
+                        raise error
+                    return {"status": "PASS"}
+
+                report, run = self._run_assembled_film(film, {url_var: "https://superres.example"}, upscale)
+                self.assertEqual(run.call_args_list, [call(film, resume=True)] * 2)
+                self.assertEqual(report["verdict"], "PASS")
+                self.assertEqual(report["superres"]["status"], "pass")
+                self.assertEqual(report["stages"]["7_superres"]["status"], "pass")
+                self.assertEqual(pipeline.load(film)["stages"]["7_superres"]["status"], "pass")
+
+    def test_autorun_superres_failure_preserves_assemble_pass(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory).resolve()
+            report, run = self._run_assembled_film(
+                film, {"SUPERRES_BASE_URL": "https://superres.example"},
+                [TimeoutError("still processing"), RuntimeError("upscale failed")],
+            )
+            self.assertEqual(run.call_args_list, [call(film, resume=True)] * 2)
+            self.assertEqual(report["verdict"], "PASS")
+            self.assertEqual(report["stages"]["6_assemble"]["status"], "pass")
+            self.assertEqual(pipeline.load(film)["stages"]["6_assemble"]["status"], "pass")
+            self.assertEqual(report["superres"], {"status": "fail", "reason": "upscale failed"})
+            self.assertEqual((film / "qa/captioned.mp4").read_bytes(), b"assembled video")
+
+    def test_autorun_skips_superres_without_url(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            report, run = self._run_assembled_film(film, {}, AssertionError("unexpected superres call"))
+            self.assertEqual(report["verdict"], "PASS")
+            self.assertNotIn("superres", report)
+            self.assertNotIn("7_superres", report["stages"])
+            self.assertFalse((film / "qa/superres-allow.json").exists())
+            run.assert_not_called()
+
+    def test_superres_requires_permission_from_user_or_autorun(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            state = pipeline.blank_state(film.name)
+            for stage in pipeline.STAGE_ORDER[:6]:
+                state["stages"][stage]["status"] = "pass"
+            pipeline.save(film, state)
+            args = argparse.Namespace(film=film, action="superres")
+            with patch.object(pipeline, "_validate_stage", return_value=[]):
+                self.assertEqual(pipeline.cmd_require(args), 2)
+                for author in ("user", "autorun"):
+                    with self.subTest(author=author):
+                        write_json(film / "qa/superres-allow.json", {"allow": True, "by": author})
+                        self.assertEqual(pipeline.cmd_require(args), 0)
+
     def test_autorun_uses_stage_order_and_stops_at_failed_gate(self):
         from replica_pipeline import automation
 
@@ -47,6 +147,161 @@ class AutorunTests(unittest.TestCase):
                 self.assertEqual(events, [("run", "3_beat_plan"), ("gate", "3_beat_plan")])
             self.assertTrue((film / "qa/AUTORUN.json").is_file())
             self.assertEqual(pipeline.load(film)["stages"]["4_stills"]["status"], "pending")
+
+    def test_beat_plan_retries_only_tool_error_once(self):
+        for category, calls in (("tool_error", 2), ("beat_plan", 1)):
+            with self.subTest(category=category), TemporaryDirectory() as directory:
+                film = Path(directory)
+                pipeline.save(film, pipeline.blank_state(film.name))
+                with patch.object(automation, "beat_plan",
+                                  side_effect=automation.StageFailure("same failure", category)) as plan:
+                    with self.assertRaisesRegex(automation.StageFailure, "same failure"):
+                        automation._run_stage(film, "3_beat_plan", source=None, kit=None,
+                                              provider="codex", seed=83, assemble=False)
+                self.assertEqual(plan.call_count, calls)
+
+    def test_assembly_retries_timing_failure_without_touching_accepted_inputs(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            accepted_asr = film / "qa/asr/S01.json"
+            accepted_video = film / "shots/S01.mp4"
+            plan = film / automation.PLAN_NAME
+            for path in (accepted_asr, accepted_video, plan):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(str(path.name).encode())
+            saved = {path: file_sha256(path) for path in (accepted_asr, accepted_video, plan)}
+            phrases = [{"spoken": "看看这个包", "display": "看看这个包"}]
+            short = [{"text": "看看这", "start": 0, "end": 1}]
+            enough = [{"text": "看看这个", "start": 0, "end": 1}]
+
+            def assemble(film, *, _timing_asr=None):
+                if _timing_asr:
+                    sid, path = _timing_asr
+                    self.assertEqual(sid, "S01")
+                    return assemble_tools._projected_alignment(phrases, assemble_tools.asr_chars(path), shot=sid)
+                return assemble_tools._projected_alignment(phrases, short, shot="S01")
+
+            def transcribe(film, shot, video, path, language):
+                self.assertEqual((shot, video, language), ("S01", accepted_video, "zh"))
+                self.assertNotEqual(path, accepted_asr)
+                write_json(path, {"words": enough})
+
+            with patch.object(assemble_tools, "assemble_film", side_effect=assemble) as run, \
+                    patch.object(assemble_tools, "_transcribe", side_effect=transcribe) as retry:
+                self.assertEqual(assemble_tools.assemble_with_recovery(film)[0][0], phrases[0]["display"])
+            self.assertEqual(run.call_count, 2)
+            retry.assert_called_once()
+            self.assertEqual({path: file_sha256(path) for path in saved}, saved)
+
+    def test_assembly_recovers_with_six_second_windows_and_shot_offset(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            accepted = film / "qa/asr/S01.json"
+            line = "甲乙丙丁戊己庚辛壬癸"
+            write_json(accepted, {"words": [{"text": line[:7], "start": 0, "end": 4}]})
+            digest = file_sha256(accepted)
+            write_json(film / "qa/H3-MEANING.json", {"shots": {"S01": {
+                "asr_path": "qa/asr/S01.json", "asr_sha256": digest, "expected_spoken": line,
+            }}})
+            write_json(film / automation.PLAN_NAME, {"shots": [
+                {"id": "S02", "silent": True}, {"id": "S01", "spoken": line},
+            ]})
+            (film / "shots").mkdir()
+            for shot in ("S02", "S01"):
+                (film / "shots" / f"{shot}.mp4").touch()
+            words = [
+                {"text": token, "start": start + index / 2, "end": start + index / 2 + 0.2}
+                for start in (0, 6) for index, token in enumerate(line[:8])
+            ]
+
+            def transcribe(film, shot, video, path, language):
+                self.assertEqual(shot, "S01")
+                self.assertRegex(str(path.relative_to(film)), r"^qa/asr/S01\.assembly-[0-9a-f]+\.json$")
+                write_json(path, {"words": words})
+
+            with ExitStack() as stack:
+                for name in ("pipeline_require", "_encode_trimmed_clip"):
+                    stack.enter_context(patch.object(assemble_tools, name))
+                stack.enter_context(patch.object(assemble_tools, "_has_audio_stream", return_value=False))
+                stack.enter_context(patch.object(assemble_tools, "audio_db_bins", return_value=[]))
+                stack.enter_context(patch.object(
+                    assemble_tools, "ffprobe_duration", side_effect=lambda path: 10 if path.stem == "S02" else 12,
+                ))
+                stack.enter_context(patch.object(assemble_tools.subprocess, "run"))
+                stack.enter_context(patch.object(
+                    assemble_tools, "_clean_remux", side_effect=lambda src, dest: dest.touch(),
+                ))
+                stack.enter_context(patch.object(
+                    assemble_tools, "burn_subtitles", side_effect=lambda src, cues, dest, **kwargs: dest.touch(),
+                ))
+                retry = stack.enter_context(patch.object(assemble_tools, "_transcribe", side_effect=transcribe))
+                align = stack.enter_context(patch.object(assemble_tools, "align_tokens", side_effect=[
+                    list(enumerate(range(n))) for n in (7, 7, 8, 8)
+                ]))
+                result = assemble_tools.assemble_with_recovery(film)
+
+            self.assertTrue(result["ok"])
+            cues = json.loads((film / "qa/captions.asr-cues.json").read_text())
+            self.assertEqual([cue["start"] for cue in cues], [10, 15.96])
+            self.assertEqual([cue["text"] for cue in cues], [line, line])
+            self.assertEqual([call.args[0] for call in align.call_args_list], [list(line)] * 4)
+            self.assertEqual([len(call.args[1]) for call in align.call_args_list], [7, 16, 8, 8])
+            self.assertEqual(file_sha256(accepted), digest)
+            retry.assert_called_once()
+
+    def test_assembly_failed_windows_keep_original_mismatch_and_block_retranscription(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            phrases = [{"spoken": "甲乙丙丁戊己庚辛壬癸", "display": "台词"}]
+            errors = [assemble_tools.ASRTimingMismatch("S01", phrases[0]["spoken"]) for _ in range(2)]
+            initial_errors = iter(errors)
+
+            def assemble(film, *, _timing_asr=None):
+                if _timing_asr is None:
+                    raise next(initial_errors)
+                shot, timing = _timing_asr
+                return assemble_tools.align_phrases_to_asr(
+                    film / "shots/S01.mp4", assemble_tools.asr_chars(timing), phrases,
+                    trim_t0=0, clip_dur=12, shot=shot, window_fallback=True,
+                )
+
+            def transcribe(film, shot, video, path, language):
+                write_json(path, {"words": [{"text": "甲乙丙丁戊己庚", "start": 0, "end": 4}]})
+
+            with patch.object(assemble_tools, "assemble_film", side_effect=assemble) as run, \
+                    patch.object(assemble_tools, "_transcribe", side_effect=transcribe) as retry, \
+                    patch.object(assemble_tools, "audio_db_bins", return_value=[]), \
+                    patch.object(assemble_tools, "ffprobe_duration", return_value=12):
+                for error in errors:
+                    with self.assertRaises(assemble_tools.ASRTimingMismatch) as raised:
+                        assemble_tools.assemble_with_recovery(film)
+                    self.assertIs(raised.exception, error)
+
+            retry.assert_called_once()
+            self.assertEqual(run.call_count, 3)
+            use, = json.loads((film / "qa/RECOVERY.json").read_text())["uses"]
+            self.assertEqual((use["action"], use["verdict"], use["signature"]["shot"]),
+                             ("assemble_forced_align", "fail", "S01"))
+
+    def test_assembly_stops_after_one_retry_for_missing_asr_or_subprocess(self):
+        for failure in (assemble_tools.MissingAssemblyASR("S01: missing ASR JSON"),
+                        subprocess.CalledProcessError(1, ["ffmpeg"])):
+            with self.subTest(failure=failure), TemporaryDirectory() as directory:
+                with patch.object(assemble_tools, "assemble_film", side_effect=failure) as run:
+                    with self.assertRaises(type(failure)):
+                        assemble_tools.assemble_with_recovery(Path(directory))
+                self.assertEqual(run.call_count, 2)
+
+    def test_assembly_visual_lock_failure_is_not_retried(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            with patch.object(assemble_tools, "assemble_film",
+                              side_effect=ValueError("S01: visual-lock mismatch")) as run, \
+                    patch.object(assemble_tools, "_transcribe") as retry:
+                with self.assertRaisesRegex(ValueError, "visual-lock mismatch"):
+                    assemble_tools.assemble_with_recovery(film)
+            run.assert_called_once()
+            retry.assert_not_called()
 
     def test_full_run_never_submits_h3_after_still_failure(self):
         with TemporaryDirectory() as directory:
@@ -361,6 +616,34 @@ class AutorunTests(unittest.TestCase):
                 self.assertEqual(chosen["status"], "pass")
                 self.assertEqual(chosen["review"], verdict)
                 self.assertNotIn("reason", chosen)
+
+    def test_still_attempt_limit_adds_one_draw_and_persists_the_blocking_checks(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            write_json(film / automation.PLAN_NAME, {"shots": [{"id": "S01"}]})
+            flag = {"shot": "S01", "kind": "first", "checks": ["identity"]}
+
+            def reject(*args):
+                raise automation.StageFailure("S01: wrong product", "identity",
+                                              evidence={"blocking_issues": [{"check": "identity"}]})
+
+            def draw(*args, **kwargs):
+                if drawing.call_count == automation.STILL_ATTEMPTS + 1:
+                    history = json.loads((film / automation.STILL_RUN).read_text())
+                    self.assertEqual(history["attempt_limit_recoveries"], [flag])
+                return {}
+
+            with patch.object(automation, "_init_person"), \
+                    patch.object(automation, "_draw_still", side_effect=draw) as drawing, \
+                    patch.object(automation, "_write_still_reviews", side_effect=reject) as review:
+                with self.assertRaisesRegex(automation.StageFailure, "wrong product"):
+                    automation.make_stills(film)
+                self.assertEqual(drawing.call_count, automation.STILL_ATTEMPTS + 1)
+                self.assertEqual(review.call_count, drawing.call_count)
+                drawing.reset_mock()
+                with self.assertRaisesRegex(automation.StageFailure, "wrong product"):
+                    automation.make_stills(film)
+                self.assertEqual(drawing.call_count, automation.STILL_ATTEMPTS)
 
     def test_persistent_still_tool_failure_is_bounded_and_fail_closed(self):
         for budget, calls in ((5, 3), (2, 2)):

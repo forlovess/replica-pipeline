@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
 import subprocess
 import tempfile
@@ -62,8 +63,66 @@ BEAT_SCHEMA = object_schema(
     product_visible={"type": "array", "items": BOOL},
 )
 
+OUTDOOR_LOCATION = (r"\b(?:outdoors?|open[- ]air|(?:mountain )?trails?|mountain (?:roads?|paths?)|"
+                    r"woods|woodlands?|forests?)\b|户外|室外|野外|山路|山径|林地|树林|森林")
+OUTDOOR_CUE = re.compile(OUTDOOR_LOCATION, re.I)
+OUTDOOR_RESULT = (
+    rf"(?:(?:the|any|an?) )?(?:original |source(?:[- ]beat)? )?(?:{OUTDOOR_LOCATION})"
+    r"(?: (?:use|usage|setting|scene|context|scenario|environment|backdrop|location|sequence))*"
+    r"(?: (?:(?:described|mentioned|called for|stated|required) )?(?:from|in|by) "
+    r"(?:the )?(?:original |source )?(?:beat(?: intent)?|intent))?"
+)
+OUTDOOR_ONLY_GAP = re.compile(
+    r"(?:only )?(?:(?:no|missing|without|(?:it |the (?:shot|clip|video) )?"
+    rf"(?:does(?: not|n't)|never|fails? to) (?:show|depict|include|convey|present)s?) {OUTDOOR_RESULT}"
+    rf"(?: (?:is )?(?:shown|visible|present))?"
+    rf"|{OUTDOOR_RESULT} (?:is |was )?(?:missing|absent|not (?:shown|visible|present)))"
+    rf"|(?:只|仅)?(?:缺(?:少)?|没有|未(?:能)?)(?:展示|呈现|体现|出现|看到)?"
+    rf"(?:(?:源片|源节拍|源意图|原片|原节拍)(?:(?:要求|描述|提到)的|的)?)?"
+    rf"(?:{OUTDOOR_LOCATION})(?:的?(?:使用|应用))?(?:场景|环境|语境|背景)?",
+    re.I,
+)
+TARGET_PLAN_CUE = re.compile(r"\bstudio\b|\btarget (?:visual )?(?:plan|job)\b|影棚|目标(?:画面)?(?:计划|方案|设定)", re.I)
+VISIBLE_RESULT_CUE = re.compile(
+    r"\b(?:follow(?:s|ed)?|match(?:es|ed)?|achieved|shown|shows?|visible|met|captured|delivered)\b|做到|符合|可见|呈现|拍到",
+    re.I,
+)
+OTHER_GAP_CUE = re.compile(
+    r"\b(?:no|not|never|missing|absent|unclear|obscured|hidden|cropped|fails?|off (?:her |the )?shoulders?)\b"
+    r"|没(?:有)?|未|缺|看不清|遮挡|裁切",
+    re.I,
+)
 
-def beat_decision(response: dict, inputs: dict, *, policy: dict | None = None, legacy: bool = False) -> dict:
+
+def _target_job_defines_intent(inputs: dict) -> bool:
+    return inputs["closeness"] == "other" and "placement_repair" not in inputs
+
+
+def _source_outdoor_only(evidence: str) -> bool:
+    # Require an affirmative target observation and an explicit, location-only gap.
+    clauses = [part.strip(" ,.，。；;") for part in re.split(
+        r"\b(?:but|however)\b|但是?|[。;；]|\.(?!\d)|(?=\bonly\b|[只仅](?:缺|没|未))", evidence, flags=re.I,
+    ) if part.strip(" ,.，。；;")]
+    observations = [clause for clause in clauses if not OUTDOOR_ONLY_GAP.fullmatch(clause)]
+    observed = " ".join(observations)
+    return bool(len(observations) < len(clauses) and TARGET_PLAN_CUE.search(observed) and VISIBLE_RESULT_CUE.search(observed)
+                and not OTHER_GAP_CUE.search(observed))
+
+
+def _only_replaced_source_location(response: dict, inputs: dict) -> bool:
+    if not _target_job_defines_intent(inputs):
+        return False
+    job = inputs.get("job")
+    if (not job or OUTDOOR_CUE.search(job) or not OUTDOOR_CUE.search(inputs["beat"].get("intent", ""))
+            or not isinstance(response["issues"], list)):
+        return False
+    findings = [item for item in response["issues"] if isinstance(item, dict) and item.get("check") == "beat_intent"]
+    return bool(findings and all(isinstance(item.get("evidence"), str) and _source_outdoor_only(item["evidence"])
+                                 for item in findings))
+
+
+def beat_decision(response: dict, inputs: dict, *, policy: dict | None = None, legacy: bool = False,
+                  scope_source_location: bool = True) -> dict:
     if not isinstance(response, dict):
         raise ValueError("Missing structured beat review fields")
     fields = BEAT_SCHEMA["properties"].keys()
@@ -84,6 +143,10 @@ def beat_decision(response: dict, inputs: dict, *, policy: dict | None = None, l
         flags.pop("visual_hook_match")
     if inputs["strict_hook"]:
         flags["opening_composition_match"] = "hook_composition"
+    advisory = ()
+    if scope_source_location and _only_replaced_source_location(response, inputs):
+        flags.pop("beat_intent_shown")
+        advisory = ("beat_intent",)
     computed = review_policy.flag_issues(response, flags)
     computed.extend(review_policy.shot_size_issues(response, inputs["beat"], legacy_flag=legacy_flag))
     if inputs["beat"]["product_visible"] and not any(visible):
@@ -94,7 +157,7 @@ def beat_decision(response: dict, inputs: dict, *, policy: dict | None = None, l
                                             f"exceeds the {beats.tolerance(inputs['closeness']):.0%} beat tolerance.",
                                             "Generate at the bound beat duration."))
     computed.extend(_product_checks(response, count, inputs["size"], policy=policy, legacy=legacy))
-    decision = review_policy.evaluate(response["issues"], computed, policy=policy)
+    decision = review_policy.evaluate(response["issues"], computed, policy=policy, advisory_reported=advisory)
     decision = review_policy.scope_hook_decision(decision, visual_hook=hook, strict_hook=inputs["strict_hook"])
     return _review_result(decision, [{"product_visible": seen} for seen in visible])
 
@@ -256,6 +319,10 @@ def _beat_inputs(film: Path, row: dict, video: Path, refs: list, size: dict, *, 
         inputs["person_lock_sha256"] = file_sha256(person)
     if "placement_repair" in row:
         inputs["placement_repair"] = row["placement_repair"]
+    if "subclip_job_repair" in row:
+        inputs["subclip_job_repair"] = row["subclip_job_repair"]
+    if "subclip_job_repair_history" in row:
+        inputs["subclip_job_repair_history"] = row["subclip_job_repair_history"]
     return inputs
 
 
@@ -281,6 +348,14 @@ def _review_beat(film: Path, row: dict, video: Path, provider: str, *, record: b
         shutil.copyfile(sheet, dest)
     inputs["beat_sheet_sha256"] = file_sha256(dest)
     person = _load_person_lock(film)
+    target_job_intent = _target_job_defines_intent(inputs)
+    intent_rule = (
+        "Judge beat_intent against the target job and require every visible result it calls for. "
+        "Use the source beat intent as background. Where the job replaces the source location, lighting or clothing, "
+        "evaluate the target setting and appearance. Do not require the original outdoors, mountain road, woodland, "
+        "lighting or clothing unless the job calls for it. "
+        if target_job_intent else ""
+    )
     prompt = (
         f"First {len(refs)} images are our target references ({', '.join(label for label, _ in refs)}). "
         f"The next {len(frames)} numbered images are generated frames in time order, including its first frame. "
@@ -288,7 +363,8 @@ def _review_beat(film: Path, row: dict, video: Path, provider: str, *, record: b
         "Set beat_intent_shown when the required visible result is shown sufficiently and set "
         "action_category_present when the broad action is visible across the sequence. The target visual plan gives "
         "one way to deliver the beat. Accept a different gesture or handling sequence that visibly delivers the same "
-        "outcome and broad action. Require the observable result, such as an open compartment and its interior, "
+        "outcome and broad action. Require the observable result, such as showing a feature in use or revealing "
+        "the interior of a compartment, "
         "without requiring the planned finger placement, sequence of small motions, or a particular material reaction. "
         "Accept documented product-trait substitutions when the analogous result is visible. "
         f"Visual hook type review required: {beats.visual_hook_required(row['beat'])}. For false, return visual_hook_match true. "
@@ -301,7 +377,8 @@ def _review_beat(film: Path, row: dict, video: Path, provider: str, *, record: b
         "Use the check names beat_intent, beat_action, hook_strength and hook_composition with visible "
         "evidence for any failed corresponding flag. "
         "Check opening_composition_match by spatial relationships for an own hook or true otherwise. "
-        f"{beats.visual_directions(row)} Target visual plan: {row['job']}. "
+        f"{beats.visual_directions(row, source_intent_context=target_job_intent)} Target visual plan: {row['job']}. "
+        f"{intent_rule}"
         f"Documented feature substitution: {row['adaptation_reason'] or 'none'}. "
         f"{placement_result_prompt(row)}"
         "Distinguish visible outcomes from selling claims carried by dialogue. Do not demand extra props, "
@@ -498,7 +575,10 @@ def _checked_beat_response(film: Path, row: dict, entry: dict, video: Path, *,
     response = read_raw(film, entry["raw"].get("beat"), sid, review_id, "beat", entry["provider"], recorded)
     result = beat_decision(response, recorded, legacy=legacy)
     if any(entry.get(key) != value for key, value in result.items()):
-        raise ValueError("beat verdict or issues differ from raw response or current policy")
+        # Verify old receipts against the same raw evidence before applying the narrowed scope.
+        previous = beat_decision(response, recorded, legacy=legacy, scope_source_location=False)
+        if any(entry.get(key) != value for key, value in previous.items()):
+            raise ValueError("beat verdict or issues differ from raw response or current policy")
     return inputs, response, result
 
 

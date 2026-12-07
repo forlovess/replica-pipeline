@@ -160,6 +160,76 @@ class RepairWorkflowTests(unittest.TestCase):
         receipts = list((self.film / vlm_review.RAW_DIR).glob("*-pair-invalid-*.json"))
         self.assertEqual(len(receipts), shot_review.PAIR_REVIEW_ATTEMPTS)
 
+    def test_other_beat_uses_target_job_for_fresh_and_saved_reviews(self):
+        video = self._assets()
+        self.row.update(
+            sec=.9, t0=5, t1=5.9, closeness="other", adaptation_reason="",
+            job=("Medium rear shot in the naturally window-lit light-gray studio. The young adult woman with "
+                 "shoulder-length black hair, a plain light-blue knit top and off-white trousers starts centered "
+                 "with the full pink checked backpack visible on her shoulders. She takes a step away from the "
+                 "camera along the light wood table, showing the bag's outline and how it sits against her back."),
+            beat={"t0": 5, "t1": 5.9, "shot_size": "medium", "subject": "人物和背包",
+                  "intent": "让观众看清背包的上身轮廓和户外使用场景。",
+                  "action_category": "背包上身展示", "presenter_visible": True, "product_visible": True},
+        )
+        self._mode("beat")
+        issue = shot_review.review_policy.issue(
+            "beat_intent",
+            "The studio plan is followed and the worn backpack's outline and fit are clearly visible, "
+            "but the outdoor use scene from the source beat is missing.",
+            "Show outdoor use.", "blocking",
+        )
+        response = {
+            **product_response(6), **dict.fromkeys(shot_review.BEAT_FLAGS, True),
+            "beat_intent_shown": False, "opening_composition_match": True, "shot_size_delta": 0,
+            "product_visible": [True] * 6, "issues": [issue],
+        }
+        stack = self._mock_generation_media()
+        stack.enter_context(mock.patch.object(shot_review, "ffprobe_duration", return_value=.9))
+        invoke = stack.enter_context(mock.patch.object(shot_review, "invoke_vlm", return_value=(response, "codex:test")))
+
+        entry = shot_review.review_shot(self.film, "S01", candidate_video=video)
+
+        prompt = invoke.call_args.args[1]
+        self.assertIn("Judge beat_intent against the target job", prompt)
+        self.assertNotIn("Show this visual result: " + self.row["beat"]["intent"], prompt)
+        self.assertEqual(entry["failure_categories"], [])
+        self.assertEqual(shot_review.checked_review(self.film, self.row, entry, video=video), ("PASS", []))
+
+        inputs = shot_review._beat_inputs(self.film, self.row, video, *shot_review._beat_refs(self.film, "S01"))
+        inputs["beat_sheet_sha256"] = entry["beat_sheet_sha256"]
+        old_decision = shot_review.beat_decision(response, {**inputs, "closeness": "own"})
+        self.assertEqual(old_decision["failure_categories"], ["beat_intent"])
+        old_entry = {**entry, **old_decision}
+        self.assertEqual(shot_review.checked_review(self.film, self.row, old_entry, video=video), ("PASS", []))
+        with self.assertRaisesRegex(ValueError, "verdict or issues differ"):
+            shot_review.checked_review(self.film, self.row, {**old_entry, "issues": ["unbound evidence"]}, video=video)
+
+        for job in ("Show the backpack in an outdoor setting.", "在户外展示背包上身轮廓。"):
+            with self.subTest(job=job):
+                decision = shot_review.beat_decision(response, {**inputs, "job": job})
+                self.assertIn("beat_intent", decision["failure_categories"])
+        for evidence in (
+            "影棚计划已做到，背包的上身轮廓和贴合清楚可见，只缺源节拍的户外使用场景。",
+            "影棚计划已做到，背包轮廓可见，但没有展示源节拍要求的户外使用场景。",
+            "The studio plan is followed and backpack fit is clear, but no mountain trail is visible.",
+            "No woodland scene is shown, but the studio plan is followed and the backpack outline is clear.",
+            "The backpack outline is visible and the clip follows the studio plan, but the clip never depicts "
+            "the outdoor usage context called for in the source intent.",
+        ):
+            with self.subTest(evidence=evidence):
+                decision = shot_review.beat_decision({**response, "issues": [{**issue, "evidence": evidence}]}, inputs)
+                self.assertEqual(decision["failure_categories"], [])
+        for evidence in (
+            "No outdoor scene is visible.",
+            "The studio plan is followed, but the backpack is off her shoulders.",
+            "The studio plan is followed, but the outdoor scene and the backpack outline are missing.",
+            "The studio plan is followed, but the strap fit is obscured. Only the outdoor scene is missing.",
+        ):
+            with self.subTest(evidence=evidence):
+                decision = shot_review.beat_decision({**response, "issues": [{**issue, "evidence": evidence}]}, inputs)
+                self.assertIn("beat_intent", decision["failure_categories"])
+
     def _propose(self, adaptations, *shots, provider="codex:cli"):
         with (
             mock.patch("replica_pipeline.action_adaptations.extract_review_frame", side_effect=lambda *args: args[-1]),
@@ -645,6 +715,337 @@ class RepairWorkflowTests(unittest.TestCase):
         self.assertFalse(h3_submit.generate(self.film, base_seed=31)["ok"])
         self.assertEqual(len(submissions), 4)
 
+    def _accepted_beat_with_dialogue(self):
+        video = self._assets()
+        self.row.update(beat={"shot_size": "medium"}, spoken="往里看。", silent=False,
+                        job="Tilt the bag open as she says the scripted line.")
+        self._mode("beat")
+        _, _, _, meta = h3_submit._generation_inputs(self.film, self.row, beat_version=8)
+        sid = self.row["id"]
+        asr = self.film / "qa/asr" / f"{sid}.json"
+        write_json(asr, {"words": []})
+        asr_sha, video_sha = map(video_qa.file_sha256, (asr, video))
+        task = self.film / "tasks" / f"{sid}.task.json"
+        write_json(task, {**meta, "task_id": "accepted-take", "state": "DOWNLOADED", "acceptance": "PASS",
+                          "technical_decode": "PASS", "sha256": video_sha, "acceptance_asr_sha256": asr_sha,
+                          "duration_requested": self.row["sec"]})
+        write_json(self.film / "qa/H3-MEANING.json", {"shots": {sid: {
+            "asr_path": str(asr.relative_to(self.film)), "expected_spoken": self.row["spoken"], "verdict": "PASS",
+            "asr_sha256": asr_sha, "video_sha256": video_sha}}})
+        self.row["job"] = "Tilt the bag open as she says 「往里看。」."
+        write_json(self.plan, {"shots": [self.row]})
+        return task, meta
+
+    def _reviewed_accepted_beat(self, *, recognized=None):
+        task, _ = self._accepted_beat_with_dialogue()
+        sid = self.row["id"]
+        self.row.update(beat={"shot_size": "medium", "t0": 0, "t1": 4, "product_visible": True},
+                        closeness="other", adaptation_reason="")
+        write_json(self.plan, {"shots": [self.row]})
+        write_json(self.film / "qa/PERSON-LOCK.json", {"shots": {}})
+        asr = self.film / "qa/asr" / f"{sid}.json"
+        write_json(asr, {"text": self.row["spoken"] if recognized is None else recognized})
+        meaning = asr_verify.verify_shot_meaning(self.film, sid, asr_path=asr)
+        write_json(task, {**json.loads(task.read_text()), "acceptance_asr_sha256": meaning["asr_sha256"]})
+        voice = self.film / "qa/voice-lock/S01-voice.wav"
+        voice.parent.mkdir()
+        voice.write_bytes(b"voice bank")
+        write_json(self.film / "qa/VOICE-LOCK.json", {
+            "source_shot": sid, "source_sha256": meaning["video_sha256"], "wav_sha256": video_qa.file_sha256(voice),
+        })
+
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(h3_submit, "pipeline_require"))
+        stack.enter_context(mock.patch.object(h3_submit, "_run", side_effect=AssertionError("unexpected H3 run")))
+        stack.enter_context(mock.patch.object(shot_review, "ffprobe_duration", return_value=self.row["sec"]))
+        video = self.film / "shots" / f"{sid}.mp4"
+        inputs = shot_review._beat_inputs(self.film, self.row, video, *shot_review._beat_refs(self.film, sid))
+        review_id, provider = "a" * 32, "codex:test"
+        sheet = shot_review._sheet_path(self.film, sid, review_id, "beat")
+        sheet.parent.mkdir(parents=True)
+        sheet.write_bytes(b"review sheet")
+        inputs["beat_sheet_sha256"] = video_qa.file_sha256(sheet)
+        response = {
+            **product_response(6), **dict.fromkeys(shot_review.BEAT_FLAGS, True),
+            "opening_composition_match": True, "shot_size_delta": 0, "product_visible": [True] * 6,
+        }
+        raw = vlm_review.save_raw(self.film, sid, review_id, "beat", response, provider, inputs)
+        entry = {**inputs, **shot_review.beat_decision(response, inputs), "review_id": review_id,
+                 "provider": provider, "raw": {"beat": raw}}
+        shot_review.record_shot_review(self.film, sid, entry)
+        if recognized is None:
+            self.assertEqual(h3_submit.accepted_shot_errors(self.film, self.row), [])
+        return entry
+
+    def test_resume_rebinds_accepted_beat_after_shared_lock_changes(self):
+        entry = self._reviewed_accepted_beat()
+        sid = self.row["id"]
+        size, person = (self.film / "qa" / name for name in ("SIZE-LOCK.json", "PERSON-LOCK.json"))
+        for repair, locks in ((True, (size, person)), (False, (size,)), (False, (person,))):
+            with self.subTest(repair=repair, locks=[lock.name for lock in locks]):
+                state = {"vo_pronunciation_repair": {"accepted": [sid]}} if repair else {}
+                write_json(self.film / h3_submit.beats.STATE, state)
+                for lock in locks:
+                    data = json.loads(lock.read_text())
+                    data["shots"] = {"S08": {"status": "PASS", "revision": entry["review_id"]}}
+                    write_json(lock, data)
+                self.assertEqual(h3_submit.accepted_shot_errors(self.film, self.row), [
+                    f"H3-VISUAL-LOCK.json: {sid} beat review inputs changed",
+                ])
+
+                result = h3_submit.generate(self.film)
+
+                self.assertTrue(result["complete"])
+                self.assertEqual(result["skipped"], [sid])
+                rebound = h3_submit._visual_lock(self.film)["shots"][sid]
+                self.assertEqual(rebound["previous_review_id"], entry["review_id"])
+                self.assertEqual(rebound["shot_sha256"], entry["shot_sha256"])
+                self.assertEqual(rebound["size_lock_sha256"], video_qa.file_sha256(size))
+                self.assertEqual(rebound["person_lock_sha256"], video_qa.file_sha256(person))
+                self.assertEqual(shot_review.checked_review(self.film, self.row, rebound), ("PASS", []))
+                entry = rebound
+
+    def test_resume_restores_failed_meaning_for_unchanged_accepted_beat(self):
+        self._reviewed_accepted_beat()
+        sid = self.row["id"]
+        lock = self.film / "qa/H3-MEANING.json"
+        document = json.loads(lock.read_text())
+        original = dict(document["shots"][sid])
+        document["shots"][sid].update(verdict="FAIL", issues=["number or negation changed"])
+        write_json(lock, document)
+        self.assertEqual(h3_submit.accepted_shot_errors(self.film, self.row), [f"{sid}: meaning PASS required"])
+
+        with mock.patch.object(asr_verify, "_transcribe", side_effect=AssertionError("unexpected transcription")):
+            result = h3_submit.generate(self.film)
+
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["skipped"], [sid])
+        self.assertEqual(json.loads(lock.read_text())["shots"][sid], original)
+        self.assertEqual(h3_submit.accepted_shot_errors(self.film, self.row), [])
+
+    def test_resume_keeps_current_meaning_failure_for_accepted_beat(self):
+        self._reviewed_accepted_beat(recognized="都往里看。")
+        sid = self.row["id"]
+        lock = self.film / "qa/H3-MEANING.json"
+        document = json.loads(lock.read_text())
+        document["shots"][sid]["issues"] = ["number or negation changed"]
+        write_json(lock, document)
+
+        with self.assertRaisesRegex(ValueError, f"{sid}: meaning PASS required"):
+            h3_submit.generate(self.film)
+
+        refreshed = json.loads(lock.read_text())["shots"][sid]
+        self.assertEqual(refreshed["verdict"], "FAIL")
+        self.assertEqual(refreshed["issues"], ["added spoken words: 都"])
+
+    def test_resume_rejects_accepted_beat_when_video_or_review_inputs_changed(self):
+        entry = self._reviewed_accepted_beat()
+        sid = self.row["id"]
+        write_json(self.film / h3_submit.beats.STATE, {"vo_pronunciation_repair": {"accepted": [sid]}})
+        write_json(self.film / "qa/PERSON-LOCK.json", {"shots": {"S08": {"status": "PASS"}}})
+        video = self.film / "shots" / f"{sid}.mp4"
+        diagram = self.film / "diagram.jpg"
+        for changed, message in (
+            ("video", "accepted video, dialogue or ASR changed"),
+            ("job", "beat review inputs changed"),
+            ("reference", "beat review inputs changed"),
+        ):
+            with self.subTest(changed=changed):
+                video.write_bytes(b"new video" if changed == "video" else b"video")
+                diagram.write_bytes(b"new diagram" if changed == "reference" else b"diagram")
+                row = dict(self.row)
+                if changed == "job":
+                    row["job"] = "Tilt the bag open as she says the scripted line."
+                write_json(self.plan, {"shots": [row]})
+
+                with self.assertRaisesRegex(ValueError, message):
+                    h3_submit.generate(self.film)
+                self.assertEqual(h3_submit._visual_lock(self.film)["shots"][sid], entry)
+
+    def test_english_beat_with_quoted_dialogue_rebinds_without_direction_file(self):
+        _, saved = self._accepted_beat_with_dialogue()
+        self.assertNotIn("direction_sha256", saved)
+        with (
+            mock.patch.object(h3_submit, "_direction_path", wraps=h3_submit._direction_path) as path,
+            mock.patch.object(h3_submit, "invoke_vlm", side_effect=AssertionError("unexpected translation")),
+            mock.patch.object(h3_submit, "validate_visual_lock_data", return_value=[]),
+            mock.patch.object(h3_submit, "validate_meaning_lock_data", return_value=[]),
+            mock.patch.object(h3_submit, "verify_shot_meaning") as meaning,
+            mock.patch.object(h3_submit, "voice_requirements", return_value=("HOST", self.row["id"], self.still)),
+        ):
+            prompt, _, _, inputs = h3_submit._generation_inputs(self.film, self.row, beat_version=8)
+            self.assertEqual(inputs, saved)
+            self.assertEqual(prompt.count(self.row["spoken"]), 1)
+            h3_submit._rebind_passed_beat(self.film, self.row)
+            meaning.assert_called_once()
+            path.assert_not_called()
+        self.assertFalse((self.film / "qa/h3-directions").exists())
+
+    def test_generation_inputs_prepare_missing_translation_bound_to_current_job(self):
+        self._assets()
+        self.row.update(beat={"shot_size": "medium"}, spoken="往里看。", silent=False,
+                        job="Tilt the bag open as she says 「往里看。」. 展示内袋。")
+        self._mode("beat")
+        directory = self.film / "qa/h3-directions"
+        self.assertFalse(directory.exists())
+        directions = "Tilt the bag open and show the inside pocket."
+
+        def translate(*args, **kwargs):
+            self.assertTrue(directory.is_dir())
+            return {"directions": directions}, "codex:test"
+
+        with mock.patch.object(h3_submit, "invoke_vlm", side_effect=translate) as invoke:
+            prompt, _, _, meta = h3_submit._generation_inputs(self.film, self.row)
+            self.assertEqual(h3_submit._generation_inputs(self.film, self.row)[3], meta)
+            stamp = h3_submit._direction_path(self.film, self.row)
+            raw = vlm_review.bound_raw_path(self.film, script_lint.read_strict_json(stamp))
+            self.assertEqual(meta["direction_sha256"], video_qa.file_sha256(raw))
+            self.assertEqual(script_lint.read_strict_json(raw)["inputs"], {"job": self.row["job"]})
+            self.assertIn(directions, prompt)
+            changed = {**self.row, "job": "展示拉链。"}
+            shutil.copyfile(stamp, h3_submit._direction_path(self.film, changed))
+            with self.assertRaisesRegex(ValueError, "differ from the locked beat plan"):
+                h3_submit._generation_inputs(self.film, changed)
+            invoke.assert_called_once()
+
+    def test_second_vo_repair_keeps_an_accepted_take_even_if_its_prompt_changes(self):
+        task, _ = self._accepted_beat_with_dialogue()
+        original = task.read_bytes()
+        sid = self.row["id"]
+        self.row["job"] += " Pan across the lining."
+        write_json(self.plan, {"shots": [self.row]})
+        write_json(self.film / h3_submit.beats.STATE, {"vo_pronunciation_repair": {
+            "accepted": [sid], "second_repair_shot_id": "S23",
+        }})
+
+        with (mock.patch.object(h3_submit, "pipeline_require"),
+              mock.patch.object(h3_submit, "accepted_shot_errors", return_value=["stale prompt"]),
+              mock.patch.object(h3_submit, "_run", side_effect=AssertionError("unexpected reroll"))):
+            with self.assertRaisesRegex(h3_submit.BeatPromptOrFrameChanged, "generation inputs changed"):
+                h3_submit.generate(self.film)
+
+        self.assertEqual(task.read_bytes(), original)
+        self.assertEqual((self.film / "shots" / f"{sid}.mp4").read_bytes(), b"video")
+
+    def test_second_vo_repair_keeps_the_still_for_an_accepted_take(self):
+        self._accepted_beat_with_dialogue()
+        sid = self.row["id"]
+        write_json(self.film / h3_submit.beats.STATE, {"vo_pronunciation_repair": {
+            "accepted": [sid], "second_repair_shot_id": "S23",
+        }})
+        original = self.still.read_bytes()
+        with (mock.patch.object(automation, "_init_person"),
+              mock.patch.object(automation.beats, "script_film", return_value=False),
+              mock.patch.object(automation, "_draw_still", side_effect=AssertionError("unexpected redraw"))):
+            with self.assertRaisesRegex(automation.StageFailure, f"missing reusable stills: {sid}"):
+                automation.make_stills(self.film)
+        self.assertEqual(self.still.read_bytes(), original)
+
+    def test_resume_rerolls_protected_beat_when_prompt_hash_changed(self):
+        task, saved = self._accepted_beat_with_dialogue()
+        sid = self.row["id"]
+        self.row["job"] += " Pan across the lining."
+        write_json(self.plan, {"shots": [self.row]})
+        write_json(self.film / h3_submit.beats.STATE, {"vo_pronunciation_repair": {"accepted": [sid]}})
+
+        def submit(_film, shot, *, submission, **kwargs):
+            self.assertEqual(shot, sid)
+            self.assertFalse(task.exists())
+            self.assertNotEqual(submission[2]["prompt_sha256"], saved["prompt_sha256"])
+            self.assertIn("Pan across the lining.", submission[1])
+
+        with (
+            mock.patch.object(h3_submit, "pipeline_require"),
+            mock.patch.object(h3_submit, "accepted_shot_errors", side_effect=[["stale prompt"], []]),
+            mock.patch.object(h3_submit, "invoke_vlm", side_effect=AssertionError("unexpected translation")),
+            mock.patch.object(h3_submit, "verify_shot_meaning") as meaning,
+            mock.patch.object(h3_submit, "_run", side_effect=submit) as run,
+        ):
+            result = h3_submit.generate(self.film)
+        self.assertEqual(result["skipped"], [])
+        self.assertTrue(result["complete"])
+        run.assert_called_once()
+        meaning.assert_not_called()
+        archived, = h3_submit.load_candidates(self.film)["shots"][sid]["items"]
+        self.assertEqual(archived["prompt_sha256"], saved["prompt_sha256"])
+        self.assertEqual((self.film / archived["video"]).read_bytes(), b"video")
+
+    def test_resume_rerolls_protected_beat_when_only_first_frame_changed(self):
+        task, saved = self._accepted_beat_with_dialogue()
+        sid = self.row["id"]
+        video = self.film / "shots" / f"{sid}.mp4"
+        write_json(self.film / h3_submit.beats.STATE, {"vo_pronunciation_repair": {"accepted": [sid]}})
+        self.still.write_bytes(b"new first frame")
+        with (
+            mock.patch.object(h3_submit, "pipeline_require"),
+            mock.patch.object(h3_submit, "api_key", return_value="mock"),
+            mock.patch.object(h3_submit, "validate_visual_lock_data", return_value=[]),
+            mock.patch.object(h3_submit, "validate_meaning_lock_data", return_value=[]),
+            mock.patch.object(h3_submit, "_normalize_beat_download", return_value={}),
+            mock.patch.object(h3_submit, "_accept_attempt"),
+            mock.patch.object(h3_submit, "req", side_effect=[
+                b'{"taskId":"replacement"}', b'{"status":"SUCCEEDED"}', b"replacement video",
+            ]) as request,
+        ):
+            self.assertIn("generation inputs changed", " ".join(h3_submit.accepted_shot_errors(self.film, self.row)))
+            result = h3_submit.generate(self.film)
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["skipped"], [])
+        self.assertFalse(result["complete"])
+        post, = [call for call in request.call_args_list if call.args[1] == "/v1/videos"]
+        self.assertEqual(post.args[2], "POST")
+        self.assertEqual([base64.b64decode(image) for image in post.args[3]["referenceImagesBase64"]],
+                         [b"new first frame", b"product"])
+        current = json.loads(task.read_text())
+        self.assertEqual(current["task_id"], "replacement")
+        self.assertEqual(current["state"], "NEEDS_ACCEPTANCE")
+        self.assertNotEqual(current.get("acceptance"), "PASS")
+        self.assertEqual(current["prompt_sha256"], saved["prompt_sha256"])
+        self.assertEqual(current["frame_sha256"], video_qa.file_sha256(self.still))
+        self.assertEqual(current["image_sha256"], [current["frame_sha256"], *saved["image_sha256"][1:]])
+        self.assertEqual(video.read_bytes(), b"replacement video")
+        archived, = [item for item in h3_submit.load_candidates(self.film)["shots"][sid]["items"]
+                     if item["task_id"] == "accepted-take"]
+        self.assertEqual(archived["frame_sha256"], saved["frame_sha256"])
+        self.assertEqual((self.film / archived["video"]).read_bytes(), b"video")
+
+    def test_resume_does_not_archive_protected_beat_with_other_input_changes(self):
+        write_json(self.film / config.MOTION_CONFIG_NAME, {"h3_size": "576x1024"})
+        task, saved = self._accepted_beat_with_dialogue()
+        sid = self.row["id"]
+        video = self.film / "shots" / f"{sid}.mp4"
+        write_json(self.film / h3_submit.beats.STATE, {"vo_pronunciation_repair": {"accepted": [sid]}})
+        original_task = json.loads(task.read_text())
+        old_size = {"width": 480, "height": 864}
+        old_voice = {"voice_ref": "qa/voice-lock/old.wav", "voice_sha256": "a" * 64}
+        old_product = [saved["frame_sha256"], "b" * 64]
+        for name, old_inputs, change_prompt, change_frame in (
+            ("size", {"h3_size": old_size}, False, False),
+            ("voice", old_voice, False, False),
+            ("size with prompt change", {"h3_size": old_size}, True, False),
+            ("voice with first-frame change", old_voice, False, True),
+            ("product with first-frame change", {"image_sha256": old_product}, False, True),
+            ("duration with prompt change", {"duration_requested": 3}, True, False),
+            ("generation mode with prompt change", {"generation_mode": {"mode": "motion"}}, True, False),
+        ):
+            with self.subTest(name=name):
+                row = {**self.row, "job": self.row["job"] + (" Pan across the lining." if change_prompt else "")}
+                write_json(self.plan, {"shots": [row]})
+                self.still.write_bytes(b"new first frame" if change_frame else b"first")
+                write_json(task, {**original_task, **old_inputs})
+                with (
+                    mock.patch.object(h3_submit, "pipeline_require"),
+                    mock.patch.object(h3_submit, "archive_current_shot", side_effect=AssertionError("unexpected archive")),
+                    mock.patch.object(h3_submit, "_run", side_effect=AssertionError("unexpected reroll")),
+                    self.assertRaisesRegex(ValueError, "generation inputs changed since submission; archive before reroll"),
+                ):
+                    h3_submit.generate(self.film)
+                self.assertEqual(json.loads(task.read_text()), {**original_task, **old_inputs})
+                self.assertEqual(video.read_bytes(), b"video")
+                self.assertNotIn(sid, h3_submit.load_candidates(self.film)["shots"])
+
     def test_repeated_opening_crops_start_a_four_attempt_hold_retry(self):
         video = self._assets()
         self.row.update(beat={"shot_size": "medium", "t0": 0, "t1": 4}, closeness="other",
@@ -808,6 +1209,217 @@ class RepairWorkflowTests(unittest.TestCase):
         self.assertFalse(resumed["ok"])
         self.assertEqual(len(submissions), 4)
 
+    def test_audio_retry_requires_two_distinct_matching_takes_with_spoken_dialogue(self):
+        row = {"beat": {}, "sec": 5.4, "spoken": "肩带长短能调，蝴蝶结也挺俏皮。"}
+        digest = "a" * 64
+        first = {"task_id": "one", "video_sha256": "b" * 64, "prompt_sha256": digest,
+                 "failure_categories": ["audio"]}
+        second = {**first, "task_id": "two", "video_sha256": "c" * 64,
+                  "failure_categories": ["audio", "beat_intent"]}
+        cases = (
+            ("two audio failures", row, [first, second], 9),
+            ("one audio failure", row, [first], 8),
+            ("duplicate task", row, [first, {**second, "task_id": "one"}], 8),
+            ("other prompt", row, [first, {**second, "prompt_sha256": "d" * 64}], 8),
+            ("missing video hash", row, [first, {**second, "video_sha256": None}], 8),
+            ("mixed categories", row, [first, {**second, "failure_categories": ["asr_meaning"]}], 8),
+            ("empty dialogue", {**row, "spoken": ""}, [first, second], 8),
+        )
+        for reason, shot, takes, expected in cases:
+            with self.subTest(reason=reason):
+                self.assertEqual(h3_submit._beat_retry_version(shot, takes, digest, version=8), expected)
+
+    def test_audio_retry_submission_keeps_dialogue_and_changes_delivery(self):
+        self._assets()
+        spoken = "肩带长短能调，蝴蝶结也挺俏皮。"
+        self.row.update(beat={"shot_size": "medium"}, sec=5.4, t1=5.4, silent=False, spoken=spoken)
+        self._mode("beat")
+        _, _, _, original = h3_submit._generation_inputs(self.film, self.row, beat_version=8)
+        items = [{"task_id": task, "video_sha256": digest, "prompt_sha256": original["prompt_sha256"],
+                  "failure_categories": ["audio"]} for task, digest in (("one", "a" * 64), ("two", "b" * 64))]
+
+        version, prompt, meta = h3_submit._submission_inputs(self.film, self.row, items, "auto")
+
+        self.assertEqual((version, meta["generation_version"]), (9, 9))
+        self.assertNotEqual(meta["prompt_sha256"], original["prompt_sha256"])
+        self.assertEqual(script_lint.extract_dialogue_segments(prompt), [spoken])
+        self.assertIn("Use the punctuation as phrase breaks", prompt)
+        self.assertIn("distribute the words evenly across the shot", prompt)
+        self.assertIn("enunciate each syllable of the final phrase", prompt)
+        self.assertNotIn("natural phrase pauses brief", prompt)
+
+    def test_repeated_audio_failures_start_four_attempts_on_version_nine(self):
+        self._assets().unlink()
+        self.row.update(beat={"shot_size": "medium", "t0": 0, "t1": 4}, closeness="other",
+                        silent=False, spoken="你看这个包。")
+        self._mode("beat")
+        stack = self._mock_generation_media()
+        seeds = []
+
+        def request(_key, path, method="GET", body=None, **_kwargs):
+            if method == "POST":
+                seeds.append(body["seed"])
+                return json.dumps({"taskId": f"audio-{len(seeds)}"}).encode()
+            if path.endswith("/file"):
+                return path.encode()
+            return b'{"status":"SUCCEEDED"}'
+
+        stack.enter_context(mock.patch.object(h3_submit, "req", side_effect=request))
+        stack.enter_context(mock.patch.object(h3_submit, "_check_downloaded_shot",
+                                              side_effect=h3_submit.AttemptFailed("Long speech pause", "audio")))
+        result = h3_submit.generate(self.film)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(seeds, [83, 1083, 83, 1083, 2083, 3083])
+        items = candidates.load_candidates(self.film)["shots"]["S01"]["items"]
+        tasks = [json.loads((self.film / item["task"]).read_text()) for item in items]
+        self.assertEqual([task["generation_version"] for task in tasks], [8, 8, 9, 9, 9, 9])
+        base_hash, retry_hash = items[0]["prompt_sha256"], result["prompt_sha256"]
+        self.assertNotEqual(base_hash, retry_hash)
+        self.assertEqual([item["prompt_sha256"] for item in items], [base_hash] * 2 + [retry_hash] * 4)
+
+    def test_repeated_added_speech_gets_four_strict_retries_and_survives_recheck(self):
+        self._assets().unlink()
+        spoken = "看看包面。"
+        self.row.update(
+            sec=.9, t0=5, t1=5.9, silent=False, spoken=spoken, closeness="other", adaptation_reason="",
+            job="In the studio, show the backpack on both shoulders.",
+            beat={"t0": 5, "t1": 5.9, "shot_size": "medium", "subject": "背包",
+                  "intent": "展示背包上身", "action_category": "上身展示",
+                  "presenter_visible": True, "product_visible": True},
+        )
+        self._mode("beat")
+        stack = self._mock_generation_media()
+        stack.enter_context(mock.patch.object(h3_submit, "ffprobe_duration", return_value=.9))
+        stack.enter_context(mock.patch.object(shot_review, "ffprobe_duration", return_value=.9))
+        stack.enter_context(mock.patch.object(asr_verify, "_transcribe", side_effect=lambda _f, _s, video, asr, _l:
+                            write_json(asr, {"text": "都看看包面。", "video_sha256": video_qa.file_sha256(video)})))
+        response = {
+            **product_response(6), **dict.fromkeys(shot_review.BEAT_FLAGS, True),
+            "beat_intent_shown": False, "opening_composition_match": True, "shot_size_delta": 0,
+            "product_visible": [True] * 6,
+            "issues": [shot_review.review_policy.issue("beat_intent", "One strap is off the shoulder.",
+                                                       "Wear the backpack on both shoulders.", "blocking")],
+        }
+        invoke = stack.enter_context(mock.patch.object(shot_review, "invoke_vlm", return_value=(response, "codex:test")))
+        submissions = []
+
+        def request(_key, path, method="GET", body=None, **_kwargs):
+            if method == "POST":
+                submissions.append(body)
+                return json.dumps({"taskId": f"added-{len(submissions)}"}).encode()
+            if path.endswith("/file"):
+                return path.encode()
+            return b'{"status":"SUCCEEDED"}'
+
+        stack.enter_context(mock.patch.object(h3_submit, "req", side_effect=request))
+        result = h3_submit.generate(self.film)
+
+        self.assertFalse(result["ok"])
+        items = candidates.load_candidates(self.film)["shots"]["S01"]["items"]
+        states = [json.loads((self.film / item["task"]).read_text()) for item in items]
+        self.assertEqual([state["generation_version"] for state in states], [8, 8, 9, 9, 15, 15, 15, 15])
+        self.assertEqual([body["seed"] for body in submissions[4:]], [83, 1083, 2083, 3083])
+        self.assertEqual(len({item["prompt_sha256"] for item in items}), 3)
+        for body in submissions[4:]:
+            self.assertEqual(script_lint.extract_dialogue_segments(body["prompt"]), [spoken])
+            self.assertIn("stop speaking", body["prompt"])
+            self.assertIn("Do not add any word or syllable", body["prompt"])
+        for attempt in result["attempts"]:
+            self.assertIn("asr_meaning", attempt["failure_categories"])
+            self.assertIn("added spoken words: 都", " ".join(attempt["issues"]))
+        self.assertEqual(states[-1]["acceptance"], "FAIL")
+
+        digest = items[2]["prompt_sha256"]
+        for row, takes in ((self.row, [items[2], items[2]]),
+                           (self.row, [items[2], items[0]]), ({**self.row, "spoken": ""}, items[2:4])):
+            self.assertEqual(h3_submit._beat_retry_version(row, takes, digest, version=9), 9)
+
+        resumed = h3_submit.generate(self.film)
+        self.assertFalse(resumed["ok"])
+        self.assertEqual(resumed["prompt_sha256"], result["prompt_sha256"])
+        self.assertEqual(len(submissions), 8)
+        invoke.return_value = ({**response, "beat_intent_shown": True, "issues": []}, "codex:test")
+        with self.assertRaises(h3_submit.AttemptFailed) as rejected:
+            h3_submit.accept_downloaded_shot(self.film, "S01")
+        self.assertEqual(rejected.exception.categories, ["asr_meaning"])
+        self.assertIn("added spoken words: 都", str(rejected.exception))
+
+    def test_tight_dialogue_escalates_to_brisk_prompt_after_two_changed_word_takes(self):
+        self._assets()
+        spoken = "你看这里，轻轻一按，就能打开。"
+        self.row.update(beat={"shot_size": "medium"}, sec=3.3, t1=3.3, silent=False, spoken=spoken, speech_pace="normal")
+        self._mode("beat")
+        normal_sec = script_lint.estimate_zh_speech(spoken, pace="normal")["estimated_sec"]
+        self.assertGreaterEqual(normal_sec, 0.8 * self.row["sec"])
+        base_hash = h3_submit._generation_inputs(self.film, self.row)[3]["prompt_sha256"]
+        changed_words = {"video_sha256": "a" * 64, "failure_categories": ["asr_meaning"],
+                         "issues": ["ASR meaning failed: changed words: 打开 → 打卡"]}
+        items = [{**changed_words, "task_id": f"base-{i}", "prompt_sha256": base_hash} for i in range(2)]
+        version, _, steady = h3_submit._submission_inputs(self.film, self.row, items, "auto")
+        self.assertEqual(version, h3_submit.BEAT_RETRY_VERSION)
+        items.extend({**changed_words, "task_id": f"steady-{i}", "prompt_sha256": steady["prompt_sha256"]}
+                     for i in range(2))
+
+        version, prompt, brisk = h3_submit._submission_inputs(self.film, self.row, items, "auto")
+
+        self.assertEqual((version, brisk["generation_version"]), (16, 16))
+        self.assertEqual(version, h3_submit.BEAT_BRISK_RETRY_VERSION)
+        self.assertEqual(script_lint.extract_dialogue_segments(prompt), [spoken])
+        self.assertIn("Begin speaking immediately on the opening frame with minimal pauses between phrases. "
+                      "Speak briskly and clearly at full volume so the final words finish cleanly before the shot ends.",
+                      prompt)
+        self.assertIn("Speak briskly and naturally.", prompt)
+        self.assertIn("Keep the product the same physical size relative to the presenter and the set as in <Picture 1>.",
+                      prompt)
+        state = {**brisk, "duration_requested": self.row["sec"]}
+        self.assertEqual(h3_submit._validate_task_inputs(self.film, "S01", state, candidate=True), {})
+        items.extend({**changed_words, "task_id": f"brisk-{i}", "prompt_sha256": brisk["prompt_sha256"]}
+                     for i in range(2))
+        self.assertEqual(h3_submit._submission_inputs(self.film, self.row, items, "auto"), (version, prompt, brisk))
+
+    def test_brisk_retry_requires_tight_non_fast_dialogue_and_matching_changed_word_takes(self):
+        row = {**self.row, "beat": {"shot_size": "medium"}, "spoken": "你看这里，轻轻一按，就能打开。", "sec": 3.3}
+        digest = "a" * 64
+        first = {"task_id": "one", "video_sha256": "b" * 64, "prompt_sha256": digest,
+                 "failure_categories": ["asr_meaning"], "issues": ["changed words: 打开 → 打卡"]}
+        second = {**first, "task_id": "two"}
+        cases = (
+            ("loose timing", {"sec": 4}, second),
+            ("already fast", {"speech_pace": "fast"}, second),
+            ("single syllable", {"sec": 0.25, "spoken": "从"}, second),
+            ("duplicate task", {}, first),
+            ("different prompt", {}, {**second, "prompt_sha256": "c" * 64}),
+            ("no video", {}, {**second, "video_sha256": None}),
+            ("different failure category", {}, {**second, "failure_categories": ["audio"]}),
+            ("different ASR issue", {}, {**second, "issues": ["low ordered speech coverage"]}),
+        )
+        for reason, overrides, take in cases:
+            with self.subTest(reason=reason):
+                version = h3_submit._beat_retry_version({**row, **overrides}, [first, take], digest, version=9)
+                self.assertEqual(version, h3_submit.BEAT_RETRY_VERSION)
+
+    def test_candidate_recheck_retains_changed_word_evidence_alongside_visual_failure(self):
+        self._assets()
+        self.row.update(beat={"shot_size": "medium"}, silent=False, spoken="你看这里，轻轻一按，就能打开。")
+        self._mode("beat")
+        candidate = self._archive_attempt(b"candidate video", 0)
+        failure = "S01: ASR meaning failed: changed words: 打开 → 打卡; VLM video review failed: product is obscured"
+
+        def failed_check(_film, _shot, _video, state, _role, _provider, **_kwargs):
+            state["visual_issues"] = ["product is obscured"]
+            raise h3_submit.AttemptFailed(failure, "asr_meaning", "beat_intent")
+
+        with (mock.patch.object(h3_submit, "pipeline_require"),
+              mock.patch.object(h3_submit, "_check_downloaded_shot", side_effect=failed_check)):
+            result = h3_submit.recheck_candidates(self.film)
+
+        self.assertFalse(result["ok"])
+        self.assertIn(failure, result["shots"]["S01"]["failures"][candidate["candidate_id"]])
+        item = candidates.load_candidates(self.film)["shots"]["S01"]["items"][0]
+        self.assertIn(failure, item["issues"])
+        self.assertEqual(item["visual_status"], "FAIL")
+
     def test_syllable_retry_requires_two_distinct_low_coverage_takes_on_version_nine(self):
         self._assets()
         self.row.update(beat={"shot_size": "medium"}, sec=0.367, silent=False, spoken="从")
@@ -846,6 +1458,7 @@ class RepairWorkflowTests(unittest.TestCase):
             ("duplicate task", {}, [first, first], 12),
             ("other prompt", {}, [first, {**second, "prompt_sha256": "c" * 64}], 12),
             ("other category", {}, [first, {**second, "failure_categories": ["audio"]}], 12),
+            ("two audio failures", {}, [{**take, "failure_categories": ["audio"]} for take in (first, second)], 12),
             ("longer line", {"spoken": "从这里看"}, [first, second], 12),
             ("one second", {"sec": 1.0}, [first, second], 12),
         )
@@ -856,6 +1469,7 @@ class RepairWorkflowTests(unittest.TestCase):
 
     def test_exhausted_single_syllable_retries_start_four_attempts_without_voice(self):
         video = self._assets().rename(self.film / "shots/S02.mp4")
+        write_json(self.film / "qa/BRIEF-RULES.json", {"product_name": "Backpack"})
         self.still.rename(self.still.with_name("S02-first.jpg"))
         self.row.update(id="S02", beat={"shot_size": "medium", "t0": 0, "t1": 0.367}, closeness="other",
                         sec=0.367, t1=0.367, job="把包举到镜头前。", silent=False, spoken="从", speech_pace="fast")

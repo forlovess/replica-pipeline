@@ -92,7 +92,7 @@ def propose_adaptations(film: Path, *, shots: list[str] | None = None, provider:
                 "When the original action physically conflicts with the target or its fit is unverified, find the "
                 "closest physically plausible equivalent using this product. If the exact source prop is too large "
                 "or its fit is unknown, choose a visibly smaller prop plausible for the target dimensions and "
-                "compartment, such as a small bottle, compact umbrella, or lip balm for a mini bag's side pocket. "
+                "feature, such as a compact phone for a device holder or a smaller accessory for a storage compartment. "
                 "Keep the same interaction, preserve the hand path, and preserve timing, framing and the action beat. "
                 "Drop unsupported incidental features such as source-only cords. Explain the changes, the documented "
                 "feature used and the physical reason. Never invent an essential feature, claim exact capacity from "

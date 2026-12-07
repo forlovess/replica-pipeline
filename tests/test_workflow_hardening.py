@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from replica_pipeline import action_adaptations, assemble_tools, asr_verify, h3_submit, hypit_bridge, matrix_audit, pipeline, script_lint, still_qa, superres, vlm_review, voice_lock
+from replica_pipeline import review_policy, video_qa
 
 
 def write_json(path, document):
@@ -335,6 +336,53 @@ class ShotMeaningTests(unittest.TestCase):
             self.assertEqual(json.loads(task.read_text())['task_id'], 'same-id')
 
 
+@unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'ffmpeg required')
+class H3AudioAcceptanceTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.film = Path(directory.name)
+        for folder in ('shots', 'prompts', 'qa/asr'):
+            (self.film / folder).mkdir(parents=True)
+        self.video = self.film / 'shots/S18.mp4'
+        make_video(self.video, 6)
+        (self.film / 'prompts/S18.txt').write_text('<HOST><d>这个包好看。</d>')
+        write_json(self.film / 'qa/REBEAT-PLAN.json', {'shots': [{'id': 'S18', 'sec': 6, 'spoken': '这个包好看。'}]})
+        write_json(self.film / 'qa/asr/S18.json', {'text': '这个包好看。'})
+
+    def check_audio(self, segments):
+        dbs = [-60.0] * 120
+        for start, end, level in segments:
+            first_bin, end_bin = round(start * 20), round(end * 20)
+            dbs[first_bin:end_bin] = [level] * (end_bin - first_bin)
+        review = {**review_policy.evaluate([]), 'status': 'PASS', 'issues': []}
+        with (mock.patch.object(video_qa, 'audio_db_bins', return_value=dbs),
+              mock.patch.object(h3_submit, 'review_shot', return_value=review)):
+            return h3_submit._check_downloaded_shot(self.film, 'S18', self.video, {}, 'HOST', 'auto')
+
+    def assert_audio_rejected(self, segments):
+        with self.assertRaisesRegex(h3_submit.AttemptFailed, 'missing audio or unrecoverable mid-speech glitches') as error:
+            self.check_audio(segments)
+        self.assertEqual(error.exception.categories, ['audio'])
+
+    def test_accepts_long_pause_after_leading_glitch(self):
+        meaning, review = self.check_audio([(0.05, 0.2, -15), (1.8, 3.65, -12), (4.05, 5.85, -12)])
+        self.assertEqual(meaning['verdict'], 'PASS')
+        self.assertEqual(review['status'], 'PASS')
+
+    def test_rejects_speech_pause_at_or_above_threshold(self):
+        for speech_start in (4.0, 4.1):
+            for leading in ([], [(0.05, 0.2, -15)]):
+                with self.subTest(speech_start=speech_start, has_leading_glitch=bool(leading)):
+                    self.assert_audio_rejected([*leading, (1.8, 2.5, -12), (speech_start, 5.85, -12)])
+
+    def test_rejects_audio_without_speech_segments(self):
+        self.assert_audio_rejected([])
+
+    def test_rejects_mid_speech_glitch(self):
+        self.assert_audio_rejected([(0, 0.6, -12), (1, 1.1, -5), (1.5, 2.5, -12)])
+
+
 class AssemblyTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'ffmpeg required')
     def test_mixed_h3_sizes_keep_default_delivery_dimensions(self):
@@ -438,7 +486,10 @@ class MatrixAndSuperresTests(unittest.TestCase):
             self.assertFalse(pipeline.artifacts_present(film, '7_superres')[0])
             write_json(film / 'qa/SUPERRES.json', {'status': 'PASS', 'scale': 2, 'input_sha256': hashlib.sha256(source.read_bytes()).hexdigest(),
                        'output_sha256': hashlib.sha256(output.read_bytes()).hexdigest(), 'output_bytes': output.stat().st_size})
-            self.assertEqual(pipeline.artifacts_present(film, '7_superres'), (True, []))
+            for author in ('user', 'autorun'):
+                with self.subTest(author=author):
+                    write_json(allow, {'allow': True, 'by': author})
+                    self.assertEqual(pipeline.artifacts_present(film, '7_superres'), (True, []))
             output.write_bytes(b'tampered')
             self.assertFalse(pipeline.artifacts_present(film, '7_superres')[0])
 

@@ -37,9 +37,9 @@ VLM_BASE_TIMEOUT_SEC = 120
 VLM_MAX_TIMEOUT_SEC = 600
 STILL_FLAGS = ("identity_match", "person_match", "no_extra_tags", "no_captions")
 PRODUCT_IDENTITY_RULE = (
-    "Product identity means matching the pattern, colour, appliqué, fixed trims, shape and pocket layout. "
-    "Check the documented components wherever visible. Accept normal positions of movable parts, including either side of a zipper "
-    "pull, loose straps and strap ends, and flexible pom-pom positions. Minor lace finish is not an identity change."
+    "Product identity means matching the target product's shape, colours, materials, pattern, fixed details and "
+    "component layout. Check the documented components wherever visible. Accept normal positions of movable or "
+    "flexible parts, such as a zipper pull, a loose strap end or a flexible ornament. Minor lace finish is not an identity change."
 )
 OUTFIT_RULE = (
     "Judge presenter identity by face, hair and build when visible. Outfit differences are separate findings. "
@@ -144,7 +144,7 @@ def _vlm_timeout(kind: str | None, row_count: int) -> int:
             raise ValueError("REPLICA_VLM_TIMEOUT_SEC must be a positive integer")
     else:
         timeout = VLM_BASE_TIMEOUT_SEC
-        if kind in {"vo-adapt", "vo-review", "beat-sheet"}:
+        if kind in {"vo-adapt", "vo-review", "beat-sheet", "beat-jobs"}:
             timeout += 8 * max(0, row_count - 10)
     return min(timeout, VLM_MAX_TIMEOUT_SEC)
 
@@ -293,15 +293,21 @@ def _load_person_traits(film: Path) -> dict:
     return _load_person_lock(film).get("traits") or {}
 
 
-def source_product_rule(person: dict) -> str:
+def source_product_rule(person: dict, *, legacy_bag: bool = False) -> str:
     product = person.get("source_product")
+    examples = ("including worn bags, harnesses, pouches and straps" if legacy_bag else
+                "including wearable or flexible components such as fasteners, straps or removable accessories")
     return ("Exclude the source product and its attached parts from presenter and wardrobe comparisons, "
-            "including worn bags, harnesses, pouches and straps. This also applies if they are mentioned "
+            f"{examples}. This also applies if they are mentioned "
             "in older outfit notes."
             + (f" The source product is {product}." if product else ""))
 
 
 def placement_result_prompt(row: dict) -> str:
+    if "visible_outcome_repair" in row:
+        return ("Use the documented substitute in the target visual job as the required visible outcome. "
+                "Judge beat intent and action against that outcome while preserving the source beat's function. "
+                "For the opening still, require the setup for that outcome. ")
     if "placement_repair" in row:
         return ("The documented duration reduction defines the required visible result. "
                 "Judge beat_intent and beat_action against the repaired job. "
@@ -320,7 +326,8 @@ def still_substitution_prompt(row: dict) -> str:
             "references rather than demanding absent source features from beat. "
             + placement_result_prompt(row)
             + ("For an opening still, require the setup for that result. The placement may occur after "
-               "the opening frame. " if "placement_repair" in row else ""))
+               "the opening frame. " if "placement_repair" in row
+               and not row["placement_repair"].get("keep_opening_position") else ""))
 
 
 def still_result(response: dict, context: dict, *, legacy: bool = False) -> dict:
@@ -356,6 +363,10 @@ def _still_inputs(film: Path, shot: str, still: Path, refs: list[tuple[str, Path
                       target_person={k: _load_person_lock(film).get(k) for k in ("traits", "place", "canon_still")})
         if "placement_repair" in row:
             inputs["placement_repair"] = row["placement_repair"]
+        if "subclip_job_repair" in row:
+            inputs["subclip_job_repair"] = row["subclip_job_repair"]
+        if "subclip_job_repair_history" in row:
+            inputs["subclip_job_repair_history"] = row["subclip_job_repair_history"]
     elif person.is_file():
         inputs["person_lock_sha256"] = file_sha256(person)
     if end:
@@ -417,6 +428,15 @@ def _review_still(film: Path, shot: str, kind: str, provider: str) -> dict:
                 "The opening can precede the completed action. Recognize the target presenter from earlier labeled "
                 "canon or casting description. Absence of person is correct for a product-only beat."
             )
+            if not end:
+                prompt += (
+                    " Verify that frame 0 physically satisfies the opening pose, product carry or placement "
+                    "(worn vs held vs placed), orientation toward the camera, and required visible objects in the "
+                    "Target visual plan so the planned motion can begin. If an incompatible worn or turned-away pose, "
+                    "wrong orientation, or missing/clipped required prop prevents the planned opening action, report "
+                    "a blocking issue with check='action_match'. Use framing, angle, and shot_size for framing notes "
+                    "that do not prevent the action."
+                )
         response, used_provider = invoke_vlm(images, prompt, schema, provider=provider)
     if _still_inputs(film, shot, still, _gather_still_refs(film, shot)[0], end=end) != inputs:
         raise ValueError(f"{shot}: still review inputs changed during review")

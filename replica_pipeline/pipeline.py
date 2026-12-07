@@ -49,14 +49,14 @@ try:
     from .action_adaptations import adaptation_report, propose_adaptations, validate_proposals
     from .config import DEFAULT_CUT_THRESHOLD, MAX_SHOT_SEC, MIN_SHOT_SEC, MOTION_CONFIG_NAME
     from .reference_clip import SOURCE_REGIONS_NAME, load_source_regions, motion_timing, overlap, shot_interval, source_info
-    from .script_lint import SHOT_RE, adaptation_prompt_errors, beat_plan_sha256, compile_remake_text, compile_script_contract, load_brief_rules, read_strict_json, speech_chars, validate_action_adaptations, validate_vo_coverage
+    from .script_lint import SHOT_RE, adaptation_prompt_errors, beat_plan_sha256, compile_remake_text, compile_script_contract, load_brief_rules, read_strict_json, reviewed_vo_row, speech_chars, validate_action_adaptations, validate_vo_coverage
     from .video_qa import file_sha256
 except ImportError:
     import beats
     from action_adaptations import adaptation_report, propose_adaptations, validate_proposals
     from config import DEFAULT_CUT_THRESHOLD, MAX_SHOT_SEC, MIN_SHOT_SEC, MOTION_CONFIG_NAME
     from reference_clip import SOURCE_REGIONS_NAME, load_source_regions, motion_timing, overlap, shot_interval, source_info
-    from script_lint import SHOT_RE, adaptation_prompt_errors, beat_plan_sha256, compile_remake_text, compile_script_contract, load_brief_rules, read_strict_json, speech_chars, validate_action_adaptations, validate_vo_coverage
+    from script_lint import SHOT_RE, adaptation_prompt_errors, beat_plan_sha256, compile_remake_text, compile_script_contract, load_brief_rules, read_strict_json, reviewed_vo_row, speech_chars, validate_action_adaptations, validate_vo_coverage
     from video_qa import file_sha256
 
 
@@ -244,7 +244,7 @@ def artifacts_present(film: Path, stage: str) -> tuple[bool, list[str]]:
         if allow.is_file():
             try:
                 evidence = read_strict_json(allow)
-                if evidence.get("allow") is not True or evidence.get("by") != "user":
+                if evidence.get("allow") is not True or evidence.get("by") not in ("user", "autorun"):
                     missing.append("qa/superres-allow.json:allow!=true")
             except Exception:
                 missing.append("qa/superres-allow.json:invalid")
@@ -359,7 +359,7 @@ def _reviewed_still_fallback(film: Path, row: dict) -> bool:
     return lock.is_file() and not validate_vlm_still_review_data(read_strict_json(lock), film, [row])
 
 
-def validate_vo_density(film: Path) -> list[str]:
+def validate_vo_density(film: Path, *, remake_text: str | None = None) -> list[str]:
     p = film / "qa/vo-density.json"
     if not p.is_file():
         return []
@@ -378,14 +378,35 @@ def validate_vo_density(film: Path) -> list[str]:
             actual_src = (sum(len(speech_chars(row["beat"]["source_line"])) for row in beats.film_plan_base(film)["shots"])
                           if beats.script_film(film) else
                           len(_source_transcript(film / (spec.get("asr_path") or "qa/source-asr.json"))))
-            actual_rem = len(speech_chars(compile_remake_text(script.read_text())))
+            text = script.read_text()
+            rows = read_strict_json(film / "qa/REBEAT-PLAN.json")["shots"] if beats.script_film(film) else []
+            if any("visible_outcome_repair" in row for row in rows):
+                if remake_text is None:
+                    remake_text = text
+                text = _visible_outcome_original_script(film, rows, text)
+            actual_rem = len(speech_chars(compile_remake_text(text)))
             expected = actual_rem / actual_src if actual_src else 0
             ratio = d.get("ratio")
             if src != actual_src or rem != actual_rem or type(ratio) not in (int, float) or abs(ratio - expected) > 0.005:
                 errs.append(f"vo-density.json: expected source_chars={actual_src}, remake_chars={actual_rem}, ratio={expected:.4f}")
         except (OSError, ValueError, TypeError) as exc:
             return [f"vo-density.json: {exc}"]
+    if remake_text is not None:
+        # Keep the approved density evidence bound to the original VO and apply the same limit to the live VO.
+        actual = len(speech_chars(compile_remake_text(remake_text)))
+        errs.extend(vo_density_errors({**d, "remake_chars": actual, "ratio": actual / src if src else 0}))
     return errs + vo_density_errors(d)
+
+
+def _visible_outcome_original_script(film: Path, rows: list[dict], text: str) -> str:
+    try:
+        from .automation import _replace_visible_outcome_line, visible_outcome_prior_rows
+    except ImportError:
+        from automation import _replace_visible_outcome_line, visible_outcome_prior_rows
+    for row, prior in zip(rows, visible_outcome_prior_rows(film, rows)):
+        if row is not prior:
+            text = _replace_visible_outcome_line(text, row["id"], row["spoken"], prior["spoken"])
+    return text
 
 
 def vo_density_errors(d: dict) -> list[str]:
@@ -515,10 +536,13 @@ def validate_assemble(film: Path) -> list[str]:
 def validate_h3(film: Path) -> list[str]:
     try:
         from .h3_submit import accepted_shot_errors
+        from .automation import visible_outcome_prior_rows
     except ImportError:
         from h3_submit import accepted_shot_errors
+        from automation import visible_outcome_prior_rows
     try:
         shots = read_strict_json(film / "qa/REBEAT-PLAN.json")["shots"]
+        visible_outcome_prior_rows(film, shots)
         return [error for row in shots for error in accepted_shot_errors(film, row)]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return [str(exc)]
@@ -587,12 +611,12 @@ def cmd_status(args: argparse.Namespace) -> int:
 def _generated_evidence(film: Path, stage: str) -> dict:
     try:
         from . import review_policy
-        from .automation import (PERSON_FLAGS, PRODUCT_FLAGS, VO_ATTEMPTS, VO_REVIEW_SCHEMA, SCRIPT_VO_REVIEW_SCHEMA, _vo_draft,
+        from .automation import (visible_outcome_prior_rows, PERSON_FLAGS, PRODUCT_FLAGS, VO_ATTEMPTS, VO_REVIEW_SCHEMA, SCRIPT_VO_REVIEW_SCHEMA, _vo_draft,
                                  _still_history_records, still_lock_inputs, vo_requirements, vo_review_rows)
         from .vlm_review import bound_raw_path
     except ImportError:
         import review_policy
-        from automation import (PERSON_FLAGS, PRODUCT_FLAGS, VO_ATTEMPTS, VO_REVIEW_SCHEMA, SCRIPT_VO_REVIEW_SCHEMA, _vo_draft,
+        from automation import (visible_outcome_prior_rows, PERSON_FLAGS, PRODUCT_FLAGS, VO_ATTEMPTS, VO_REVIEW_SCHEMA, SCRIPT_VO_REVIEW_SCHEMA, _vo_draft,
                                 _still_history_records, still_lock_inputs, vo_requirements, vo_review_rows)
         from vlm_review import bound_raw_path
 
@@ -611,8 +635,10 @@ def _generated_evidence(film: Path, stage: str) -> dict:
         density = read_strict_json(film / "qa/vo-density.json")
         if "raw" in density:
             attempts = density.get("attempts")
-            if (not isinstance(attempts, list) or not 1 <= len(attempts) <= VO_ATTEMPTS
+            if (not isinstance(attempts, list) or not 1 <= len(attempts) <= VO_ATTEMPTS + 1
                     or any(not isinstance(item, dict) for item in attempts)
+                    or any(bool(item.get("content_recovery")) != (index == VO_ATTEMPTS)
+                           for index, item in enumerate(attempts))
                     or any(item.get("status") != "fail" for item in attempts[:-1])
                     or attempts[-1].get("status") != "pass"
                     or attempts[-1].get("adaptation") != {key: density.get(key) for key in ("provider", "raw")}
@@ -625,7 +651,8 @@ def _generated_evidence(film: Path, stage: str) -> dict:
                         bind(item[label])
             adaptation = read_strict_json(bound_raw_path(film, density))
             review = read_strict_json(bound_raw_path(film, density["review"]))
-            rows = read_strict_json(film / "qa/REBEAT-PLAN.json")["shots"]
+            live_rows = read_strict_json(film / "qa/REBEAT-PLAN.json")["shots"]
+            rows = [reviewed_vo_row(row) for row in visible_outcome_prior_rows(film, live_rows)]
             adaptation_inputs, review_inputs = adaptation.get("inputs"), review.get("inputs")
             if not isinstance(adaptation_inputs, dict) or not isinstance(review_inputs, dict):
                 raise ValueError("vo-density.json: raw VO inputs must be objects; rerun vo-adapt")
@@ -641,7 +668,9 @@ def _generated_evidence(film: Path, stage: str) -> dict:
                     raise ValueError("vo-density.json: source rows differ from the beat sheet")
                 text, replay = _vo_draft(base, adaptation["response"], expected_lines, load_brief_rules(film),
                                          adaptation_inputs["source_chars"])
-                if text != (film / "qa/VO-REMAKE.md").read_text() or any(density.get(k) != v for k, v in replay.items()):
+                live_text = (film / "qa/VO-REMAKE.md").read_text()
+                if (text != _visible_outcome_original_script(film, live_rows, live_text)
+                        or any(density.get(k) != v for k, v in replay.items())):
                     raise ValueError("vo-density.json: script or timing differs from raw VO evidence")
                 if any(any(row.get(k) != v for k, v in expected.items())
                        for row, expected in zip(rows, base["shots"])):
@@ -675,7 +704,14 @@ def _generated_evidence(film: Path, stage: str) -> dict:
                            or row["clause_mapping"] != item["clause_mapping"] for row, item in zip(rows, proposed))
                     or rows[0]["hook"] != proposed[0]["hook"]):
                 raise ValueError("vo-density.json: stale or unapproved VO review; rerun vo-adapt")
-            decision = review_policy.vo_review(reviewed, computed=vo_requirements(rows, rules, source_lines))
+            locked_shot_ids = review_inputs.get("locked_shot_ids", ())
+            if "locked_shot_ids" in review_inputs:
+                protected = {item["id"]: item for item in adaptation_inputs.get("protected_vo", [])}
+                unchanged = {item["id"]: item for item in proposed if item["id"] in protected}
+                if protected != unchanged or locked_shot_ids != list(unchanged):
+                    raise ValueError("vo-density.json: VO review locked shots differ from protected rows; rerun vo-adapt")
+            decision = review_policy.vo_review(reviewed, computed=vo_requirements(rows, rules, source_lines),
+                                               locked_shot_ids=locked_shot_ids)
             if (review_inputs.get("brief") != rules or review_inputs.get("rows") != vo_review_rows(rows)
                     or review_inputs.get("source_lines") != source_lines
                     or decision["verdict"] != "PASS"
@@ -805,8 +841,8 @@ def cmd_require(args: argparse.Namespace) -> int:
     if action == "superres":
         try:
             allowed = read_strict_json(film / "qa/superres-allow.json")
-            if allowed.get("allow") is not True or allowed.get("by") != "user":
-                raise ValueError("superres not user-allowed")
+            if allowed.get("allow") is not True or allowed.get("by") not in ("user", "autorun"):
+                raise ValueError("superres requires permission from user or autorun")
         except ValueError as exc:
             print(f"GATE FAIL: {exc}", file=sys.stderr)
             return 2
@@ -874,6 +910,8 @@ def cmd_set(args: argparse.Namespace) -> int:
     }
     # bump current
     if status == "pass":
+        if stage == "4_stills":
+            data.pop("visible_outcome_still_shot", None)
         idx = STAGE_ORDER.index(stage)
         if old_evidence != evidence.get("inputs"):
             _reset_stages(data, STAGE_ORDER[idx + 1:], stage)
