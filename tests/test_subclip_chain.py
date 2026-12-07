@@ -2436,6 +2436,22 @@ class SubclipChainTests(unittest.TestCase):
         self.assertEqual(read_strict_json(task)["review"], mode["review_raw"])
         self.assertIs(read_strict_json(raw)["response"]["opening_continuity"], False)
 
+        accepted = self.film / "tasks/S01.task.json"
+        asr = self.film / "qa/asr/S01.json"
+        meaning = self.film / "qa/H3-MEANING.json"
+        parts = sorted((self.film / "shots/candidates/S01/subclips").rglob("take.task.json"))
+        paths = [accepted, asr, meaning, task, sheet, raw, self.splits, *parts]
+        saved = {path: path.read_bytes() for path in paths}
+        self.assertNotIn("beat_input_binding", read_strict_json(accepted))
+        with (patch.object(h3_submit, "req") as request,
+              patch.object(h3_submit, "crop_speech_reference") as select):
+            replay = h3_submit.generate(self.film, provider="codex")
+            self.assertTrue(replay["complete"], replay)
+            self.assertEqual(replay["skipped"], ["S01"])
+            request.assert_not_called()
+            select.assert_not_called()
+        self.assertEqual({path: path.read_bytes() for path in paths}, saved)
+
         for path in (task, sheet, raw):
             with self.subTest(tampered=path.name):
                 saved = path.read_bytes()

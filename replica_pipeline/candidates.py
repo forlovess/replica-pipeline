@@ -171,6 +171,13 @@ def archive_current_shot(
     }
     if "failure_categories" in task_meta:
         entry["failure_categories"] = task_meta["failure_categories"]
+    if "beat_input_binding" in task_meta:
+        entry["beat_input_binding"] = task_meta["beat_input_binding"]
+    if ("beat_input_binding" in task_meta and task_meta.get("acceptance") == "FAIL"
+            and "asr_meaning" in task_meta.get("failure_categories", [])
+            and vid_sha and (speech_failure := task_meta.get("speech_failure"))
+            and speech_failure["video_sha256"] == vid_sha):
+        entry["speech_failure"] = speech_failure
     if "review_observations" in task_meta:
         entry["review_observations"] = task_meta["review_observations"]
     if "h3_size" in task_meta:

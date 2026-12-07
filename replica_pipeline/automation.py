@@ -507,7 +507,34 @@ def set_beat_duration(row: dict, spoken: str) -> None:
         row["duration_adjustment"] = {"reason": "vo_time", "source_sec": base, "required_sec": needed}
 
 
-def _repeated_added_word(film: Path, row: dict, attempts: list[dict], seed: int) -> str | None:
+def _verified_repeated_speech(film: Path, row: dict, attempts: list[dict]) -> list[dict]:
+    if len(attempts) != 2 or not all(attempt.get("speech_failure") for attempt in attempts):
+        return []
+    items = h3_submit.load_candidates(film)["shots"].get(row["id"], {}).get("items", [])
+    verified = []
+    for attempt in attempts:
+        item = next((item for item in items if (item.get("video"), item.get("task_id"))
+                     == (attempt.get("candidate"), attempt.get("task_id"))), None)
+        if item is None:
+            return []
+        reference_sha = attempt["speech_failure"].get("reference_audio_sha256")
+        checked = h3_submit._speech_failure_attempt(film, row, item, reference_sha, check_current_reference=True)
+        if checked != attempt:
+            return []
+        verified.append(checked)
+    if not h3_submit._repeated_speech_pair(verified):
+        return []
+    left, right = (attempt["speech_failure"]["errors"] for attempt in verified)
+    right_keys = {h3_submit._speech_error_key(error) for error in right}
+    return [error for error in left if h3_submit._speech_error_key(error) in right_keys]
+
+
+def _repeated_added_word(film: Path, row: dict, attempts: list[dict], seed: int | None, *,
+                         verified: list[dict] | None = None) -> str | None:
+    if verified is not None:
+        return next((error["fragment"] for error in verified if error["kind"] == "insertion"), None)
+    if seed is None:
+        return None
     sid = row["id"]
     cue = h3_submit.ADDED_SPEECH_CUE
     if row.get("generation_mode", {}).get("mode") != "beat" or not any(
@@ -556,19 +583,32 @@ def _pronunciation_feedback(film: Path, seed: int | None = None) -> list[dict]:
     if not path.is_file():
         return []
     rows = read_strict_json(film / PLAN_NAME)["shots"]
-    failures = read_strict_json(path).get("shots", {})
+    report = read_strict_json(path)
+    failures = report.get("shots", {})
+    if report.get("speech_i2v_shot"):
+        return []
+    speech_shot = report.get("repeated_speech_shot")
     feedback = []
     for row in rows:
+        if speech_shot and row["id"] != speech_shot:
+            continue
         attempts = failures.get(row["id"], [])
-        count = Counter()
-        for attempt in attempts:
-            if "asr_meaning" not in attempt.get("failure_categories", []):
+        verified = None
+        if speech_shot:
+            verified = _verified_repeated_speech(film, row, attempts)
+            repeated = list(dict.fromkeys(error["fragment"] for error in verified if error["kind"] == "replacement"))
+        else:
+            if any(attempt.get("speech_failure") for attempt in attempts):
                 continue
-            found = {re.sub(r"\s+", "", original) for line in attempt.get("issues", [])
-                     for original in re.findall(r"changed words: ([^→;\n]+?)\s*→", line)}
-            count.update(fragment for fragment in found if fragment and fragment in row["spoken"])
-        repeated = [fragment for fragment, n in count.items() if n >= 2]
-        added_word = _repeated_added_word(film, row, attempts, seed) if seed is not None else None
+            count = Counter()
+            for attempt in attempts:
+                if "asr_meaning" not in attempt.get("failure_categories", []):
+                    continue
+                found = {re.sub(r"\s+", "", original) for line in attempt.get("issues", [])
+                         for original in re.findall(r"changed words: ([^→;\n]+?)\s*→", line)}
+                count.update(fragment for fragment in found if fragment and fragment in row["spoken"])
+            repeated = [fragment for fragment, n in count.items() if n >= 2]
+        added_word = _repeated_added_word(film, row, attempts, seed, verified=verified)
         if repeated or added_word:
             item = {"id": row["id"], "prior_line": row["spoken"], "repeated_misread": repeated}
             if added_word:
@@ -752,7 +792,10 @@ def _prepare_silent_speech_repair(film: Path, state: dict, seed: int) -> bool:
             or state["stages"]["5_h3"]["status"] != "fail"
             or not failures_path.is_file()):
         return False
-    failures = read_strict_json(failures_path)["shots"]
+    report = read_strict_json(failures_path)
+    if report.get("repeated_speech_shot") or report.get("speech_i2v_shot"):
+        return False
+    failures = report["shots"]
     path = film / PLAN_NAME
     plan = read_strict_json(path)
     for row in plan["shots"]:
@@ -866,6 +909,37 @@ def _legacy_subclip_pronunciation_lines(film: Path, sid: str, rows: list[dict],
     return list(dict.fromkeys(speech_chars(text) for text in (prior, previous) if text))
 
 
+def _spent_whole_shot_pronunciation(film: Path, item: dict, recorded: dict) -> bool:
+    sid, line = item["id"], h3_submit._speech_line({"spoken": item["prior_line"]})
+    density_path = film / "qa/vo-density.json"
+    seen = set()
+    while recorded:
+        history = recorded.get("repair_history", {}).get(sid, {}).get("feedback")
+        feedback = [entry for entry in [*recorded.get("feedback", []), history] if entry and entry["id"] == sid]
+        prior_lines = {h3_submit._speech_line({"spoken": entry["prior_line"]}) for entry in feedback}
+        if line in prior_lines or line in recorded.get("subclip_pronunciation_lines", {}).get(sid, []):
+            return True
+        if feedback and density_path.is_file():
+            density = read_strict_json(density_path)
+            if "raw" in density and density.get("review", {}).get("verdict") == "PASS":
+                doc = read_strict_json(bound_raw_path(film, density))
+                inputs = doc["inputs"]
+                if (inputs.get("review_kind") == "vo-adapt"
+                        and any(entry["id"] == sid and h3_submit._speech_line({"spoken": entry["prior_line"]}) in prior_lines
+                                for entry in inputs.get("h3_pronunciation_feedback", []))
+                        and any(entry["id"] == sid and h3_submit._speech_line(entry) == line
+                                for entry in doc["response"]["shots"])):
+                    return True
+        archive = recorded.get("archive")
+        if not archive or archive in seen:
+            break
+        seen.add(archive)
+        snapshot = film / archive / Path(pipeline.PIPELINE_NAME).name
+        recorded = read_strict_json(snapshot).get("vo_pronunciation_repair", {}) if snapshot.is_file() else {}
+        density_path = snapshot.with_name("vo-density.json")
+    return False
+
+
 def _prepare_vo_repair(film: Path, state: dict, seed: int, *, subclip_shot: str | None = None,
                        replacement_only: bool = False) -> int:
     recorded = state.get("vo_pronunciation_repair", {})
@@ -885,6 +959,11 @@ def _prepare_vo_repair(film: Path, state: dict, seed: int, *, subclip_shot: str 
     prior_plan = None
     correction = None
     extra = {}
+    failure_path = film / h3_submit.FAILURES_NAME
+    failure_report = read_strict_json(failure_path) if failure_path.is_file() else {}
+    if failure_report.get("speech_i2v_shot"):
+        return current_seed
+    repeated_shot = failure_report.get("repeated_speech_shot") if subclip_shot is None else None
     if subclip_shot is not None:
         feedback = [item for item in _pronunciation_feedback(film, current_seed) if item["id"] == subclip_shot]
         if not feedback or subclip_shot in accepted or _subclip_task_protected(film, subclip_shot):
@@ -918,7 +997,7 @@ def _prepare_vo_repair(film: Path, state: dict, seed: int, *, subclip_shot: str 
                             and subclip_plan.current(film, row) is not None)
         bans = {sid: entry["avoid_fragments"] for sid, entry in history.items()
                 if entry["count"] == 2 and sid not in excluded and entry["avoid_fragments"]}
-        if bans:
+        if bans and not repeated_shot:
             if prior_plan is None:
                 prior_plan = read_strict_json(film / PLAN_NAME)
             correction = next((row for row in prior_plan["shots"] if row["id"] in bans
@@ -933,6 +1012,9 @@ def _prepare_vo_repair(film: Path, state: dict, seed: int, *, subclip_shot: str 
                 return current_seed
             once = {sid: entry["feedback"] for sid, entry in history.items() if entry["count"] == 1}
             feedback = [item for item in _pronunciation_feedback(film, current_seed) if item["id"] not in excluded]
+            if repeated_shot:
+                feedback = [item for item in feedback if item["id"] == repeated_shot
+                            and not _spent_whole_shot_pronunciation(film, item, recorded)]
             if followup:
                 recorded_feedback = recorded.get("feedback", [])
                 prior_lines = {item["id"]: item["prior_line"] for item in recorded_feedback if "prior_line" in item}
@@ -969,7 +1051,7 @@ def _prepare_vo_repair(film: Path, state: dict, seed: int, *, subclip_shot: str 
         extra["accepted"] = sorted(accepted)
     elif to_revise < set(shot_ids) or extra.get("replacement_shot"):
         prior_response = _passing_vo_for_repair(film, shot_ids)
-        if prior_response is None and (added_word_repair or extra.get("replacement_shot")
+        if prior_response is None and (repeated_shot or added_word_repair or extra.get("replacement_shot")
                                        or (followup and subclip_shot is None)):
             return current_seed
     if prior_response is not None or followup or added_word_repair:
@@ -3909,7 +3991,10 @@ def _run_stage(film: Path, stage: str, *, source: Path | None, kit: dict | None,
             last = failures[-1] if failures else {}
             categories = last.get("failure_categories") or ["tool_error"]
             issues = last.get("issues", [])
-            raise StageFailure(f"{result['shot']}: H3 attempts exhausted. " + "; ".join(issues), *categories,
+            reason = ("H3 whole-shot speech i2v failed." if result.get("speech_i2v") else
+                      "Two distinct H3 takes failed on the same spoken fragment." if result.get("repeated_speech") else
+                      "H3 attempts exhausted.")
+            raise StageFailure(f"{result['shot']}: {reason} " + "; ".join(issues), *categories,
                                evidence={"h3_exhaustion": result})
         if not result["complete"]:
             raise StageFailure("H3 generation completed without accepting every planned shot")
@@ -4102,6 +4187,8 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                     state = pipeline.load(film)
                     previous_repair = state.get("vo_pronunciation_repair")
                     exhaustion = (exc.evidence or {}).get("h3_exhaustion")
+                    if exhaustion and exhaustion.get("speech_i2v"):
+                        return failed
                     if exhaustion and exhaustion.get("subclip_chain"):
                         with h3_submit._submission_lock(film):
                             size_findings = _opening_size_findings(exhaustion)
@@ -4158,7 +4245,7 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                             start_at = 1
                             pipeline.save(film, state)
                         else:
-                            if not exhaustion:
+                            if not exhaustion or exhaustion.get("repeated_speech"):
                                 return failed
                             with h3_submit._submission_lock(film):
                                 if value == "other" and _prepare_placement_repair(

@@ -673,3 +673,32 @@ class RoleVoiceTests(unittest.TestCase):
             self.assertEqual(meta['voice_sha256'], host['wav_sha256'])
             self.assertNotEqual(host['wav_sha256'], guest['wav_sha256'])
             self.assertEqual(json.loads(voice_lock.voice_meta_path(film).read_text())['source_shot'], 'S01')
+
+
+    def test_unmarked_beat_replays_voice_bank_without_asr_timing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            for folder in ("shots", "qa/voice-lock", "first-frames/h3"):
+                (film / folder).mkdir(parents=True)
+            (film / "shots/S01.mp4").write_bytes(b"guide")
+            (film / "first-frames/h3/S02-first.jpg").write_bytes(b"frame")
+            voice = voice_lock.voice_lock_path(film)
+            voice.write_bytes(b"original bank")
+            write_json(voice_lock.voice_meta_path(film), {
+                "source_shot": "S01", "source_sha256": video_qa.file_sha256(film / "shots/S01.mp4"),
+                "wav_sha256": video_qa.file_sha256(voice),
+            })
+            row = {"id": "S02", "spoken": "都好", "sec": 4, "job": "Hold still.", "generation_mode": {"mode": "beat"}}
+            write_json(film / "qa/REBEAT-PLAN.json", {"shots": [{"id": "S01"}, row]})
+            write_json(film / "qa/SIZE-LOCK.json", {})
+            with mock.patch.object(h3_submit, "product_refs", return_value=([], [])), mock.patch.object(
+                h3_submit, "shot_prompt", return_value="<Picture 1> <d>都好</d>"
+            ):
+                prompt, _, _, old = h3_submit._generation_inputs(film, row)
+                self.assertEqual(old["voice_ref"], str(voice))
+                self.assertIn("<Audio 1>", prompt)
+                self.assertEqual(h3_submit._validate_task_inputs(film, "S02", {**old, "duration_requested": 4}), {})
+                payload, new = h3_submit.build_payload(film, "S02", 4)
+                self.assertNotIn("referenceAudiosBase64", payload)
+                self.assertNotEqual(new["prompt_sha256"], old["prompt_sha256"])
+                self.assertEqual(h3_submit._validate_task_inputs(film, "S02", {**old, "duration_requested": 4}), {})

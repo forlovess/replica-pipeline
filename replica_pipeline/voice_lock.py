@@ -2,17 +2,25 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import math
+import struct
 import subprocess
+import tempfile
 import time
+import wave
+from decimal import Decimal
 from pathlib import Path
 
 try:
+    from . import asr_verify
     from .video_qa import scan_audio_glitches
-    from .script_lint import SHOT_RE, compile_shot_text, read_strict_json
+    from .script_lint import SHOT_RE, compile_shot_text, read_strict_json, speech_chars
 except ImportError:
+    import asr_verify
     from video_qa import scan_audio_glitches
-    from script_lint import SHOT_RE, compile_shot_text, read_strict_json
+    from script_lint import SHOT_RE, compile_shot_text, read_strict_json, speech_chars
 
 
 def _file_sha256(path: Path) -> str:
@@ -207,3 +215,181 @@ def extract_voice_from_shot(
 def ensure_voice_lock(film: Path, *, force: bool = False, role: str | None = None, shot: str | None = None) -> dict:
     film = Path(film)
     return extract_voice_from_shot(film, shot, force=force, role=role)
+
+
+_SPEECH_REFERENCE_VERSION = 1
+_SAMPLE_RATE = 16000
+
+
+def _accepted_word_times(film: Path, bootstrap: str, source_sha: str, trim: Decimal) -> list:
+    evidence = read_strict_json(film / "qa/H3-MEANING.json")["shots"][bootstrap]
+    task = read_strict_json(film / "tasks" / f"{bootstrap}.task.json")
+    asr_path = film / evidence["asr_path"]
+    asr = read_strict_json(asr_path)
+    if (task.get("acceptance") != "PASS" or evidence.get("verdict") != "PASS"
+            or task.get("sha256") != source_sha or evidence.get("video_sha256") != source_sha
+            or asr.get("video_sha256", source_sha) != source_sha
+            or task.get("acceptance_asr_sha256") != evidence["asr_sha256"]
+            or _file_sha256(asr_path) != evidence["asr_sha256"]):
+        return []
+
+    parts = asr.get("passages") or asr.get("segments") or []
+    words = ([word for part in parts for word in part.get("words") or part.get("word_segments") or []]
+             or asr.get("word_segments") or asr.get("words") or [])
+    timed = []
+    for word in words:
+        chars = speech_chars(word.get("word") or word.get("text") or "")
+        if not chars:
+            continue
+        start = word.get("start_seconds", word.get("start"))
+        end = word.get("end_seconds", word.get("end"))
+        if (type(start) not in (int, float) or type(end) not in (int, float)
+                or not 0 <= start < end < math.inf):
+            return []
+        start, end = ((Decimal(str(value)) - trim) * _SAMPLE_RATE for value in (start, end))
+        if timed and start < timed[-1][1]:
+            return []
+        timed.append((chars, start, end))
+
+    # PASS permits some transcription differences. A crop requires complete timing
+    # coverage of both the accepted line and the actual recognized text.
+    covered = "".join(chars for chars, _, _ in timed)
+    _, _, expected, _ = asr_verify._inputs(film, bootstrap)
+    if (not covered or covered != speech_chars(expected)
+            or covered != speech_chars(evidence["expected_spoken"])
+            or covered != speech_chars(evidence["recognized"])
+            or covered != speech_chars(asr_verify.transcript_text(asr))):
+        return []
+    return timed
+
+
+def _read_voice_pcm(data: bytes) -> bytes:
+    with wave.open(io.BytesIO(data), "rb") as source:
+        if (source.getnchannels(), source.getsampwidth(), source.getframerate()) != (1, 2, _SAMPLE_RATE):
+            raise ValueError("expected mono 16 kHz PCM16 voice bank")
+        count = source.getnframes()
+        pcm = source.readframes(count)
+        if len(pcm) != count * 2:
+            raise ValueError("truncated voice bank")
+        return pcm
+
+
+def _speech_window(words: list, target: set[str], pcm: bytes) -> tuple[int, int] | None:
+    samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+    # Use the same 50 ms RMS threshold as the existing audio activity check,
+    # restricted to ASR word spans so silence between words cannot qualify.
+    activity_floor = (32768 * 10 ** (-34 / 20)) ** 2
+    voiced = []
+    for _, start, end in words:
+        left, right = max(0, math.ceil(start)), min(len(samples), math.floor(end))
+        voiced.append(any(sum(value * value for value in chunk) > len(chunk) * activity_floor
+                          for offset in range(left, right, 800)
+                          if (chunk := samples[offset:min(right, offset + 800)])))
+
+    best = None
+    earliest_start = None
+    preceding_end = 0
+    for index, (_, start, word_end) in enumerate(words):
+        left = math.floor(start)
+        outside_end = preceding_end
+        preceding_end = max(preceding_end, word_end)
+        if earliest_start is not None and start > earliest_start:
+            break
+        if left < outside_end:
+            continue
+        end = start
+        has_voice = False
+        for last in range(index, len(words)):
+            chars, _, word_end = words[last]
+            end = max(end, word_end)
+            right = math.ceil(end)
+            if not target.isdisjoint(chars) or right > len(samples) or right - left > 4 * _SAMPLE_RATE:
+                break
+            has_voice |= voiced[last]
+            if (not has_voice or end - start < 2 * _SAMPLE_RATE
+                    or (index == 0 and last == len(words) - 1)
+                    or (last + 1 < len(words) and right > words[last + 1][1])):
+                continue
+            if best is None or right > best[1]:
+                best = left, right
+                earliest_start = start
+    return best
+
+
+def _crop_path(film: Path, source_sha: str, start: int, end: int) -> Path:
+    name = f"speech-v{_SPEECH_REFERENCE_VERSION}-{source_sha}-{start}-{end}.wav"
+    return voice_lock_dir(film) / name
+
+
+def _crop_wav(pcm: bytes, start: int, end: int) -> bytes:
+    if not (0 <= start < end <= len(pcm) // 2 and 2 * _SAMPLE_RATE <= end - start <= 4 * _SAMPLE_RATE):
+        raise ValueError("invalid speech reference sample range")
+    output = io.BytesIO()
+    with wave.open(output, "wb") as clip:
+        clip.setparams((1, 2, _SAMPLE_RATE, 0, "NONE", "not compressed"))
+        clip.writeframes(pcm[2 * start:2 * end])
+    return output.getvalue()
+
+
+def _speech_reference_binding(film: Path, role: str, bootstrap: str, wav_sha: str) -> dict:
+    return {"version": _SPEECH_REFERENCE_VERSION, "source_role": role, "source_shot": bootstrap,
+            "source_video_sha256": _file_sha256(film / "shots" / f"{bootstrap}.mp4"),
+            "source_wav_sha256": wav_sha, "sample_range": None}
+
+
+def crop_speech_reference(film: Path, role: str, bootstrap: str, wav: Path, spoken: str) -> tuple[Path | None, dict]:
+    """Select a disjoint, continuous sample from a verified role voice bank."""
+    data = wav.read_bytes()
+    binding = _speech_reference_binding(film, role, bootstrap, hashlib.sha256(data).hexdigest())
+    try:
+        meta = read_strict_json(voice_meta_path(film))
+        bank = meta["roles"][role] if meta.get("roles") else meta
+        if (bank["wav_sha256"] != binding["source_wav_sha256"]
+                or bank["source_sha256"] != binding["source_video_sha256"]):
+            return None, binding
+        trim_start = float(bank["trim_start_sec"])
+        if not 0 <= trim_start < math.inf:
+            return None, binding
+        trim = Decimal(f"{trim_start:.3f}") if trim_start > 0.05 else Decimal(0)
+        words = _accepted_word_times(film, bootstrap, binding["source_video_sha256"], trim)
+        pcm = _read_voice_pcm(data)
+        interval = _speech_window(words, set(speech_chars(compile_shot_text(spoken)["spoken"])), pcm)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, EOFError, wave.Error):
+        return None, binding
+    if interval is None:
+        return None, binding
+
+    start, end = interval
+    clip = _crop_wav(pcm, start, end)
+    if len(_read_voice_pcm(clip)) // 2 != end - start:
+        return None, binding
+    path = _crop_path(film, binding["source_wav_sha256"], start, end)
+    if not path.is_file() or path.read_bytes() != clip:
+        temporary = tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False)
+        pending = Path(temporary.name)
+        try:
+            with temporary:
+                temporary.write(clip)
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
+    return path, {**binding, "sample_range": [start, end]}
+
+
+def bound_speech_reference(film: Path, role: str, bootstrap: str, wav: Path, binding: dict) -> Path | None:
+    """Recover a recorded selection without re-reading ASR or choosing a new window."""
+    data = wav.read_bytes()
+    wav_sha = hashlib.sha256(data).hexdigest()
+    expected = _speech_reference_binding(film, role, bootstrap, wav_sha)
+    interval = binding.get("sample_range") if isinstance(binding, dict) else None
+    if binding != {**expected, "sample_range": interval}:
+        raise ValueError("speech reference source changed")
+    if interval is None:
+        return None
+    if not isinstance(interval, list) or len(interval) != 2 or any(type(value) is not int for value in interval):
+        raise ValueError("invalid speech reference sample range")
+    start, end = interval
+    path = _crop_path(film, wav_sha, start, end)
+    if path.read_bytes() != _crop_wav(_read_voice_pcm(data), start, end):
+        raise ValueError("speech reference crop changed")
+    return path

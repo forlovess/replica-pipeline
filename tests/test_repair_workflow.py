@@ -1278,7 +1278,7 @@ class RepairWorkflowTests(unittest.TestCase):
         self.assertNotEqual(base_hash, retry_hash)
         self.assertEqual([item["prompt_sha256"] for item in items], [base_hash] * 2 + [retry_hash] * 4)
 
-    def test_repeated_added_speech_gets_four_strict_retries_and_survives_recheck(self):
+    def test_repeated_added_speech_stops_before_prompt_retry_and_survives_recheck(self):
         self._assets().unlink()
         spoken = "看看包面。"
         self.row.update(
@@ -1318,32 +1318,133 @@ class RepairWorkflowTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         items = candidates.load_candidates(self.film)["shots"]["S01"]["items"]
         states = [json.loads((self.film / item["task"]).read_text()) for item in items]
-        self.assertEqual([state["generation_version"] for state in states], [8, 8, 9, 9, 15, 15, 15, 15])
-        self.assertEqual([body["seed"] for body in submissions[4:]], [83, 1083, 2083, 3083])
-        self.assertEqual(len({item["prompt_sha256"] for item in items}), 3)
-        for body in submissions[4:]:
-            self.assertEqual(script_lint.extract_dialogue_segments(body["prompt"]), [spoken])
-            self.assertIn("stop speaking", body["prompt"])
-            self.assertIn("Do not add any word or syllable", body["prompt"])
+        self.assertTrue(result["repeated_speech"])
+        self.assertEqual([state["generation_version"] for state in states], [8, 8])
+        self.assertEqual(len(submissions), 2)
         for attempt in result["attempts"]:
-            self.assertIn("asr_meaning", attempt["failure_categories"])
+            self.assertCountEqual(attempt["failure_categories"], ["asr_meaning", "beat_intent"])
             self.assertIn("added spoken words: 都", " ".join(attempt["issues"]))
+            self.assertEqual(attempt["speech_failure"]["errors"][0]["fragment"], "都")
         self.assertEqual(states[-1]["acceptance"], "FAIL")
+        expected = [{"id": "S01", "prior_line": spoken, "repeated_misread": [], "repeated_added_word": "都"}]
+        self.assertEqual(automation._pronunciation_feedback(self.film), expected)
 
-        digest = items[2]["prompt_sha256"]
-        for row, takes in ((self.row, [items[2], items[2]]),
-                           (self.row, [items[2], items[0]]), ({**self.row, "spoken": ""}, items[2:4])):
-            self.assertEqual(h3_submit._beat_retry_version(row, takes, digest, version=9), 9)
+        stage_state = {"closeness": "other", "locks": {}, "stages": {
+            stage: {"status": "fail" if stage == "5_h3" else "pass"} for stage in pipeline.STAGE_ORDER
+        }}
+        self.assertFalse(automation._prepare_silent_speech_repair(self.film, stage_state, 83))
+        own_state = {**stage_state, "closeness": "own"}
+        self.assertEqual(automation._prepare_vo_repair(self.film, own_state, 83), 83)
+        self.assertNotIn("vo_pronunciation_repair", own_state)
+        old_feedback = {"id": "S01", "prior_line": "翻开包看一下。", "repeated_misread": ["翻开"]}
+        provider = "codex:test"
+        raw = vlm_review.save_raw(self.film, "FILM", "a" * 64, "vo-adapt",
+                                  {"shots": [{"id": "S01", "spoken": spoken}]}, provider,
+                                  {"review_kind": "vo-adapt", "h3_pronunciation_feedback": [old_feedback]})
+        write_json(self.film / "qa/vo-density.json", {"raw": raw, "provider": provider, "review": {"verdict": "PASS"}})
+        recorded = {"feedback": [old_feedback]}
+        for item in (old_feedback, expected[0]):
+            self.assertTrue(automation._spent_whole_shot_pronunciation(self.film, item, recorded))
+        self.assertFalse(automation._spent_whole_shot_pronunciation(
+            self.film, {**expected[0], "prior_line": "这是另一句。"}, recorded))
+        already_revised = {**stage_state, "vo_pronunciation_repair": recorded}
+        self.assertEqual(automation._prepare_vo_repair(self.film, already_revised, 83), 83)
+        self.assertEqual(already_revised["vo_pronunciation_repair"], recorded)
 
+        self.assertEqual(automation._prepare_vo_repair(self.film, stage_state, 83), 83 + 9973)
+        self.assertEqual(stage_state["vo_pronunciation_repair"]["feedback"], expected)
+        self.assertEqual(stage_state["stages"]["5_h3"]["status"], "pending")
+
+        invoke.return_value = ({**response, "beat_intent_shown": True, "issues": []}, "codex:test")
         resumed = h3_submit.generate(self.film)
         self.assertFalse(resumed["ok"])
-        self.assertEqual(resumed["prompt_sha256"], result["prompt_sha256"])
-        self.assertEqual(len(submissions), 8)
-        invoke.return_value = ({**response, "beat_intent_shown": True, "issues": []}, "codex:test")
-        with self.assertRaises(h3_submit.AttemptFailed) as rejected:
-            h3_submit.accept_downloaded_shot(self.film, "S01")
-        self.assertEqual(rejected.exception.categories, ["asr_meaning"])
-        self.assertIn("added spoken words: 都", str(rejected.exception))
+        self.assertEqual(resumed["attempts"], result["attempts"])
+        self.assertEqual(len(submissions), 2)
+        second_video = self.film / result["attempts"][1]["candidate"]
+        second_video.write_bytes(b"changed archived video")
+        self.assertEqual(automation._pronunciation_feedback(self.film), [])
+
+    def test_approved_pronunciation_uses_whole_shot_i2v_and_reuses_acceptance(self):
+        self._check_approved_pronunciation_i2v(visual_pass=True)
+
+    def test_approved_pronunciation_i2v_still_requires_visual_acceptance(self):
+        self._check_approved_pronunciation_i2v(visual_pass=False)
+
+    def _check_approved_pronunciation_i2v(self, *, visual_pass):
+        self._assets().unlink()
+        spoken = "看看包面。"
+        self.row.update(
+            spoken=spoken, silent=False, closeness="other", adaptation_reason="",
+            job="Show the backpack on both shoulders.",
+            beat={"t0": 0, "t1": 4, "shot_size": "medium", "subject": "背包",
+                  "intent": "展示背包上身", "action_category": "上身展示",
+                  "presenter_visible": True, "product_visible": True},
+        )
+        self._mode("beat")
+        feedback = {"id": "S01", "prior_line": "展示包面。", "repeated_misread": ["展示"]}
+        repair = {"feedback": [feedback]}
+        raw = vlm_review.save_raw(
+            self.film, "FILM", "a" * 64, "vo-adapt", {"shots": [{"id": "S01", "spoken": spoken}]},
+            "codex:test", {"review_kind": "vo-adapt", "h3_pronunciation_feedback": [feedback]})
+        write_json(self.film / pipeline.PIPELINE_NAME, {"vo_pronunciation_repair": repair})
+        write_json(self.film / "qa/vo-density.json", {"raw": raw, "provider": "codex:test", "review": {"verdict": "PASS"}})
+        stack = self._mock_generation_media()
+        stack.enter_context(mock.patch.object(h3_submit, "voice_requirements",
+                                              return_value=("HOST", "S01", Path("bank.wav"))))
+        stack.enter_context(mock.patch.object(h3_submit, "has_audio_stream", return_value=True))
+        stack.enter_context(mock.patch.object(h3_submit, "scan_audio_glitches", return_value={"segments": [1]}))
+        bank = stack.enter_context(mock.patch.object(h3_submit, "ensure_voice_lock"))
+        revise = stack.enter_context(mock.patch.object(automation, "_prepare_vo_repair", autospec=True))
+        posts = []
+
+        def request(_key, path, method="GET", body=None, **_kwargs):
+            if method == "POST":
+                posts.append(body)
+                return json.dumps({"taskId": f"approved-{len(posts)}"}).encode()
+            if path.endswith("/file"):
+                return path.encode()
+            return b'{"status":"SUCCEEDED"}'
+
+        def transcribe(_film, _shot, video, asr, _language):
+            text = spoken if posts[-1]["mode"] == "i2v" else "都" + spoken
+            write_json(asr, {"text": text, "video_sha256": video_qa.file_sha256(video)})
+
+        def review(_images, _prompt, _schema, **_kwargs):
+            passes = visual_pass or posts[-1]["mode"] != "i2v"
+            issues = [] if passes else [shot_review.review_policy.issue(
+                "beat_intent", "One strap is off the shoulder.", "Wear both straps.", "blocking")]
+            return {**product_response(6), **dict.fromkeys(shot_review.BEAT_FLAGS, True),
+                    "opening_composition_match": True, "shot_size_delta": 0, "product_visible": [True] * 6,
+                    "beat_intent_shown": passes, "issues": issues}, "codex:test"
+
+        stack.enter_context(mock.patch.object(h3_submit, "req", side_effect=request))
+        stack.enter_context(mock.patch.object(asr_verify, "_transcribe", side_effect=transcribe))
+        stack.enter_context(mock.patch.object(shot_review, "invoke_vlm", side_effect=review))
+        result = h3_submit.generate(self.film)
+        self.assertEqual(result["ok"], visual_pass)
+        self.assertEqual([post["mode"] for post in posts], ["ref2v", "ref2v", "i2v"])
+        self.assertEqual(set(posts[-1]), {"mode", "prompt", "width", "height", "durationSeconds",
+                                          "seed", "firstFrameBase64"})
+        self.assertEqual(script_lint.extract_dialogue_segments(posts[-1]["prompt"]), [spoken])
+        self.assertEqual(json.loads(self.plan.read_text())["shots"][0]["spoken"], spoken)
+        resumed = h3_submit.generate(self.film, base_seed=654)
+        self.assertEqual(len(posts), 3)
+        revise.assert_not_called()
+        if visual_pass:
+            self.assertTrue(result["complete"])
+            self.assertEqual(resumed["skipped"], ["S01"])
+            self.assertEqual(pipeline.validate_h3(self.film), [])
+            bank.assert_called_once()
+            archived = candidates.archive_current_shot(self.film, "S01", clear_active=True)
+            promoted = h3_submit.generate(self.film, base_seed=999)
+            self.assertEqual(promoted["reused"], {"S01": archived["candidate_id"]})
+            self.assertTrue(promoted["complete"])
+            self.assertEqual(len(posts), 3)
+        else:
+            self.assertEqual(result["attempts"], resumed["attempts"])
+            self.assertEqual(result["attempts"][0]["failure_categories"], ["beat_intent"])
+            self.assertEqual(automation._pronunciation_feedback(self.film), [])
+            bank.assert_not_called()
 
     def test_tight_dialogue_escalates_to_brisk_prompt_after_two_changed_word_takes(self):
         self._assets()

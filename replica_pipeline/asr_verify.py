@@ -253,7 +253,8 @@ def contains_spoken_phrase(text: str, phrase: str, *, contextual: bool = False,
 
 
 def align_tokens(left: list[str], right: list[str], *,
-                 same: Callable[[str, str], bool] = _same_token) -> list[tuple[int, int]]:
+                 same: Callable[[str, str], bool] = _same_token,
+                 possibly_matched: set[int] | None = None) -> list[tuple[int, int]]:
     # Maximize matched tokens before preferring exact glyphs and exact pinyin.
     weight = (min(len(left), len(right)) + 1) * 3
 
@@ -267,6 +268,21 @@ def align_tokens(left: list[str], right: list[str], *,
             if same(left[i], right[j]):
                 best = max(best, scores[i + 1][j + 1] + match_score(left[i], right[j]))
             scores[i][j] = best
+    if possibly_matched is not None:
+        # Follow all optimal paths before trusting the location of a repeated fragment.
+        reachable = {(0, 0)}
+        for i in range(len(left)):
+            for j in range(len(right)):
+                if (i, j) not in reachable:
+                    continue
+                score = scores[i][j]
+                if score == scores[i + 1][j]:
+                    reachable.add((i + 1, j))
+                if score == scores[i][j + 1]:
+                    reachable.add((i, j + 1))
+                if same(left[i], right[j]) and score == scores[i + 1][j + 1] + match_score(left[i], right[j]):
+                    reachable.add((i + 1, j + 1))
+                    possibly_matched.add(i)
     matches = []
     i = j = 0
     while i < len(left) and j < len(right):
@@ -292,7 +308,7 @@ def _distance(expected: list, recognized: list, *, equals=str.__eq__) -> int:
 
 
 def compare_meaning(expected: str, recognized: str, *, min_coverage: float = 0.80, max_cer: float = 0.35,
-                    strict_additions: bool = False) -> dict:
+                    strict_additions: bool = False, speech_errors: list[dict] | None = None) -> dict:
     spoken, heard = expected, recognized
     if strict_additions:
         # 哪儿 is one syllable. ASR may write its same interrogative reading as 哪.
@@ -315,18 +331,31 @@ def compare_meaning(expected: str, recognized: str, *, min_coverage: float = 0.8
     if any(_is_critical(token) for token in unmatched):
         issues.append("number or negation changed")
     removed, inserted = set(), set()
+    possibly_matched = None
     start = other_start = 0
     for end, other_end in [*matches, (len(left), len(right))]:
         missing, extra = left[start:end], right[other_start:other_end]
         if missing and extra:
-            issues.append(f"changed words: {' '.join(missing)} → {' '.join(extra)}")
+            evidence = f"changed words: {' '.join(missing)} → {' '.join(extra)}"
+            issues.append(evidence)
+            if speech_errors is not None:
+                repeated = sum(left[i:i + len(missing)] == missing for i in range(len(left))) > 1
+                if repeated and possibly_matched is None:
+                    possibly_matched = set()
+                    align_tokens(left, right, same=_near_same_token, possibly_matched=possibly_matched)
+                if not repeated or possibly_matched.isdisjoint(range(start, end)):
+                    speech_errors.append({"kind": "replacement", "fragment": " ".join(missing),
+                                          "position": start, "evidence": evidence})
         elif missing:
             if len(missing) >= 2:
                 issues.append(f"omitted phrase: {' '.join(missing)}")
             removed.update(missing)
         else:
             if left and strict_additions and extra:
-                issues.append(f"added spoken words: {' '.join(extra)}")
+                evidence = f"added spoken words: {' '.join(extra)}"
+                issues.append(evidence)
+                if speech_errors is not None:
+                    speech_errors.append({"kind": "insertion", "fragment": " ".join(extra), "evidence": evidence})
             inserted.update(extra)
         start, other_start = end + 1, other_end + 1
     if any(_same_token(token, other) for token in removed for other in inserted):
@@ -480,11 +509,11 @@ def speech_activity(video: Path, video_sha: str) -> dict:
 
 def _meaning_comparison(expected: str, recognized: str, asr: Path, video: Path, video_sha: str,
                         *, language: str = "zh", min_coverage: float = .80, max_cer: float = .35,
-                        strict_additions: bool = False) -> dict:
+                        strict_additions: bool = False, speech_errors: list[dict] | None = None) -> dict:
     if expected:
         compared = meaning_transcript(read_strict_json(asr), recognized, expected=expected)
         result = compare_meaning(expected, compared, min_coverage=min_coverage, max_cer=max_cer,
-                                 strict_additions=strict_additions)
+                                 strict_additions=strict_additions, speech_errors=speech_errors)
         decision = review_policy.evaluate([], [review_policy.issue("asr_meaning", reason,
                                                                    "Say the planned line clearly.")
                                                 for reason in result["issues"]])
@@ -543,9 +572,10 @@ def verify_shot_meaning(film: Path, shot: str, *, asr_path=None, language="zh", 
     except OSError as exc:
         raise ASRToolError(f"{shot}: could not read ASR transcript {asr}: {exc}") from exc
     recognized = _read_transcript(asr, shot, video_sha=video_sha)
+    speech_errors = [] if strict_additions and candidate_video is None else None
     comparison = _meaning_comparison(expected, recognized, asr, video, video_sha,
                                      language=language, min_coverage=min_coverage, max_cer=max_cer,
-                                     strict_additions=strict_additions)
+                                     strict_additions=strict_additions, speech_errors=speech_errors)
     if (file_sha256(video), file_sha256(prompt)) != (video_sha, prompt_sha):
         raise ValueError(f"{shot}: video or prompt changed during ASR verification")
     if file_sha256(asr) != asr_sha:
@@ -557,6 +587,8 @@ def verify_shot_meaning(film: Path, shot: str, *, asr_path=None, language="zh", 
              **comparison}
     if candidate_video is None:
         write_meaning(film, shot, entry)
+    if speech_errors and entry["verdict"] != "PASS":
+        return {**entry, "speech_errors": speech_errors}
     return entry
 
 
