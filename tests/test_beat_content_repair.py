@@ -20,6 +20,7 @@ class BeatContentRepairTests(unittest.TestCase):
         self.failure = "S01: invalid opening job"
         self.replacement = "Show the bag already in view."
         write_json(self.film / "qa/source.json", {"path": str(self.source), "duration": 4})
+        write_json(self.film / "qa/PRODUCT-KIT.json", {"presenter": {"traits": {"outfit": "Plain linen shirt", "gender": "female", "apparent_age": "adult", "hair": "Brown curls"}, "place": "Daylit studio"}})
         write_json(self.film / "qa/SIZE-LOCK.json", {})
         write_json(self.film / "qa/cuts.json", {"cuts": []})
         self.write_plan()
@@ -29,7 +30,7 @@ class BeatContentRepairTests(unittest.TestCase):
         self.enterContext(patch.object(automation, "extract_review_frame", return_value=self.source))
         self.enterContext(patch.object(automation, "build_review_sheet", return_value=self.source))
         self.enterContext(patch.object(automation, "propose_adaptations"))
-        self.enterContext(patch.object(automation, "shot_prompt", side_effect=lambda film, row, *args: row["job"]))
+        self.enterContext(patch.object(automation, "shot_prompt", side_effect=lambda film, row, *args, **kwargs: row["job"]))
         self.enterContext(patch.object(automation, "lint_film_prompts", return_value={"ok": True}))
         write_json(self.film / "qa/source-regions.json", {
             "source_sha256": self.digest, "text_regions": [], "product_regions": [],
@@ -83,7 +84,7 @@ class BeatContentRepairTests(unittest.TestCase):
         self.model.reset_mock()
         with self.assertRaisesRegex(automation.StageFailure, self.failure):
             automation.beat_plan(self.film)
-        self.assertEqual(self.model.call_count, 2)
+        self.assertEqual(self.model.call_count, 1)
         self.assertEqual(len(recovery.load_ledger(self.film)["uses"]), 1)
 
     def test_own_content_failure_skips_repair(self):

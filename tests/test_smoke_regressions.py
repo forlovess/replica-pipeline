@@ -667,7 +667,7 @@ class SmokeRegressionTests(unittest.TestCase):
                 request.assert_not_called()
                 silent = sec < 1 and prefixes == "都都都都"
                 self.assertEqual(result["verdict"], "PASS" if silent else "FAIL", result)
-                self.assertEqual(h3.call_count, 2 if silent and not resumed else 1)
+                self.assertEqual(h3.call_count, 2 if silent != resumed else 1)
                 self.assertEqual(json.loads(plan_path.read_text())["shots"][1]["silent"], silent)
                 for archived in rejected:
                     self.assertEqual(json.loads((film / archived).read_text())["acceptance"], "FAIL")
@@ -806,7 +806,7 @@ class SmokeRegressionTests(unittest.TestCase):
                     self.assertEqual(original_validate(film, "3_beat_plan", state=saved["stages"]["3_beat_plan"]), [])
 
                 self.assertEqual(result["verdict"], "PASS" if problem is None else "FAIL", result)
-                self.assertEqual(h3.call_count, 3 - resumed if problem is None else 1)
+                self.assertEqual(h3.call_count, 3 - resumed if problem is None else 2)
                 self.assertNotIn("vo_pronunciation_repair", saved)
                 self.assertEqual(accepted_task.read_bytes(), original_task)
                 self.assertEqual(accepted_prompt.read_bytes(), original_prompt)
@@ -1162,12 +1162,12 @@ class SmokeRegressionTests(unittest.TestCase):
                 self.assertEqual(attempt["verdict"], "PASS")
                 self.assertEqual(attempt["minor_issues"], details)
 
-    def test_vo_retry_scope_uses_inclusive_ranges_and_only_falls_back_to_endpoints(self):
+    def test_vo_retry_scope_uses_range_endpoints(self):
         shot_ids = [f"S{i:02d}" for i in range(1, 41)]
         for separator in ("-", "–", "→", " 至 ", " 到 "):
             with self.subTest(separator=separator):
                 self.assertEqual(automation._vo_retry_shot_ids(f"S29{separator}S34", shot_ids),
-                                 set(shot_ids[28:34]))
+                                 {"S29", "S34"})
         for text, flags, editable in (
                 ("S16 和 S39", {"structure_match", "hook_kept", "cta_kept"}, ["S16", "S39"]),
                 ("整体有变化", {"structure_match", "hook_kept", "cta_kept"}, ["S01", "S40"]),
@@ -1329,7 +1329,7 @@ class SmokeRegressionTests(unittest.TestCase):
             ]})
 
             prompts = []
-            responses = iter((changed_role, fragment, corrected))
+            responses = iter((fragment, changed_role))
 
             def model(images, prompt, schema, *, kind, **kwargs):
                 if kind == "vo-review":
@@ -1353,9 +1353,9 @@ class SmokeRegressionTests(unittest.TestCase):
                 self.assertNotIn(detail["fix"], prompt)
 
             attempts = json.loads(run_path.read_text())["attempts"][3:]
-            self.assertEqual([record["status"] for record in attempts], ["fail", "fail", "pass"])
-            protected_failure, fragment_failure, accepted = attempts
-            self.assertEqual(protected_failure["reason"], "Keep each protected VO row exactly as supplied")
+            self.assertEqual([record["status"] for record in attempts], ["fail", "pass"])
+            fragment_failure, accepted = attempts
+            self.assertIn("locked_retry_response", json.loads((film / evidence["raw"]["path"]).read_text())["inputs"])
             self.assertIn("面", fragment_failure["reason"])
             self.assertEqual(json.loads((film / evidence["raw"]["path"]).read_text())["response"], corrected)
             raw_review = json.loads((film / accepted["review"]["raw"]["path"]).read_text())
@@ -1363,7 +1363,7 @@ class SmokeRegressionTests(unittest.TestCase):
             self.assertEqual(raw_review["inputs"]["locked_shot_ids"], ["S02", "S03"])
             self.assertEqual(review_policy.replay_review(raw_review)["verdict"], "PASS")
 
-    def test_vo_retry_keeps_unflagged_h3_rewrite_and_rejects_restored_prior_line(self):
+    def test_vo_retry_restores_locked_h3_rewrite_before_review(self):
         with TemporaryDirectory() as directory:
             film = Path(directory)
             source = film / "source.mp4"
@@ -1390,20 +1390,19 @@ class SmokeRegressionTests(unittest.TestCase):
 
             first_draft = draft(opener, close.replace("买", "看"))
             regressed = draft(prior_line.rstrip("。") + "！", close)
-            corrected = draft(opener, close)
             passed = dict(structure_match=True, cta_kept=True, rhythm_match=True, facts_supported=True,
                           hook_kept=True, own_changes_necessary=True, reason="", issues=[])
             failed = {**passed, "cta_kept": False, "issues": [
                 {"check": "structure", "severity": "blocking", "evidence": "S02 购买招呼被改成预告",
                  "fix": "恢复 S02 的购买招呼。"},
             ]}
-            responses = [(response, "codex:test") for response in (first_draft, failed, regressed, corrected, passed)]
+            responses = [(response, "codex:test") for response in (first_draft, failed, regressed, passed)]
             with patch.object(automation.beats, "film_plan_base", return_value={"shots": rows, "closeness": "other"}), \
                     patch.object(automation, "extract_review_frame", return_value=source), \
                     patch.object(automation, "invoke_vlm", side_effect=responses) as invoke:
                 automation.vo_adapt(film)
 
-            initial, _, retry, final_retry, _ = [call.args[1] for call in invoke.call_args_list]
+            initial, _, retry, _ = [call.args[1] for call in invoke.call_args_list]
             marker = "Fix these issues from the previous attempt: "
             feedback, _ = json.JSONDecoder().raw_decode(retry.split(marker, 1)[1])
             self.assertEqual(feedback["previous_draft"], first_draft["shots"])
@@ -1415,11 +1414,8 @@ class SmokeRegressionTests(unittest.TestCase):
             self.assertIn("Copy these shots field for field from previous_draft unless retry feedback reports an issue "
                           "for that shot", retry)
             self.assertNotIn(rewrite_instruction, retry)
-            self.assertIn("S01: revise the line that H3 repeatedly misread", final_retry)
-            self.assertIn(rewrite_instruction, final_retry)
-            feedback, _ = json.JSONDecoder().raw_decode(final_retry.split(marker, 1)[1])
-            self.assertEqual(feedback.get("editable_shot_ids"), ["S01"])
-            self.assertEqual(feedback.get("locked_shot_ids"), ["S02"])
+            rows = json.loads((film / automation.PLAN_NAME).read_text())["shots"]
+            self.assertEqual([row["spoken"] for row in rows], [opener, close])
 
     def test_livestream_vo_mapping_preserves_beats_and_declares_substitutions(self):
         with TemporaryDirectory() as directory:
@@ -1563,8 +1559,9 @@ class SmokeRegressionTests(unittest.TestCase):
                     automation._draw_still(film, row, "first", "The candidate backpack hangs below the natural waist",
                                            provider="codex")
             prompt = edit.call_args.args[1]
-            for rule in ("bag bottom above the waist", "near-square front", "short straps"):
-                self.assertIn(rule, prompt)
+            self.assertIn(size["worn_rule"], prompt)
+            self.assertIn(size["phrase"], prompt)
+            self.assertNotRegex(prompt, r"bag bottom above the waist|near-square front|short straps")
             self.assertEqual(automation.STILL_ATTEMPTS, 5)
 
     def test_apparel_still_uses_product_fit_without_backpack_instructions(self):
@@ -1574,7 +1571,8 @@ class SmokeRegressionTests(unittest.TestCase):
             row.update(closeness="other", beat={"t0": 0, "shot_size": "medium", "subject": "Jacket",
                        "intent": "Show the fit", "action_category": "上身展示", "product_visible": True,
                        "presenter_visible": True}, job="Show the jacket on the presenter.", adaptation_reason="")
-            size = {"worn_rule": "Wear the jacket at its natural length."}
+            size = {"worn_rule": "Wear the jacket at its natural length.",
+                    "user_spec_text": "Keep the cuffs in view."}
             write_json(film / "qa/BRIEF-RULES.json", {"product_name": "Jacket"})
             with patch.object(automation, "_gather_still_refs", return_value=([], size)), \
                     patch.object(automation, "edit_image", side_effect=RuntimeError("tool stopped")) as edit:
@@ -1582,8 +1580,9 @@ class SmokeRegressionTests(unittest.TestCase):
                     automation._draw_still(film, row, "first", "", provider="codex")
             prompt = edit.call_args.args[1]
             self.assertIn(size["worn_rule"], prompt)
+            self.assertIn(size["user_spec_text"], prompt)
             self.assertIn("keep the target product's true physical scale", prompt)
-            self.assertIn("Wear or position the target product cleanly", prompt)
+            self.assertIn("Wear the product in the specified fit", prompt)
             self.assertNotRegex(prompt, r"backpack|straps|bag bottom|near-square front")
 
     def test_legacy_presenter_receipt_is_preserved_and_wardrobe_is_rescoped(self):

@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import time
 import re
 import shutil
 import subprocess
@@ -83,7 +84,9 @@ except ImportError:
 REPORT_NAME = "qa/AUTORUN.json"
 STILL_RUN = "qa/MAKE-STILLS.json"
 STILL_ATTEMPTS = 5
+STILL_HARD_CAP = STILL_ATTEMPTS + 1
 STILL_TOOL_RETRIES = 2
+VIDEO_HARD_CAP = 5
 VO_ATTEMPTS = 3
 VO_RUN = "qa/VO-ATTEMPTS.json"
 CARD_KINDS = {"platform_endcard", "title_card"}
@@ -204,6 +207,310 @@ class ClauseMappingFailure(StageFailure):
     """A clause mapping that cannot be parsed or matched to its text."""
 
 
+SPEECH_CATEGORIES = {"asr_meaning", "audio"}
+STILL_ACTION_CATEGORIES = {
+    "framing", "gross_framing", "hook_composition", "shot_size", "action_match", "beat_action", "beat_intent",
+}
+INFRA_CATEGORIES = {
+    "tool_error", "gate_error", "infra_poll_timeout", "submit_missing_task_id", "missing_presenter",
+    "source_cut", "source_cut_drift", "no_eligible_cut", "asr_timing",
+}
+VISUAL_CATEGORIES = {
+    "identity", "person", "framing", "gross_framing", "size_out_of_tolerance", "worn_rule", "carry_pose",
+    "captions", "product_not_visible", "shot_size", "hook_composition", "action_match", "still_geometry",
+    "beat_action", "beat_intent",
+}
+
+
+def blank_shot_state() -> dict:
+    return {
+        "status": "running",
+        "stage": "",
+        "still_attempts": 0,
+        "still_rollback_used": False,
+        "video_attempts": 0,
+        "video_rollback_used": False,
+        "used_rollbacks": [],
+        "last_failure_category": "",
+        "stop_reason": "",
+    }
+
+
+def ensure_shot_state(report: dict, shot_id: str) -> dict:
+    shots = report.setdefault("shots", {})
+    current = shots.get(shot_id)
+    if not isinstance(current, dict):
+        current = blank_shot_state()
+        shots[shot_id] = current
+    else:
+        for key, value in blank_shot_state().items():
+            current.setdefault(key, value)
+        if not isinstance(current.get("used_rollbacks"), list):
+            current["used_rollbacks"] = []
+    return current
+
+
+def classify_shot_failure(categories: list[str] | tuple[str, ...] | None, exhaustion: dict | None = None) -> str:
+    """Map a raw failure onto one routing-table category. Mixed failures stay in their primary class."""
+    bag = set(categories or ())
+    exhaustion = exhaustion or {}
+    if exhaustion.get("speech_i2v") or exhaustion.get("repeated_speech"):
+        return "speech_asr"
+    if "prompt_lint" in bag:
+        return "prompt_lint"
+    infra_only = bag and bag <= INFRA_CATEGORIES
+    if infra_only or exhaustion.get("shot_stopped") and not bag - INFRA_CATEGORIES - {"prompt_lint"}:
+        if "prompt_lint" in bag:
+            return "prompt_lint"
+        return "infra"
+    if "subclip_visual" in bag or exhaustion.get("subclip_chain") and not bag & SPEECH_CATEGORIES:
+        return "subclip_visual"
+    if bag & SPEECH_CATEGORIES and not bag & (VISUAL_CATEGORIES - {"beat_action", "beat_intent"}):
+        return "speech_asr"
+    if bag & {"duration", "beat_duration"} and not bag & (VISUAL_CATEGORIES - {"beat_duration"}):
+        return "duration"
+    if bag & {"beat_action", "beat_intent"} and not bag & (VISUAL_CATEGORIES - STILL_ACTION_CATEGORIES):
+        return "placement"
+    if "still_geometry" in bag:
+        return "still_geometry"
+    if bag & VISUAL_CATEGORIES or bag & set(h3_submit.VISUAL_RETRY_CATEGORIES):
+        return "visual"
+    if exhaustion.get("shot_stopped"):
+        return "infra"
+    return "infra"
+
+
+def route_shot_failure(shot_state: dict | None, failure_category: str, *, closeness: str = "other",
+                       allow_action_swap: bool = False, stage: str = "h3_video",
+                       categories: list[str] | tuple[str, ...] | None = None) -> dict:
+    """Choose the one legal next step for a shot. Rollback types already recorded cannot run again."""
+    state = dict(shot_state or blank_shot_state())
+    used = set(state.get("used_rollbacks") or [])
+    decision = {
+        "action": "stop",
+        "rollback": None,
+        "consume_content_attempt": False,
+        "failure_category": failure_category,
+        "reason": "",
+        "allow_action_swap": bool(allow_action_swap),
+    }
+    if allow_action_swap and failure_category == "visible_outcome":
+        if "visible_outcome" not in used:
+            decision.update(action="rollback", rollback="visible_outcome",
+                            reason="explicit action swap for this shot")
+        else:
+            decision["reason"] = "action swap already used"
+        return decision
+    if failure_category in {"infra", "still_geometry"}:
+        decision["reason"] = "infrastructure, geometry, or tool failure stops this shot without a content rollback"
+        return decision
+    if failure_category == "speech_asr":
+        if closeness != "other":
+            decision["reason"] = "own-closeness speech ladder does not change words"
+            return decision
+        if "vo_words" in used or state.get("video_rollback_used"):
+            decision["reason"] = "speech rollback already used"
+            return decision
+        if int(state.get("video_attempts") or 0) > VIDEO_HARD_CAP:
+            decision["reason"] = "video hard cap reached"
+            return decision
+        decision.update(action="rollback", rollback="vo_words",
+                        reason="change only this shot's words and verify once")
+        return decision
+    if failure_category == "visual":
+        if stage == "still":
+            bag = set(categories or ())
+            if not bag & STILL_ACTION_CATEGORIES or bag & {"still_geometry", "identity", "person", "worn_rule",
+                                                           "carry_pose", "tool_error"}:
+                decision["reason"] = "still failure is not an action or composition rollback"
+                return decision
+            if "still_action" in used or state.get("still_rollback_used"):
+                decision["reason"] = "still action rollback already used"
+                return decision
+            if int(state.get("still_attempts") or 0) > STILL_HARD_CAP:
+                decision["reason"] = "still hard cap reached"
+                return decision
+            decision.update(action="rollback", rollback="still_action",
+                            reason="change this shot's action or composition once and redraw once")
+            return decision
+        if "still_redraw" in used or state.get("video_rollback_used"):
+            decision["reason"] = "visual rollback already used"
+            return decision
+        decision.update(action="rollback", rollback="still_redraw",
+                        reason="redraw or restore this shot's still and verify once")
+        return decision
+    if failure_category == "subclip_visual":
+        if "parent_or_still" in used:
+            decision["reason"] = "subclip rollback already used"
+            return decision
+        decision.update(action="rollback", rollback="parent_or_still",
+                        reason="repair the parent shot or redraw its still once")
+        return decision
+    if failure_category == "prompt_lint":
+        if "rewrite_beat_action" in used:
+            decision["reason"] = "prompt rollback already used"
+            return decision
+        decision.update(action="rollback", rollback="rewrite_beat_action",
+                        reason="rewrite this shot's beat action once; do not submit an illegal prompt")
+        return decision
+    if failure_category == "placement":
+        if "placement" in used:
+            decision["reason"] = "placement repair already used"
+            return decision
+        decision.update(action="retry", rollback="placement", consume_content_attempt=True,
+                        reason="one placement repair, then stop")
+        return decision
+    if failure_category == "duration":
+        decision.update(action="retry", consume_content_attempt=False,
+                        reason="duration check only; do not trim a voiced tail")
+        return decision
+    if failure_category == "assemble_align":
+        decision.update(action="retry", consume_content_attempt=False,
+                        reason="one forced alignment; do not regenerate video")
+        return decision
+    decision["reason"] = "no legal next step for this failure"
+    return decision
+
+
+def _shot_id_from_failure(exc: StageFailure, exhaustion: dict | None = None) -> str | None:
+    shot = (exhaustion or {}).get("shot") or (exc.evidence or {}).get("shot")
+    if isinstance(shot, str) and SHOT_RE.fullmatch(shot):
+        return shot
+    match = SHOT_RE.search(str(exc))
+    return match.group(0) if match else None
+
+
+def _plan_shot_ids(film: Path) -> list[str]:
+    path = film / PLAN_NAME
+    if not path.is_file():
+        return []
+    try:
+        rows = read_strict_json(path).get("shots") or []
+    except ERRORS:
+        return []
+    return [row["id"] for row in rows if isinstance(row, dict) and isinstance(row.get("id"), str)]
+
+
+def _shot_accepted(film: Path, shot_id: str) -> bool:
+    task = film / "tasks" / f"{shot_id}.task.json"
+    if not task.is_file():
+        return False
+    try:
+        return read_strict_json(task).get("acceptance") == "PASS"
+    except ERRORS:
+        return False
+
+
+def open_shot_ids(film: Path, report: dict) -> list[str]:
+    shots = report.get("shots") or {}
+    open_ids = []
+    for shot_id in _plan_shot_ids(film):
+        status = (shots.get(shot_id) or {}).get("status")
+        if status in {"failed", "passed"} or _shot_accepted(film, shot_id):
+            continue
+        open_ids.append(shot_id)
+    return open_ids
+
+
+def failed_shot_ids(report: dict) -> list[str]:
+    return [shot_id for shot_id, record in (report.get("shots") or {}).items()
+            if isinstance(record, dict) and record.get("status") == "failed"]
+
+
+def mark_shot_failed(report: dict, shot_id: str, category: str, reason: str, stage: str) -> None:
+    record = ensure_shot_state(report, shot_id)
+    record.update(status="failed", stage=stage, last_failure_category=category, stop_reason=reason)
+
+
+def note_shot_rollback(report: dict, shot_id: str, rollback: str, *, video: bool = False, still: bool = False) -> None:
+    record = ensure_shot_state(report, shot_id)
+    if rollback not in record["used_rollbacks"]:
+        record["used_rollbacks"].append(rollback)
+    if video:
+        record["video_rollback_used"] = True
+    if still:
+        record["still_rollback_used"] = True
+    record["status"] = "running"
+
+
+def _presenter_ready(payload: object) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    traits = payload.get("traits")
+    place = payload.get("place")
+    if not isinstance(traits, dict) or not isinstance(place, str) or not place.strip():
+        return False
+    return all(isinstance(traits.get(key), str) and traits[key].strip() for key in REQUIRED_TRAITS)
+
+
+def _script_replication(film: Path, product_kit: Path | None) -> bool:
+    if product_kit is not None or (film / KIT_RECEIPT).is_file() or (film / beats.SHEET).is_file():
+        return True
+    source = film / "qa/source.json"
+    if not source.is_file():
+        return False
+    try:
+        return read_strict_json(source).get("beat_sheet_required") is True
+    except ERRORS:
+        return False
+
+
+def preflight_check(film: Path, *, product_kit: Path | None = None, kit: dict | None = None,
+                    script: bool | None = None) -> None:
+    """Fail before stage 1 when tools or, for a script film, the presenter lock are missing."""
+    missing = [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
+    if missing:
+        detail = "missing " + ", ".join(missing)
+        raise StageFailure(f"Required tool unavailable: {', '.join(missing)}", "tool_error",
+                           evidence={"stage": "preflight", "stop_reason": detail})
+    if script is None:
+        script = _script_replication(film, product_kit)
+    if not script:
+        return
+    person_path = film / "qa/PERSON-LOCK.json"
+    person = None
+    if person_path.is_file():
+        try:
+            person = read_strict_json(person_path)
+        except ERRORS:
+            person = None
+    if _presenter_ready(person):
+        return
+    presenter = (kit or {}).get("presenter") if isinstance(kit, dict) else None
+    if not _presenter_ready(presenter) and product_kit is not None:
+        try:
+            presenter = load_product_kit(product_kit).get("presenter")
+        except ERRORS:
+            presenter = None
+    if _presenter_ready(presenter):
+        return
+    raise StageFailure(
+        "Script film is missing presenter traits and place in the product kit and qa/PERSON-LOCK.json",
+        "missing_presenter",
+        evidence={"stage": "preflight", "stop_reason": "missing presenter traits and place"},
+    )
+
+
+def _card_between(left: dict, right: dict, barriers: list[dict]) -> bool:
+    for card in barriers:
+        try:
+            start, end = card["t0"], card["t1"]
+        except (KeyError, TypeError):
+            continue
+        if end <= left["t1"] or start >= right["t0"]:
+            continue
+        if start < right["t0"] and end > left["t1"]:
+            return True
+    return False
+
+
+def _merge_pair(left: dict, right: dict, neighbor: dict, *, keep_words: bool) -> dict:
+    merged = {**neighbor, "t0": left["t0"], "t1": right["t1"]}
+    if keep_words:
+        merged["source_line"] = left.get("source_line", "") + right.get("source_line", "")
+    return merged
+
+
 @contextmanager
 def run_lock(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -280,13 +587,35 @@ def describe_source(film: Path, provider: str) -> dict:
     return evidence
 
 
-def cut_plan(segments: list[dict]) -> dict:
-    shots, omitted = [], []
-    for segment in segments:
-        start, end, kind = segment["t0"], segment["t1"], segment["kind"]
-        if kind in CARD_KINDS:
-            omitted.append(segment)
+def merge_short_intervals(rows: list[dict], minimum: float, *, keep_words: bool = False,
+                          barriers: list[dict] | None = None) -> list[dict]:
+    """Merge adjacent short content. A removed title or platform card blocks the merge and keeps its duration out."""
+    barriers = list(barriers or [])
+    rows = list(rows)
+    index = 0
+    while index < len(rows) and len(rows) > 1:
+        row = rows[index]
+        if round(row["t1"] - row["t0"], 9) >= minimum:
+            index += 1
             continue
+        if index + 1 < len(rows) and not _card_between(row, rows[index + 1], barriers):
+            rows[index:index + 2] = [_merge_pair(row, rows[index + 1], rows[index + 1], keep_words=keep_words)]
+            continue
+        if index > 0 and not _card_between(rows[index - 1], row, barriers):
+            rows[index - 1:index + 1] = [_merge_pair(rows[index - 1], row, rows[index - 1], keep_words=keep_words)]
+            index -= 1
+            continue
+        index += 1
+    return rows
+
+
+def cut_plan(segments: list[dict]) -> dict:
+    shots = []
+    omitted = [segment for segment in segments if segment["kind"] in CARD_KINDS]
+    content = merge_short_intervals(
+        [segment for segment in segments if segment["kind"] not in CARD_KINDS], MIN_SHOT_SEC, barriers=omitted)
+    for segment in content:
+        start, end, kind = segment["t0"], segment["t1"], segment["kind"]
         length = round(end - start, 9)
         if length < MIN_SHOT_SEC:
             raise StageFailure(f"Source cut {start:g}–{end:g}s is shorter than {MIN_SHOT_SEC}s; cannot preserve it in H3",
@@ -303,26 +632,63 @@ def cut_plan(segments: list[dict]) -> dict:
     return {"source_basis": "source cuts", "omitted": omitted, "shots": shots}
 
 
-def source_lines(asr: dict, rows: list[dict]) -> list[str]:
+def source_lines(asr: dict, rows: list[dict], *, legacy_midpoint: bool = False,
+                 split_groups: list[tuple[float, float, set[int]]] | None = None,
+                 keep_existing: set[int] | None = None, legacy_overlap: bool = False) -> list[str]:
     recognized = transcript_text(asr)
     if not speech_chars(recognized):
         return [""] * len(rows)
+    def timed_words(words):
+        return [word for word in words or []
+                if type(word.get("start", word.get("start_seconds"))) in (int, float)
+                and type(word.get("end", word.get("end_seconds"))) in (int, float)]
+
     units = []
-    for part in asr.get("passages") or asr.get("segments") or [{"words": asr.get("word_segments") or asr.get("words")}]:
-        words = part.get("words") or []
-        timed = [w for w in words if type(w.get("start", w.get("start_seconds"))) in (int, float) and type(w.get("end", w.get("end_seconds"))) in (int, float)]
-        units.extend(timed if timed else [part])
+    parts = asr.get("passages") or asr.get("segments") or []
+    global_words = timed_words(asr.get("word_segments") or asr.get("words"))
+    if not parts or (not legacy_midpoint and global_words
+                     and not any(part.get("words") or part.get("word_segments") for part in parts)):
+        parts = [{"words": global_words}]
+    for part in parts:
+        words = part.get("words") or (part.get("word_segments") if not legacy_midpoint else None) or []
+        units.extend(timed_words(words) or [part])
     lines = [[] for _ in rows]
+    span_start = min((row["t0"] for row in rows), default=0)
+    span_end = max((row["t1"] for row in rows), default=0)
     for unit in units:
         start = unit.get("start", unit.get("start_seconds"))
         end = unit.get("end", unit.get("end_seconds"))
         line = unit.get("text") or unit.get("word") or ""
         if type(start) not in (int, float) or type(end) not in (int, float) or not 0 <= start <= end < math.inf:
             raise StageFailure("Source ASR lacks usable timestamps for cut-aligned VO", "asr_timing")
-        for row, words in zip(rows, lines):
-            if row["t0"] <= (start + end) / 2 < row["t1"]:
-                words.append(line)
-                break
+        if legacy_midpoint:
+            for row, words in zip(rows, lines):
+                if row["t0"] <= (start + end) / 2 < row["t1"]:
+                    words.append(line)
+                    break
+            continue
+        choices = range(len(rows))
+        if split_groups is not None:
+            choices = sorted({i for left, right, indices in split_groups
+                              if min(end, right) > max(start, left) for i in indices})
+        if not choices:
+            continue
+
+        def overlap(index):
+            return max(0, min(end, rows[index]["t1"]) - max(start, rows[index]["t0"]))
+
+        index = max(choices, key=lambda i: (
+            overlap(i),
+            -max(0, rows[i]["t0"] - end, start - rows[i]["t1"]),
+            (rows[i]["t0"] <= (start + end) / 2 < rows[i]["t1"]) if legacy_overlap else -rows[i]["t0"],
+        ))
+        if not legacy_overlap and not overlap(index):
+            point_in_shot = start == end and any(row["t0"] <= start <= row["t1"] for row in rows)
+            if point_in_shot or not (span_start < end and start < span_end):
+                continue
+        if not keep_existing or index not in keep_existing or (
+                speech_chars(line) and speech_chars(line) not in speech_chars(rows[index]["source_line"])):
+            lines[index].append(line)
     return ["".join(words).strip() for words in lines]
 
 
@@ -546,10 +912,6 @@ def _repeated_added_word(film: Path, row: dict, attempts: list[dict], seed: int 
     ):
         return None
     version = h3_submit.BEAT_EXACT_DIALOGUE_VERSION
-    try:
-        _, _, _, inputs = h3_submit._generation_inputs(film, row, beat_version=version, provider=None)
-    except (OSError, ValueError, KeyError):
-        return None
     exhausted = False
     words, tasks = set(), set()
     for attempt in attempts:
@@ -561,6 +923,12 @@ def _repeated_added_word(film: Path, row: dict, attempts: list[dict], seed: int 
         try:
             task = read_strict_json(film / candidate.with_name(f"{sid}.task.json"))
         except (OSError, ValueError):
+            continue
+        try:
+            inputs = h3_submit._generation_inputs(
+                film, row, beat_version=version, provider=None,
+                generic_carry=h3_submit._saved_generic_carry(task))[3]
+        except (OSError, ValueError, KeyError):
             continue
         task_id = attempt.get("task_id")
         generation = task.get("generation") or {}
@@ -680,9 +1048,12 @@ def _exhausted_added_speech(film: Path, row: dict, attempts: list[dict], seed: i
         version = task.get("generation_version")
         if version not in h3_submit.BEAT_PROMPT_VERSIONS:
             continue
-        if version not in inputs:
-            inputs[version] = h3_submit._generation_inputs(film, row, beat_version=version, provider=None)[3]
-        meta = inputs[version]
+        generic_carry = h3_submit._saved_generic_carry(task)
+        key = (version, generic_carry)
+        if key not in inputs:
+            inputs[key] = h3_submit._generation_inputs(
+                film, row, beat_version=version, provider=None, generic_carry=generic_carry)[3]
+        meta = inputs[key]
         if any(task.get(key) != meta[key] for key in ("prompt_sha256", "h3_size")):
             continue
         asr = film / candidate.with_name("asr.json")
@@ -760,11 +1131,14 @@ def _exhausted_subsecond_asr(film: Path, row: dict, attempts: list[dict], seed: 
         version = task.get("generation_version")
         if version not in h3_submit.BEAT_PROMPT_VERSIONS:
             return []
-        if version not in checked_versions:
-            meta = h3_submit._generation_inputs(film, row, beat_version=version, provider=None)[3]
+        generic_carry = h3_submit._saved_generic_carry(task)
+        key = (version, generic_carry)
+        if key not in checked_versions:
+            meta = h3_submit._generation_inputs(
+                film, row, beat_version=version, provider=None, generic_carry=generic_carry)[3]
             if meta["prompt_sha256"] != prompt_sha or meta["h3_size"] != size:
                 return []
-            checked_versions.add(version)
+            checked_versions.add(key)
         asr = film / candidate.with_name("asr.json")
         transcript = read_strict_json(asr)
         if (transcript.get("video_sha256", digest) != digest
@@ -845,7 +1219,7 @@ def _prepare_silent_speech_repair(film: Path, state: dict, seed: int) -> bool:
         pipeline.refresh_locks(updated)
         try:
             write_json(path, plan)
-            prompt.write_text(shot_prompt(film, row, "beat", min(4, 1 + len(clean))) + "\n")
+            prompt.write_text(shot_prompt(film, row, "beat", min(4, 1 + len(clean)), generic_carry=True) + "\n")
             issues = pipeline._validate_stage(film, stage, record=True, state=updated["stages"][stage])
             if issues:
                 raise StageFailure("; ".join(issues), "beat_plan")
@@ -1111,9 +1485,8 @@ def script_vo_instructions(value: str) -> str:
     return (language + "Follow the beat's VO intent and CTA type. Keep spoken product-handling claims consistent "
             "with action_category, subject, opening_composition and copy_visual_sync. Match the timing of each claim "
             "to the visual action. Make wearing or use claims only when the beat shows the product being worn or used. "
-            "For example, 背上了 or 背在肩上 fits a backpack being worn. For actions like hand-held display (手持 or 提包) "
-            "or opening a closure (开包 for a bag), describe the visible handling or use a neutral cue. Prefer short "
-            "spoken Chinese sentences. "
+            "Describe worn actions as worn and hand-held actions as hand-held. Use a neutral cue when needed. "
+            "Prefer short spoken Chinese sentences. "
             "Avoid slogans, exaggerated claims, unsupported urgency, and formal/ad-like filler. "
             "Use only the verified target facts. If the source opening's hook_type relies on a banned, unverified, "
             "or inapplicable claim, replace it with a contrast, curiosity cue, or question grounded in the brief. "
@@ -1133,8 +1506,8 @@ SCRIPT_VO_REVIEW = (
     "Set hook_kept=false if the remake drops the hook function, uses a flat or passive intro in its place, "
     "or uses self-contradictory phrasing in the hook. "
     "Check whether spoken contradicts product handling in action_category and copy_visual_sync, such as claiming "
-    "the product is being worn or used during a hand-held display. For example, a backpack on the shoulders "
-    "should not be described as held in the hands. "
+    "a worn action is hand-held or a hand-held action is worn. Allow wearing or use claims only when the beat "
+    "shows the claimed handling. "
     "Report contradictions under structure and set structure_match=false. "
     "During 2_vo_adapt, beat metadata in source and remake still describes the source product and wardrobe. "
     "3_beat_plan adapts those visual details to the target product. "
@@ -1211,11 +1584,7 @@ def _vo_retry_shot_ids(text: str, shot_ids: list[str]) -> set[str]:
     found = set()
     retry_reference_re = r"(?<![A-Za-z0-9_])(S[0-9]+)(?:\s*[-–→至到]\s*(S[0-9]+))?"
     for start, end in re.findall(retry_reference_re, text):
-        if end:
-            low, high = sorted((int(start[1:]), int(end[1:])))
-            found.update(sid for sid in shot_ids if low <= int(sid[1:]) <= high)
-        elif start in shot_ids:
-            found.add(start)
+        found.update(sid for sid in (start, end) if sid in shot_ids)
     return found
 
 
@@ -1236,7 +1605,9 @@ def _vo_retry_scope(feedback: dict, shot_ids: list[str], failed_flags: set[str])
 
 
 def _vo_retry_feedback(record: dict, response: dict | None, rows: list[dict], pronunciation: list[dict],
-                       reviewed: dict | None, *, script: bool) -> tuple[dict, list[dict], list[dict]]:
+                       reviewed: dict | None, *, script: bool, rules: dict | None = None,
+                       source_text: list[str] | None = None, protected: set[str] | None = None,
+                       source_chars: int | None = None) -> tuple[dict, list[dict], list[dict]]:
     blocking = record.get("blocking_issues", [])
     reason = record.get("reason")
     feedback = {"blocking_issues": blocking,
@@ -1269,8 +1640,42 @@ def _vo_retry_feedback(record: dict, response: dict | None, rows: list[dict], pr
     global_gate = "review" not in record and re.search(
         r"vo[-_]density|source_chars|remake/source|required_product_name|(?:row|shot) count|whole[- ]script",
         reason or "", re.IGNORECASE)
+    shot_ids = [row["id"] for row in rows]
     if not global_gate:
-        _vo_retry_scope(feedback, [row["id"] for row in rows], failed_flags)
+        _vo_retry_scope(feedback, shot_ids, failed_flags)
+    if not _vo_shots_match(feedback.get("previous_draft"), shot_ids):
+        return feedback, pending, repaired
+    if source_text is None:
+        source_text = [row.get("beat", {}).get("source_line", row.get("asr", "")) for row in rows]
+    evidence = "\n".join([reason or "", *(issue["evidence"] for issue in blocking)])
+    editable = set(feedback.get("editable_shot_ids", []))
+    excluded = (protected or set()) | {item["id"] for item in repaired}
+    if re.search(r"vo[-_]density|remake/source", evidence, re.I):
+        lengths = {sid: len(speech_chars(line)) for sid, line in zip(shot_ids, source_text)}
+        editable = {sid for sid, size in lengths.items()
+                    if not .8 * size <= len(previous_spoken.get(sid, "")) <= size}
+        if not editable:
+            total = sum(lengths.values()) if source_chars is None else source_chars
+            deficit = math.ceil(.8 * total) - sum(map(len, previous_spoken.values()))
+            for sid in sorted((sid for sid in shot_ids if sid not in excluded), key=lengths.get, reverse=True):
+                if deficit <= 0 and editable:
+                    break
+                editable.add(sid)
+                deficit -= max(1, lengths[sid] - len(previous_spoken.get(sid, "")))
+    elif ("required_product_name" in evidence or any(issue["check"] == "required_product_name" for issue in blocking)
+          ) and not _vo_retry_shot_ids(evidence, shot_ids):
+        rules = rules or {}
+        required = rules.get("required_product_name")
+        if not isinstance(required, str):
+            required = rules.get("product_name")
+        editable = {row["id"] for row, line in zip(rows, source_text) if required and (
+            contains_spoken_phrase(line, required)
+            or contains_spoken_phrase(json.dumps(row.get("beat", {}), ensure_ascii=False), required))}
+        editable = editable or {shot_ids[0], shot_ids[-1]}
+    if editable or "editable_shot_ids" in feedback:
+        editable -= excluded
+        feedback.update(editable_shot_ids=[sid for sid in shot_ids if sid in editable],
+                        locked_shot_ids=[sid for sid in shot_ids if sid not in editable])
     return feedback, pending, repaired
 
 
@@ -1342,7 +1747,8 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
         reviewed = _vo_saved_evidence(film, previous_record.get("review", {})).get("response")
         feedback_data, pending_pronunciation, repaired_pronunciation = _vo_retry_feedback(
             previous_record, previous_response, rows, pronunciation,
-            reviewed if isinstance(reviewed, dict) else None, script=script)
+            reviewed if isinstance(reviewed, dict) else None, script=script, rules=rules,
+            source_text=inputs, protected=protected_ids, source_chars=source_chars)
     with tempfile.TemporaryDirectory(prefix="replica-vo-") as directory:
         opener = extract_review_frame(source, rows[0]["t0"], Path(directory) / "opening.jpg")
 
@@ -1424,6 +1830,23 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                     VO_SCHEMA, provider, binding,
                 )
                 record["adaptation"] = evidence
+                retry_locked = set(feedback_data.get("locked_shot_ids", ()))
+                if retry_locked:
+                    draft = {item["id"]: item for item in feedback_data["previous_draft"]}
+                    draft.update({item["id"]: item for item in protected})
+                    proposed = response.get("shots")
+                    if not isinstance(proposed, list) or not retry_locked <= {
+                            item.get("id") for item in proposed if isinstance(item, dict)}:
+                        raise StageFailure("Missing locked VO row in retry response", "vo_adapt")
+                    restored = [draft[item["id"]] if isinstance(item, dict) and item.get("id") in retry_locked
+                                else item for item in proposed]
+                    if restored != proposed:
+                        original = read_strict_json(bound_raw_path(film, evidence))
+                        response = {**response, "shots": restored}
+                        raw = save_raw(film, "FILM", uuid4().hex, "vo-adapt", response, evidence["provider"],
+                                       {**original["inputs"], "locked_retry_response": evidence["raw"]})
+                        evidence = {"provider": evidence["provider"], "raw": raw}
+                        record["adaptation"] = evidence
                 plan = deepcopy(base)
                 text, density = _vo_draft(plan, response, inputs, rules, source_chars)
                 if protected:
@@ -1457,13 +1880,6 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                     if fragment:
                         raise StageFailure(f"{item['id']}: avoid the fragment {fragment!r} that H3 repeatedly misread",
                                            "vo_adapt")
-                retry_locked = set(feedback_data.get("locked_shot_ids", ()))
-                if retry_locked:
-                    draft = {item["id"]: item for item in feedback_data["previous_draft"]
-                             if isinstance(item, dict) and isinstance(item.get("id"), str)}
-                    if any(item["id"] in retry_locked and item != draft.get(item["id"])
-                           for item in response["shots"]):
-                        raise StageFailure("Keep each locked VO row exactly as supplied", "vo_adapt")
                 compile_script_contract(film, write=False, check_prompts=False, draft=(plan, text))
                 measured = {key: value for key, value in density.items() if key != "reason"}
                 if density["facts_exhausted"]:
@@ -1585,7 +2001,8 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
         def retry_feedback(failure):
             _, _, response, reviewed = failure
             return _vo_retry_feedback(attempts[-1], recovered_draft if recovered_draft is not None else response,
-                                      rows, pronunciation, reviewed, script=script)
+                                      rows, pronunciation, reviewed, script=script, rules=rules,
+                                      source_text=inputs, protected=protected_ids, source_chars=source_chars)
 
         format_retries = 0
 
@@ -1611,7 +2028,7 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                    for item in history):
             findings = feedback_data["blocking_issues"]
             named = "\n".join([str(exc), *(f"{issue['evidence']} {issue['fix']}" for issue in findings)])
-            recovery_ids = _vo_retry_shot_ids(named, shot_ids) - protected_ids
+            recovery_ids = set(feedback_data.get("editable_shot_ids", _vo_retry_shot_ids(named, shot_ids))) - protected_ids
             # Lock rows from the draft that produced the last failure.
             recovery_draft = response["shots"] if isinstance(response, dict) and isinstance(
                 response.get("shots"), list) else []
@@ -2007,9 +2424,9 @@ def _checked_subclip_parent_job(film: Path, row: dict, original: dict, plan_evid
 
 
 def validate_beat_jobs(film: Path, plan: dict) -> None:
-    base = beats.film_plan_base(film)
     state = pipeline.load(film) if pipeline.film_pipeline(film).is_file() else {}
     rows = [reviewed_vo_row(row) for row in visible_outcome_prior_rows(film, plan["shots"], state=state)]
+    base = beats.saved_film_plan_base(film, rows)
     if (plan.get("source_basis") != base["source_basis"] or plan.get("closeness") != base["closeness"]
             or len(rows) != len(base["shots"])):
         raise ValueError("beat-plan: shot coverage differs from the source beat plan")
@@ -2175,7 +2592,7 @@ def _commit_beat_job_repair(film: Path, state: dict, plan: dict, row: dict, *, r
     prompt = film / "prompts" / f"{sid}.txt"
     prompt.parent.mkdir(parents=True, exist_ok=True)
     clean, _ = product_refs(film, read_strict_json(film / "qa/SIZE-LOCK.json"))
-    repaired_prompt = shot_prompt(film, row, "beat", min(4, 1 + len(clean)))
+    repaired_prompt = shot_prompt(film, row, "beat", min(4, 1 + len(clean)), generic_carry=True)
     updated = deepcopy(state)
     updated["placement_repair_accepted"] = _placement_repair_accepted(film, plan["shots"], sid)
     pipeline._reset_stages(updated, pipeline.STAGE_ORDER[3:], reason)
@@ -2949,7 +3366,7 @@ def _prepare_visible_outcome_repair(film: Path, state: dict, failure: dict, *, p
         raise ValueError(f"{sid}: inputs changed during visible outcome repair")
 
     clean, _ = product_refs(film, read_strict_json(film / "qa/SIZE-LOCK.json"))
-    prompt_text = shot_prompt(film, repaired, "beat", min(4, 1 + len(clean))) + "\n"
+    prompt_text = shot_prompt(film, repaired, "beat", min(4, 1 + len(clean)), generic_carry=True) + "\n"
     inputs["prompt_sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
     raw = save_raw(film, sid, uuid4().hex, _VISIBLE_OUTCOME_KIND, response, used, inputs)
     receipt = {"provider": used, "raw": raw, "inputs": inputs}
@@ -2998,16 +3415,33 @@ def _prepare_visible_outcome_repair(film: Path, state: dict, failure: dict, *, p
     return True
 
 
-def target_casting(film: Path) -> tuple[dict, str]:
-    traits = {"gender": "女性", "apparent_age": "成年青年", "hair": "黑色齐肩短发",
-              "outfit": "素色浅蓝针织上衣、米白色长裤，无文字或标志"}
-    place = "自然窗光的浅灰商品工作室，浅木桌与简洁背景"
+def _presenter_setup(value: object) -> tuple[dict, str] | None:
+    if not isinstance(value, dict):
+        return None
+    traits, place = value.get("traits"), value.get("place")
+    if (isinstance(traits, dict) and traits
+            and set(REQUIRED_TRAITS) <= traits.keys()
+            and all(isinstance(trait, str) and trait.strip() for trait in traits.values())
+            and isinstance(place, str) and place.strip()):
+        return traits, place
+    return None
+
+
+def _kit_presenter(film: Path) -> tuple[dict, str] | None:
     receipt = film / KIT_RECEIPT
-    if receipt.is_file():
-        setup = read_strict_json(receipt).get("presenter", {})
-        traits.update(setup.get("traits", {}))
-        place = setup.get("place", place)
-    return traits, place
+    return _presenter_setup(read_strict_json(receipt).get("presenter")) if receipt.is_file() else None
+
+
+def target_casting(film: Path) -> tuple[dict, str]:
+    setup = _kit_presenter(film)
+    if setup is not None:
+        return setup
+    lock = film / "qa/PERSON-LOCK.json"
+    if lock.is_file():
+        setup = _presenter_setup(read_strict_json(lock))
+        if setup is not None:
+            return setup
+    raise StageFailure("Missing presenter traits and place in PRODUCT-KIT.json or PERSON-LOCK.json", "beat_plan")
 
 
 def _beat_content_attempt(film: Path, plan: dict, digest: str, failure: StageFailure,
@@ -3104,7 +3538,6 @@ def _script_beat_plan(film: Path, provider: str) -> dict:
     rows = visible_outcome_prior_rows(film, plan["shots"])
     inputs = _beat_job_inputs(film, rows)
     clean, _ = product_refs(film, read_strict_json(film / "qa/SIZE-LOCK.json"))
-    traits, place = target_casting(film)
     state = pipeline.load(film) if pipeline.film_pipeline(film).is_file() else {}
     prior_jobs = state.get("vo_pronunciation_repair", {}).get("visual_jobs", [])
     current = [_beat_job_seed(row, row["id"]) for row in rows]
@@ -3118,6 +3551,7 @@ def _script_beat_plan(film: Path, provider: str) -> dict:
         valid_plan = True
 
     def repair_job(row: dict, exc: StageFailure) -> None:
+        traits, place = target_casting(film)
         sid = row["id"]
         source, _ = source_info(film)
         repair_inputs = _script_beat_content_inputs(sid, row["job"], evidence, file_sha256(source))
@@ -3165,6 +3599,7 @@ def _script_beat_plan(film: Path, provider: str) -> dict:
         elif saved is not None and not prior_jobs:
             response = saved["response"]
         else:
+            traits, place = target_casting(film)
             try:
                 response, evidence = ask(
                     film, "FILM", "beat-jobs", clean,
@@ -3181,7 +3616,7 @@ def _script_beat_plan(film: Path, provider: str) -> dict:
                     "For a shot under 2 seconds that shows object placement, use one continuous placement with no cut. "
                     "Omit any second placement and explain the duration limit and where that object stays in adaptation_reason. "
                     "For frontal talking, specify how the presenter stays camera-facing through the end of the shot. "
-                    "For lifting or hand-held display (提包 / 手持), specify the final hand-held pose and how the presenter "
+                    "For a lift or hand-held display, specify the final hand-held pose and how the presenter "
                     "sustains that pose and camera-facing orientation through the end of the shot. "
                     "Write each visual job in plain English, without Chinese text; write adaptation_reason in Chinese. "
                     + json.dumps(inputs, ensure_ascii=False)
@@ -3229,7 +3664,9 @@ def _script_beat_plan(film: Path, provider: str) -> dict:
                 or not replacement and "visible_outcome_repair" in row):
             continue
         prompt = film / "prompts" / f"{row['id']}.txt"
-        text = shot_prompt(film, row, "beat", min(4, 1 + len(clean))) + "\n"
+        if valid_plan and prompt.is_file():
+            continue
+        text = shot_prompt(film, row, "beat", min(4, 1 + len(clean)), generic_carry=True) + "\n"
         if not prompt.is_file() or prompt.read_text() != text:
             prompt.parent.mkdir(parents=True, exist_ok=True)
             prompt.write_text(text)
@@ -3253,7 +3690,7 @@ def _script_beat_plan(film: Path, provider: str) -> dict:
             for row in candidate["shots"]:
                 if row["id"] in shot_ids:
                     prompt = film / "prompts" / f"{row['id']}.txt"
-                    prompt.write_text(shot_prompt(film, row, "beat", min(4, 1 + len(clean))) + "\n")
+                    prompt.write_text(shot_prompt(film, row, "beat", min(4, 1 + len(clean)), generic_carry=True) + "\n")
 
         _beat_content_attempt(film, plan, digest, exc, repair)
     return evidence
@@ -3285,8 +3722,9 @@ def beat_plan(film: Path, *, provider: str = "auto") -> dict:
                   for i, at in enumerate(times)]
         sheets = [build_review_sheet(frames[i:i + 12], work / f"{sid}-sheet-{i}.jpg", cols=6, work=work)
                   for i in range(0, len(frames), 12)]
-        response, raw = ask(
-            film, sid, "beat-plan", [*sheets, *clean],
+        images = [*sheets, *clean]
+        binding = {"span": [start, end], "frame_times": times, "source_sha256": digest}
+        prompt = (
             f"The first {len(sheets)} images are time-labeled source contact sheets in order. "
             "Remaining images show the target product. Report any hard or soft edit inside this shot, even if "
             "the table, colors or background stay the same. Ignore caption and sticker changes and distinguish "
@@ -3298,9 +3736,23 @@ def beat_plan(film: Path, *, provider: str = "auto") -> dict:
             "requires changing the action or visible features in product_conflict_note. Otherwise use an empty string. "
             f"Use no dialogue or claims. Brief: {json.dumps(load_brief_rules(film), ensure_ascii=False)}. "
             f"Precheck suggested action, to verify independently: {json.dumps(suggested, ensure_ascii=False)}."
-            + feedback,
-            BEAT_SCHEMA, provider, {"span": [start, end], "frame_times": times, "source_sha256": digest},
+            + feedback
         )
+        if not feedback and row.get("beat_evidence"):
+            try:
+                raw = read_strict_json(bound_raw_path(film, row["beat_evidence"]))
+                expected = {**binding, "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+                            "image_sha256": [file_sha256(image) for image in images]}
+                if raw["inputs"] == expected and all(row.get(k) == v for k, v in raw["response"].items()):
+                    cut_inputs = cut_review_inputs(film, row, start, end, digest)
+                    if cut_inputs["times"]:
+                        focused = read_strict_json(bound_raw_path(film, row["cut_review_evidence"]))
+                        if any(focused["inputs"].get(k) != v for k, v in cut_inputs.items()):
+                            raise ValueError("Source cut inputs changed")
+                    return row["beat_evidence"]
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        response, raw = ask(film, sid, "beat-plan", images, prompt, BEAT_SCHEMA, provider, binding)
         if not isinstance(response["job"], str) or not response["job"].strip() or not isinstance(
                 response["product_conflict_note"], str):
             raise StageFailure(f"{sid}: invalid beat plan response", "tool_error")
@@ -3326,13 +3778,14 @@ def beat_plan(film: Path, *, provider: str = "auto") -> dict:
         for row in rows:
             p = film / "prompts" / f"{row['id']}.txt"
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(shot_prompt(film, row, "motion", min(4, 1 + len(clean))) + "\n")
+            p.write_text(shot_prompt(film, row, "motion", min(4, 1 + len(clean)), generic_carry=True) + "\n")
 
     with tempfile.TemporaryDirectory(prefix="replica-beats-") as directory:
         work = Path(directory)
         try:
             for row in plan["shots"]:
                 evidence[row["id"]] = plan_shot(row, work)
+                write_json(path, plan)
             rows = finish_plan(plan)
             write_prompts(rows)
             _check_beat_prompts(film)
@@ -3357,7 +3810,6 @@ def _draw_still(film: Path, row: dict, kind: str, feedback: str, *, provider: st
     start, stop = shot_interval(row, duration)
     at = start if kind == "first" else stop - min(0.1, (stop - start) / 2)
     refs, size = _gather_still_refs(film, sid)
-    is_backpack = beats.product_is_backpack(film=film, size=size or None)
     clean = [path for label, path in refs if label.startswith("clean-") or label == "worn_scale_ref"]
     canon = still.with_name("S01-first.jpg")
     script = "beat" in row
@@ -3372,11 +3824,9 @@ def _draw_still(film: Path, row: dict, kind: str, feedback: str, *, provider: st
     if person_ref is not None:
         if person_ref.is_file() and person_ref not in clean and person_ref != parent and person_ref != still:
             clean.append(person_ref)
-    worn_fit = ("Apply the size and worn_rule from SIZE-LOCK explicitly for a worn product. Follow any specified "
-                "placement relative to the body. Keep the target product's true proportions and silhouette. ")
     prompt = (
         "Edit image 1, the source shot frame. Preserve pose, hand positions, camera distance, framing, place, "
-        f"lighting and visible wardrobe. {source_product_rule(person, legacy_bag=is_backpack)} "
+        f"lighting and visible wardrobe. {source_product_rule(person)} "
         "Replace the source product with the exact target product shown in the "
         "following product references. Match their color, material, silhouette and construction. "
         "Use the scale reference and size specification for real physical proportions. "
@@ -3385,10 +3835,6 @@ def _draw_still(film: Path, row: dict, kind: str, feedback: str, *, provider: st
         "Produce a full-image 9:16 portrait still. "
         f"Target scale: {json.dumps(specs, ensure_ascii=False)}. "
     )
-    if specs.get("worn_rule"):
-        prompt += ("For a worn product, apply the worn rule explicitly. When it calls for a high fit, use short straps "
-                   "to keep the bag bottom above the waist. Keep the specified silhouette, including a near-square "
-                   "front when the size specification calls for it. ") if is_backpack else worn_fit
     if script:
         prompt = (
             "Create a realistic full-bleed 9:16 vertical commerce photograph for the opening of our shot. "
@@ -3400,9 +3846,8 @@ def _draw_still(film: Path, row: dict, kind: str, feedback: str, *, provider: st
             "Treat any setting or clothing mentioned in the beat or visual job as source context. "
             "Keep the target setup while carrying out the subject's framing and action. "
             "For a tight shot move the camera nearer or crop around the beat subject; "
-            + ("keep the actual bag small against the demonstrator. " if is_backpack else
-               "keep the target product's true physical scale. ")
-            + "The presenter reference locks appearance, not crop or pose. "
+            "keep the target product's true physical scale. "
+            "The presenter reference locks appearance, not crop or pose. "
             f"{beats.visual_directions(row)} Our target opening and action plan: {row['job']}. "
             f"Documented feature substitution: {row.get('adaptation_reason') or 'none'}. "
             "When a substitution is documented, depict the target construction described in Our target opening "
@@ -3411,8 +3856,6 @@ def _draw_still(film: Path, row: dict, kind: str, feedback: str, *, provider: st
             "Depict the starting pose for the action. Keep enough target identity visible for review whenever the "
             f"beat requires product visibility: {row['beat']['product_visible']}. "
         )
-        if specs.get("worn_rule") and not is_backpack:
-            prompt += worn_fit
         if person_ref in clean:
             prompt += "The final image is the target presenter canon. Retain that person, outfit and setting. "
         if row.get("placement_repair", {}).get("keep_opening_position"):
@@ -3433,18 +3876,23 @@ def _draw_still(film: Path, row: dict, kind: str, feedback: str, *, provider: st
     if parent is not None:
         prompt = ("Edit image 1. Keep the presenter, product, pose, framing, and setting. "
                   f"Change only these findings: {feedback}")
-    else:
-        prompt = f"{prompt.rstrip()} {beats.carry_direction(row, film=film, is_backpack=is_backpack)}"
+    prompt = f"{prompt.rstrip()} {beats.kit_carry_direction(row, size)}"
     still.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".image-", dir=still.parent) as directory:
         work = Path(directory)
-        frames = [] if script else [extract_review_frame(source, at, work / "source.jpg")]
-        images = [*([parent] if parent is not None else []), *frames, *clean]
+        frames = [] if script or parent is not None else [extract_review_frame(source, at, work / "source.jpg")]
+        images = [parent] if parent is not None else [*frames, *clean]
         parent_sha256 = file_sha256(parent) if parent is not None else None
         raw_image, normalized = work / "generated", work / "still.jpg"
         inputs = {"source_time": at, "source_sha256": file_sha256(source), "prompt": prompt,
                   "image_sha256": [file_sha256(path) for path in images], "parent_sha256": parent_sha256}
         generation_id = uuid4().hex
+        parent_copy = None
+        if parent is not None:
+            parent_copy = film / "qa/still-candidates" / sid / f"{kind}-{generation_id}-parent.jpg"
+            parent_copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(parent, parent_copy)
+        inputs["film_images"] = [str(image.relative_to(film)) for image in images if image.is_relative_to(film)]
         try:
             response, provider = edit_image(images, prompt, raw_image, provider=provider)
         except CodexImageError as exc:
@@ -3454,6 +3902,8 @@ def _draw_still(film: Path, row: dict, kind: str, feedback: str, *, provider: st
         raw = save_raw(film, sid, generation_id, f"image-{kind}",
                        {**response, "image_sha256": file_sha256(raw_image)}, provider, inputs)
         evidence = {"provider": provider, "raw": raw, "parent_sha256": parent_sha256, "source_time": at}
+        if parent_copy is not None:
+            evidence["parent_archive_path"] = str(parent_copy.relative_to(film))
         try:
             extract_video_jpeg(raw_image, normalized, quality=2,
                                filters="scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1")
@@ -3469,6 +3919,7 @@ def _draw_still(film: Path, row: dict, kind: str, feedback: str, *, provider: st
 
 
 def still_lock_inputs(film: Path, row: dict, *, legacy: bool = False,
+                      legacy_scale: bool = False,
                       historical_canon: dict | None = None) -> tuple[dict, Path, list, dict, dict]:
     sid = row["id"]
     still = film / "first-frames/h3" / f"{sid}-first.jpg"
@@ -3486,7 +3937,8 @@ def still_lock_inputs(film: Path, row: dict, *, legacy: bool = False,
     if historical_canon is not None:
         inputs["refs_sha256"].update(historical_canon)
     if not legacy:
-        inputs["visual_review_schema"] = review_policy.VISUAL_REVIEW_SCHEMA_VERSION
+        inputs["visual_review_schema"] = (review_policy.LEGACY_SCALE_SCHEMA_VERSION if legacy_scale
+                                          else review_policy.VISUAL_REVIEW_SCHEMA_VERSION)
     if "beat" in row:
         inputs.update(beats.review_context(row), target_person={k: person.get(k) for k in ("traits", "place", "canon_still")})
     return inputs, source, refs, size, person
@@ -3528,6 +3980,7 @@ def _write_still_reviews(film: Path, row: dict, provider: str) -> dict:
             f"and the canon presenter where supplied. {OUTFIT_RULE} {source_product_rule(person)} "
             + review_policy.STILL_ISSUES + review_policy.SCALE_PROMPT
             )
+        prompt += f" Apply the kit's worn fit where applicable: {json.dumps(size.get('worn_rule'), ensure_ascii=False)}."
         response, evidence = ask(film, sid, "still-locks", [*frames, *[p for _, p in refs], still],
                                  prompt, BEAT_STILL_LOCK_SCHEMA if "beat" in row else STILL_SCHEMA, provider, inputs)
     if still_lock_inputs(film, row)[0] != inputs:
@@ -3571,8 +4024,11 @@ def _init_person(film: Path, provider: str, *, resume: bool = False) -> None:
     lock_path = film / "qa/PERSON-LOCK.json"
     path = film / "qa/PRESENTER-PLACE.json"
     if beats.script_film(film):
+        kit_setup = _kit_presenter(film)
+        if kit_setup is None and lock_path.is_file() and _presenter_setup(read_strict_json(lock_path)) is not None:
+            return
+        casting, place = kit_setup or target_casting(film)
         rows = read_strict_json(film / PLAN_NAME)["shots"]
-        casting, place = target_casting(film)
         sid = next((row["id"] for row in rows if row["beat"]["presenter_visible"]), rows[0]["id"])
         lock = build_person_lock(canon_still=f"first-frames/h3/{sid}-first.jpg", traits=casting, shots={}, place=place)
         lock["authority"] = "Target casting brief and generated target canon establish presenter continuity."
@@ -3639,7 +4095,8 @@ def _replay_still_lock_review(film: Path, row: dict, evidence: dict, *,
     raw = read_strict_json(raw_path)
     legacy = review_policy.legacy_visual_review(raw["inputs"])
     canon_hashes = historical_canon_hashes(raw["inputs"]["refs_sha256"]) if historical_canon else None
-    inputs, _, refs, size, person = still_lock_inputs(film, row, legacy=legacy, historical_canon=canon_hashes)
+    inputs, _, refs, size, person = still_lock_inputs(film, row, legacy=legacy, historical_canon=canon_hashes,
+                                                 legacy_scale=review_policy.uses_legacy_scale(raw["inputs"]))
     if still_sha256 is not None:
         inputs["still_sha256"] = still_sha256
     response = raw["response"]
@@ -3721,7 +4178,8 @@ def _reusable_stills(film: Path, rows: list[dict], history: list[dict], canon_si
         sid = row["id"]
         if sid in restore_failed:
             continue
-        historical_canon = not canon_available and sid != canon_sid
+        historical_canon = (not canon_available and sid != canon_sid
+                            or bool(vlm["shots"].get(sid, {}).get("historical_canon_generation")))
         archived = latest.get((sid, "first"), {})
         try:
             if not _passing_still_record(film, archived, sid, "first"):
@@ -3773,6 +4231,236 @@ def _pin_placement_canon(film: Path, person: dict, row: dict, history: list[dict
     person["placement_canon"] = {key: generation[key] for key in ("archive_path", "still_sha256")}
     presenter_canon_ref(film, person)
     write_json(film / "qa/PERSON-LOCK.json", person)
+
+
+def _load_autorun_report(film: Path) -> dict:
+    path = film / REPORT_NAME
+    if not path.is_file():
+        return {}
+    try:
+        report = read_strict_json(path)
+    except ERRORS:
+        return {}
+    return report if isinstance(report, dict) else {}
+
+
+def _write_shot_record(film: Path, shot_id: str, mutate) -> dict:
+    path = film / REPORT_NAME
+    report = _load_autorun_report(film)
+    if not report:
+        return {}
+    record = ensure_shot_state(report, shot_id)
+    mutate(record)
+    write_json(path, report)
+    return record
+
+
+def charge_still_attempt(film: Path, shot_id: str) -> bool:
+    """Count one still draw against the shot ledger. Missing autorun state does not impose the cross-run cap."""
+    report = _load_autorun_report(film)
+    if not report:
+        return True
+    record = ensure_shot_state(report, shot_id)
+    cap = STILL_HARD_CAP if record.get("still_rollback_used") else STILL_ATTEMPTS
+    if int(record.get("still_attempts") or 0) >= cap:
+        return False
+    record["still_attempts"] = int(record.get("still_attempts") or 0) + 1
+    record["stage"] = "still"
+    record["status"] = "running"
+    write_json(film / REPORT_NAME, report)
+    return True
+
+
+def _apply_still_action_rollback(film: Path, shot_id: str, reason: str) -> bool:
+    path = film / PLAN_NAME
+    if not path.is_file():
+        return False
+    plan = read_strict_json(path)
+    row = next((item for item in plan.get("shots", []) if item.get("id") == shot_id), None)
+    if row is None or row.get("still_action_rollback"):
+        return False
+    job = row.get("job")
+    if not isinstance(job, str) or not job.strip():
+        return False
+    row["job"] = job.rstrip() + " Change only the action or composition that failed: " + reason.strip()
+    row["still_action_rollback"] = True
+    write_json(path, plan)
+    return True
+
+
+_LEGAL_ACTION = "Show the product and complete the visible action."
+
+
+def _strip_prompt_violations(text: str, rules: dict) -> str:
+    """Remove banned claims and illegal prompt structures from one action or line."""
+    try:
+        from .script_lint import REQUESTED_SUBTITLE_RE, VIDEO_TAG_RE
+    except ImportError:
+        from script_lint import REQUESTED_SUBTITLE_RE, VIDEO_TAG_RE
+    cleaned = text
+    for term in rules.get("banned_terms") or []:
+        token = str(term).strip()
+        if token:
+            cleaned = cleaned.replace(token, "")
+    for pattern in rules.get("banned_patterns") or []:
+        if not pattern:
+            continue
+        try:
+            cleaned = re.sub(str(pattern), "", cleaned)
+        except re.error:
+            continue
+    cleaned = REQUESTED_SUBTITLE_RE.sub("", cleaned)
+    cleaned = VIDEO_TAG_RE.sub("", cleaned)
+    cleaned = re.sub(r"</?d>", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\s+([，,;；。])", r"\1", cleaned)
+    return cleaned.strip(" ，,;；")
+
+
+def _usable_action(text: str, rules: dict) -> str | None:
+    cleaned = _strip_prompt_violations(text, rules)
+    if cleaned:
+        return cleaned
+    fallback = _strip_prompt_violations(_LEGAL_ACTION, rules)
+    return fallback or None
+
+
+def _row_submission_prompt(film: Path, row: dict) -> tuple[str, dict]:
+    """Rebuild the prompt this shot would submit and lint that exact text."""
+    try:
+        from .script_lint import lint_prompt
+    except ImportError:
+        from script_lint import lint_prompt
+    mode = (row.get("generation_mode") or {}).get("mode")
+    if mode not in {"beat", "motion", "first_frame"}:
+        mode = "beat" if "beat" in row else "first_frame"
+    spoken = compile_shot_text(row.get("vo") or row.get("spoken") or "")["spoken"]
+    try:
+        adaptations = h3_submit.validate_action_adaptations(row) if mode != "beat" else ()
+    except ERRORS:
+        adaptations = ()
+    try:
+        prompt = h3_submit.shot_prompt(film, row, mode, 1)
+    except ERRORS:
+        prompt = "<Picture 1>\nAction: " + (row.get("job") or "") + "\nNo on-screen text, subtitles, watermarks or price tags."
+        if spoken:
+            prompt += f"\n<d>{spoken}</d>"
+    sec = row.get("sec")
+    lint = lint_prompt(
+        prompt, shot_id=row["id"], shot_sec=float(sec) if isinstance(sec, (int, float)) else None,
+        rules=load_brief_rules(film), silent=not spoken, mode=mode, action_adaptations=adaptations,
+        expect_audio_tag=False,
+    )
+    return prompt, lint
+
+
+def _rewrite_action_once(row: dict, errors: list[str], provider: str) -> str | None:
+    schema = object_schema(action=STRING)
+    prompt = (
+        "Rewrite only this shot's visible action as one legal sentence. "
+        "Remove forbidden claims, banned wording, subtitle or price-tag requests, and media tags. "
+        "Do not repeat any rejected text.\n"
+        f"Rejected action: {json.dumps(row.get('job') or '', ensure_ascii=False)}\n"
+        f"Lint errors: {json.dumps(errors, ensure_ascii=False)}"
+    )
+    try:
+        response, _used = invoke_vlm([], prompt, schema, provider=provider)
+    except ERRORS:
+        return None
+    action = response.get("action") if isinstance(response, dict) else None
+    if not isinstance(action, str) or not action.strip():
+        return None
+    return action.strip()
+
+
+def _rewrite_shot_action(film: Path, shot_id: str, reason: str, *, provider: str = "auto") -> bool:
+    """Replace an illegal base action once, then keep it only if the rebuilt prompt lints clean."""
+    path = film / PLAN_NAME
+    if not path.is_file():
+        return False
+    plan = read_strict_json(path)
+    row = next((item for item in plan.get("shots", []) if item.get("id") == shot_id), None)
+    if row is None or row.get("prompt_action_rollback"):
+        return False
+    job = row.get("job")
+    if not isinstance(job, str) or not job.strip():
+        return False
+    rules = load_brief_rules(film)
+    candidate = dict(row)
+    cleaned = _usable_action(job, rules)
+    if cleaned is None:
+        return False
+    candidate["job"] = cleaned
+    spoken = candidate.get("spoken")
+    if isinstance(spoken, str) and spoken.strip():
+        candidate["spoken"] = _strip_prompt_violations(spoken, rules)
+    _prompt, lint = _row_submission_prompt(film, candidate)
+    if not lint["ok"]:
+        rewritten = _rewrite_action_once(row, list(lint.get("errors") or [reason]), provider)
+        if rewritten is None:
+            return False
+        cleaned = _usable_action(rewritten, rules)
+        if cleaned is None:
+            return False
+        candidate["job"] = cleaned
+        _prompt, lint = _row_submission_prompt(film, candidate)
+        if not lint["ok"]:
+            return False
+    row["job"] = candidate["job"]
+    if "spoken" in candidate and candidate.get("spoken") != row.get("spoken"):
+        row["spoken"] = candidate["spoken"]
+    row["prompt_action_rollback"] = True
+    write_json(path, plan)
+    return True
+
+
+def sync_video_attempt_ledger(film: Path, report: dict) -> None:
+    path = film / PLAN_NAME
+    if not path.is_file():
+        return
+    try:
+        rows = read_strict_json(path).get("shots") or []
+        stored = h3_submit.load_candidates(film)["shots"]
+    except ERRORS:
+        return
+    for row in rows:
+        shot_id = row.get("id")
+        if not isinstance(shot_id, str):
+            continue
+        items = stored.get(shot_id, {}).get("items", [])
+        task = film / "tasks" / f"{shot_id}.task.json"
+        active = read_strict_json(task) if task.is_file() else {}
+        used = len(h3_submit.content_attempt_ids(items, active))
+        if not used:
+            continue
+        record = ensure_shot_state(report, shot_id)
+        record["video_attempts"] = max(int(record.get("video_attempts") or 0), used)
+
+
+def record_passed_shots(film: Path, report: dict, stage: str) -> None:
+    if stage not in {"4_stills", "5_h3"}:
+        return
+    for shot_id in _plan_shot_ids(film):
+        record = (report.get("shots") or {}).get(shot_id) or {}
+        if record.get("status") == "failed":
+            continue
+        passed = _shot_accepted(film, shot_id) if stage == "5_h3" else _still_passed(film, shot_id)
+        if not passed:
+            continue
+        ensure_shot_state(report, shot_id).update(
+            status="passed", stage="h3_video" if stage == "5_h3" else "still", stop_reason="")
+
+
+def _still_passed(film: Path, shot_id: str) -> bool:
+    path = film / STILL_RUN
+    if not path.is_file():
+        return False
+    try:
+        history = read_strict_json(path).get("history") or []
+    except ERRORS:
+        return False
+    return any(item.get("shot") == shot_id and item.get("kind") == "first" and item.get("status") == "pass"
+               for item in history)
 
 
 def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATTEMPTS) -> dict:
@@ -3861,10 +4549,22 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
         if final and key in previous_candidates:
             candidate = previous_candidates[key]
             count = len({item["check"] for item in decision.get("blocking_issues", [])})
-            if candidate["parent"] and candidate["blocking_count"] is not None and count > candidate["blocking_count"]:
+            geometry_failed = "still_geometry" in record.get("failure_categories", [])
+            worse = candidate["parent"] and candidate["blocking_count"] is not None and count > candidate["blocking_count"]
+            if worse:
                 candidate["worse"] += 1
+            backup = record.get("generation", {}).get("parent_archive_path")
+            if backup and (worse or geometry_failed):
+                parent = film / backup
+                still = film / "first-frames/h3" / f"{key[0]}-{key[1]}.jpg"
+                if file_sha256(parent) != record["parent_sha256"]:
+                    raise StageFailure(f"{key[0]}: still parent backup changed", "tool_error")
+                shutil.copyfile(parent, still)
+                record["restored_parent_sha256"] = record["parent_sha256"]
+                candidate["sha256"] = record["parent_sha256"]
+                return
             candidate["blocking_count"] = count
-            candidate["geometry_failed"] = "still_geometry" in record.get("failure_categories", [])
+            candidate["geometry_failed"] = geometry_failed
 
     def draw(row, kind, feedback):
         sid = row["id"]
@@ -3876,7 +4576,7 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
             raise StageFailure(f"{sid}: cannot redraw an accepted shot during subclip still redraw", "gate_error")
         count = result["attempts"][sid]
         limit = attempts + ((sid, kind) in extra_draws)
-        if count[kind] >= limit:
+        if count[kind] >= limit or not charge_still_attempt(film, sid):
             raise StageFailure(f"{sid} {kind}: still attempt limit reached")
         total = totals.setdefault(sid, {"first": 0, "end": 0})
         still = film / "first-frames/h3" / f"{sid}-{kind}.jpg"
@@ -3890,7 +4590,8 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                              and item["kind"] == kind and item.get("generation", {}).get("still_sha256")), {})
             if (archived.get("status") == "fail" and (archived.get("blocking_issues") or archived.get("reason"))
                     and "still_geometry" not in archived.get("failure_categories", [])
-                    and still.is_file() and file_sha256(still) == archived["generation"]["still_sha256"]):
+                    and still.is_file() and file_sha256(still) == archived.get(
+                        "restored_parent_sha256", archived["generation"]["still_sha256"])):
                 parent = still
                 feedback = archived.get("blocking_issues") or archived["reason"]
                 last = {"worse": archived.get("worse_edits", 0),
@@ -3935,14 +4636,44 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
         if records.get(sid, {}).get("subclip_still_redraw") != binding:
             records.pop(sid, None)
             redraw[sid] = pending[sid]["feedback"]
+    abandoned = set(failed_shot_ids(_load_autorun_report(film)))
+    if abandoned:
+        rows = [row for row in rows if row["id"] not in abandoned]
+        redraw = {sid: feedback for sid, feedback in redraw.items() if sid not in abandoned}
+    if not rows:
+        result["failed_shots"] = sorted(abandoned)
+        return result
     while rows:
         canon_changed = canon_sid in redraw and not stable_canon
-        records_needing_review = {row["id"] for row in rows if canon_changed or row["id"] in redraw
+        canon_users = set()
+        independent = {}
+        if canon_changed:
+            canon = film / "first-frames/h3" / f"{canon_sid}-first.jpg"
+            canon_hashes = {item.get("generation", {}).get("still_sha256") for item in result["history"]
+                            if item["shot"] == canon_sid and item["kind"] == "first"}
+            canon_hashes.discard(None)
+            if canon.is_file():
+                canon_hashes.add(file_sha256(canon))
+            for sid, record in records.items():
+                try:
+                    generation = read_strict_json(bound_raw_path(film, record["generation"]))["inputs"]
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+                if ("film_images" not in generation and "image_sha256" not in generation
+                        or str(canon.relative_to(film)) in generation.get("film_images", [])
+                        or ("film_images" not in generation
+                            and canon_hashes.intersection(generation.get("image_sha256", [])))):
+                    canon_users.add(sid)
+                else:
+                    independent[sid] = record["generation"]
+        records_needing_review = {row["id"] for row in rows if row["id"] in (redraw.keys() | canon_users)
                                   or records.get(row["id"], {}).get("status") != "pass"}
-        with preserve_still_review_bindings(film, set(records) - records_needing_review if redraw else set()):
+        preserved = set(records) - records_needing_review if redraw else set()
+        options = {"historical": {sid: independent[sid] for sid in preserved & independent.keys()}} if independent else {}
+        with preserve_still_review_bindings(film, preserved, **options):
             for row in rows:
                 sid = row["id"]
-                if sid not in redraw and not canon_changed:
+                if sid not in redraw and sid not in canon_users:
                     continue
                 feedback = redraw.get(sid, "")
                 record = records.get(sid) if sid not in redraw else None
@@ -3972,9 +4703,24 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                         break
         geometry = inspect_film_stills(film)
         if not geometry["ok"]:
-            failed = any(not shot["ok"] for shot in geometry.get("shots", []))
-            raise StageFailure(geometry.get("error") or "First-frame geometry check failed",
-                               "framing" if failed else "tool_error")
+            failed = [shot for shot in geometry.get("shots", []) if not shot["ok"]]
+            if failed:
+                redraw = {}
+                for shot in failed:
+                    sid = shot["shot"]
+                    reason = "; ".join(shot.get("errors", [])) or "First-frame geometry check failed"
+                    if sid not in records or not can_draw_again(sid, "first", {}, ["still_geometry"]):
+                        raise StageFailure(f"{sid}: {reason}", "still_geometry")
+                    record = records[sid]
+                    record.update(status="fail", reason=reason, failure_categories=["still_geometry"])
+                    remember(record, {})
+                    redraw[sid] = reason
+                write_json(path, result)
+                continue
+            if geometry.get("error", "").startswith("board build failed"):
+                geometry = inspect_film_stills(film)
+            if not geometry["ok"]:
+                raise StageFailure(geometry.get("error") or "First-frame inspection failed", "tool_error")
         redraw = {}
         for row in rows:
             sid = row["id"]
@@ -4089,7 +4835,7 @@ def _run_stage(film: Path, stage: str, *, source: Path | None, kit: dict | None,
         if not (film / "qa/source.json").is_file():
             if source is None:
                 raise StageFailure("Provide --source or prepare the film source first")
-            prepare_source(film, source, transcribe=True, project_asr=True, script=True)
+            prepare_source(film, source, transcribe=True, project_asr=True, script=True, vlm_provider=provider)
         if (film / beats.SHEET).is_file():
             return beats.load(film)
         return beats.build(film, provider=provider)
@@ -4124,13 +4870,11 @@ def _run_stage(film: Path, stage: str, *, source: Path | None, kit: dict | None,
             for row in plan["shots"]:
                 row["generation_mode"] = beats.SCRIPT_STILL_MODE
             write_json(film / PLAN_NAME, plan)
-        result = make_stills(film, provider=provider)
-        lint = lint_film_prompts(film)
-        if not lint["ok"]:
-            raise StageFailure("; ".join(lint["errors"]), "prompt_lint")
-        return result
+        return make_stills(film, provider=provider)
     if stage == "5_h3":
         result = generate(film, base_seed=seed, provider=provider)
+        if result.get("pending"):
+            return result
         if not result["ok"]:
             failures = result.get("attempts", [])
             last = failures[-1] if failures else {}
@@ -4138,10 +4882,16 @@ def _run_stage(film: Path, stage: str, *, source: Path | None, kit: dict | None,
             issues = last.get("issues", [])
             reason = ("H3 whole-shot speech i2v failed." if result.get("speech_i2v") else
                       "Two distinct H3 takes failed on the same spoken fragment." if result.get("repeated_speech") else
-                      "H3 attempts exhausted.")
+                      "H3 shot stopped." if result.get("shot_stopped") else "H3 attempts exhausted.")
             raise StageFailure(f"{result['shot']}: {reason} " + "; ".join(issues), *categories,
                                evidence={"h3_exhaustion": result})
         if not result["complete"]:
+            failed_ids = failed_shot_ids(_load_autorun_report(film))
+            if failed_ids:
+                raise StageFailure(
+                    "one or more shots failed: " + ", ".join(failed_ids), "shot_isolated",
+                    evidence={"isolated": True, "failed_shots": failed_ids, "h3_exhaustion": result},
+                )
             raise StageFailure("H3 generation completed without accepting every planned shot")
         return result
     try:
@@ -4179,7 +4929,8 @@ def _split_repaired_parent_shots(film: Path, *, provider: str) -> None:
                 continue
             taskf = film / "tasks" / f"{sid}.task.json"
             task = read_strict_json(taskf) if taskf.is_file() else {}
-            if task.get("acceptance") == "PASS" or task.get("state") == "PASS":
+            if (task.get("acceptance") == "PASS" or task.get("state") == "PASS"
+                    or h3_submit._pending_task(film, sid, task)):
                 continue
             if subclip_plan.current(film, row) is None and not _split_subclip_shot(film, state, row, provider=provider):
                 raise StageFailure(f"{sid}: could not split the repaired parent shot", "subclip_visual")
@@ -4221,10 +4972,35 @@ def stage_observations(film: Path, stage: str) -> dict:
     return result
 
 
+def _pending_task_state(film: Path, shot: str) -> dict:
+    paths = [film / "tasks" / f"{shot}.task.json"]
+    paths.extend(sorted((film / CANDIDATES_DIR / shot / "subclips").glob("part-*/*/take-*/take.task.json")))
+    fallback = {}
+    for path in paths:
+        if not path.is_file():
+            continue
+        try:
+            state = read_strict_json(path)
+        except ERRORS:
+            continue
+        if state.get("task_id"):
+            return state
+        fallback = state
+    return fallback
+
+
+def _pending_h3_progress(film: Path, shot: str) -> tuple:
+    task = film / "tasks" / f"{shot}.task.json"
+    subclips = film / CANDIDATES_DIR / shot / "subclips"
+    takes = sorted(subclips.glob("part-*/*/take-*/take.task.json"))
+    return tuple((path, file_sha256(path)) for path in (task, *takes) if path.is_file())
+
+
 def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None = None, provider: str = "auto",
             seed: int = 83, assemble: bool = False,
             through_stage: int = 5, resume_after: int = 0,
-            closeness: str | None = None, selected_beat: str | None = None) -> dict:
+            closeness: str | None = None, selected_beat: str | None = None,
+            allow_action_swap: bool = False) -> dict:
     if not 0 <= resume_after < through_stage <= 5 or assemble and through_stage != 5:
         raise ValueError("Invalid autorun stage range")
     film = film.resolve()
@@ -4248,21 +5024,40 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
         active_seed = (previous_repair.get("seed", seed)
                        if previous_repair and seed == previous_repair.get("base_seed") else seed)
         if through_stage == 5 and state["stages"]["5_h3"]["status"] == "fail":
-            with h3_submit._submission_lock(film):
-                _prepare_silent_speech_repair(film, state, active_seed)
-        if repair_allowed:
-            active_seed = _prepare_vo_repair(film, state, seed)
+            failure_path = film / h3_submit.FAILURES_NAME
+            failures = read_strict_json(failure_path).get("shots", {}) if failure_path.is_file() else {}
+            if not any(attempt.get("shot_stopped") for attempts in failures.values() for attempt in attempts):
+                with h3_submit._submission_lock(film):
+                    _prepare_silent_speech_repair(film, state, active_seed)
+                if repair_allowed:
+                    active_seed = _prepare_vo_repair(film, state, seed)
         repair_prepared = state.get("vo_pronunciation_repair") != previous_repair
         pipeline.save(film, state)
         path = film / REPORT_NAME
         previous = read_strict_json(path) if path.is_file() else {}
         selected = pipeline.STAGE_ORDER[:6 if assemble else through_stage]
         previous_stages = previous.get("stages", {})
-        report = {"film": str(film), "verdict": "RUNNING", "through_stage": through_stage, "stages": {
+        report = {"film": str(film), "verdict": "RUNNING", "through_stage": through_stage,
+                  "allow_action_swap": bool(allow_action_swap),
+                  "shots": previous.get("shots") if isinstance(previous.get("shots"), dict) else {},
+                  "stages": {
             stage: {"status": "pending", "attempts": previous_stages.get(stage, {}).get("attempts", 0)}
             for stage in selected
         }}
         write_json(path, report)
+        entering_read = ("1_read_source" in selected and state["stages"]["1_read_source"]["status"] != "pass"
+                         and resume_after < 1)
+        try:
+            kit_for_check = load_product_kit(product_kit) if product_kit is not None else None
+            preflight_check(film, product_kit=product_kit, kit=kit_for_check, script=entering_read and _script_replication(
+                film, product_kit))
+        except StageFailure as exc:
+            reason = (exc.evidence or {}).get("stop_reason") or str(exc)
+            failed = {**report, "verdict": "FAIL", "stage": "preflight", "failure_stage": "preflight",
+                      "stop_reason": reason, "reason": str(exc), "failure_category": exc.categories[0],
+                      "failure_categories": exc.categories}
+            write_json(path, failed)
+            return failed
         start_at = 0
         while True:
             stage = None
@@ -4295,9 +5090,61 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                     if stage == "5_h3":
                         _split_repaired_parent_shots(film, provider=provider)
                     _gate_stage(film, stage, "running")
-                    detail = _run_stage(film, stage, source=source, kit=kit, provider=provider, seed=active_seed,
-                                        assemble=assemble)
+                    pending_progress = {}
+                    pending_since = {}
+                    lookup_used = set()
+                    while True:
+                        detail = _run_stage(film, stage, source=source, kit=kit, provider=provider, seed=active_seed,
+                                            assemble=assemble)
+                        if stage != "5_h3" or not detail or not detail.get("pending"):
+                            break
+                        shot, reason = detail["shot"], detail["reason"]
+                        record.update(shot=shot, reason=reason)
+                        write_json(path, report)
+                        task = _pending_task_state(film, shot)
+                        if not task.get("task_id"):
+                            if shot in lookup_used:
+                                raise StageFailure(
+                                    f"{shot}: submission has no task_id. {reason}", "submit_missing_task_id",
+                                    evidence={"h3_exhaustion": {
+                                        "shot": shot, "shot_stopped": True,
+                                        "attempts": [{"issues": [reason],
+                                                      "failure_categories": ["submit_missing_task_id"],
+                                                      "shot_stopped": True}],
+                                    }},
+                                )
+                            lookup_used.add(shot)
+                            continue
+                        started = pending_since.setdefault(shot, time.monotonic())
+                        expired = time.monotonic() - started >= h3_submit.poll_timeout_sec()
+                        epoch = task.get("poll_started_epoch")
+                        if isinstance(epoch, (int, float)) and time.time() - float(epoch) >= h3_submit.poll_timeout_sec():
+                            expired = True
+                        if expired:
+                            raise StageFailure(
+                                f"{shot}: H3 poll timed out. {reason}", "infra_poll_timeout",
+                                evidence={"h3_exhaustion": {
+                                    "shot": shot, "shot_stopped": True,
+                                    "attempts": [{"issues": [reason],
+                                                  "failure_categories": ["infra_poll_timeout"],
+                                                  "shot_stopped": True}],
+                                }},
+                            )
+                        pending_progress[shot] = _pending_h3_progress(film, shot)
+                    if stage in {"4_stills", "5_h3"}:
+                        if stage == "5_h3":
+                            sync_video_attempt_ledger(film, report)
+                        record_passed_shots(film, report, stage)
+                        failed_ids = failed_shot_ids(report)
+                        if failed_ids:
+                            raise StageFailure(
+                                "one or more shots failed: " + ", ".join(failed_ids), "shot_isolated",
+                                evidence={"isolated": True, "failed_shots": failed_ids},
+                            )
                     _gate_stage(film, stage, "pass", "autorun")
+                    if pending_progress:
+                        record.pop("shot")
+                        record.pop("reason")
                     record.update(status="pass", **stage_observations(film, stage))
                     if stage == "4_stills" and detail:
                         record["shot_attempts"] = detail["total_attempts"]
@@ -4325,6 +5172,56 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                         record["attempts_error"] = str(detail_error)
                     _gate_stage(film, stage, "fail", str(exc))
                 write_json(path, failed)
+                if isinstance(exc, StageFailure) and (exc.evidence or {}).get("isolated"):
+                    failed["stop_reason"] = "one or more shots failed"
+                    failed["shots"] = report.get("shots", {})
+                    write_json(path, failed)
+                    return failed
+
+                def finish_shot(reason: str):
+                    exhaustion_now = (exc.evidence or {}).get("h3_exhaustion") if isinstance(exc, StageFailure) else None
+                    shot_id = _shot_id_from_failure(exc, exhaustion_now) if isinstance(exc, StageFailure) else None
+                    category = classify_shot_failure(categories, exhaustion_now)
+                    stage_name = "still" if stage == "4_stills" else "h3_video"
+                    already_failed = bool(shot_id) and (report.get("shots") or {}).get(shot_id, {}).get("status") == "failed"
+                    if shot_id:
+                        mark_shot_failed(report, shot_id, category, reason, stage_name)
+                    failed["shots"] = report.get("shots", {})
+                    failed["stop_reason"] = reason
+                    write_json(path, failed)
+                    if (not already_failed and stage in {"4_stills", "5_h3"} and shot_id
+                            and open_shot_ids(film, report)):
+                        return "resume"
+                    return failed
+
+                def resume_stage(stage_name: str):
+                    nonlocal start_at, previous_stages
+                    start_at = selected.index(stage_name)
+                    previous_stages = report["stages"].copy()
+                    for downstream in selected[start_at:]:
+                        report["stages"][downstream] = {
+                            "status": "pending", "attempts": previous_stages[downstream]["attempts"],
+                        }
+                    report["verdict"] = "RUNNING"
+                    write_json(path, report)
+
+                if stage == "4_stills" and isinstance(exc, StageFailure):
+                    shot_id = _shot_id_from_failure(exc, None)
+                    category = classify_shot_failure(categories, None)
+                    decision = route_shot_failure(
+                        (report.get("shots") or {}).get(shot_id) if shot_id else None, category,
+                        closeness=value, allow_action_swap=allow_action_swap, stage="still", categories=categories)
+                    if (decision["rollback"] == "still_action" and shot_id
+                            and _apply_still_action_rollback(film, shot_id, str(exc))):
+                        note_shot_rollback(report, shot_id, "still_action", still=True)
+                        write_json(path, report)
+                        resume_stage("4_stills")
+                        continue
+                    outcome = finish_shot(decision["reason"] or str(exc))
+                    if outcome == "resume":
+                        resume_stage(stage)
+                        continue
+                    return outcome
                 if stage != "5_h3" or not isinstance(exc, StageFailure):
                     return failed
 
@@ -4332,8 +5229,27 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                     state = pipeline.load(film)
                     previous_repair = state.get("vo_pronunciation_repair")
                     exhaustion = (exc.evidence or {}).get("h3_exhaustion")
-                    if exhaustion and exhaustion.get("speech_i2v"):
-                        return failed
+                    sync_video_attempt_ledger(film, report)
+                    if categories == ["prompt_lint"] or (exhaustion and exhaustion.get("shot_stopped")):
+                        shot_id = _shot_id_from_failure(exc, exhaustion)
+                        category = classify_shot_failure(categories, exhaustion)
+                        decision = route_shot_failure(
+                            (report.get("shots") or {}).get(shot_id) if shot_id else None, category,
+                            closeness=value, allow_action_swap=allow_action_swap, stage="h3_video",
+                            categories=categories)
+                        if (decision["rollback"] == "rewrite_beat_action" and shot_id
+                                and "rewrite_beat_action" not in (report.get("shots") or {}).get(shot_id, {}).get(
+                                    "used_rollbacks", [])
+                                and _rewrite_shot_action(film, shot_id, str(exc), provider=provider)):
+                            note_shot_rollback(report, shot_id, "rewrite_beat_action")
+                            write_json(path, report)
+                            resume_stage("5_h3")
+                            continue
+                        outcome = finish_shot(decision["reason"] or str(exc))
+                        if outcome == "resume":
+                            resume_stage("5_h3")
+                            continue
+                        return outcome
                     if exhaustion and exhaustion.get("subclip_chain"):
                         with h3_submit._submission_lock(film):
                             size_findings = _opening_size_findings(exhaustion)
@@ -4360,7 +5276,10 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                                     repair_prepared = True
                                     start_at = 1
                                     pipeline.save(film, state)
-                                elif _prepare_visible_outcome_repair(film, state, exhaustion, provider=provider):
+                                elif (allow_action_swap and _prepare_visible_outcome_repair(
+                                        film, state, exhaustion, provider=provider)):
+                                    if exhaustion.get("shot"):
+                                        note_shot_rollback(report, exhaustion["shot"], "visible_outcome")
                                     start_at = 1
                                 elif _prepare_subclip_part1_i2v_fallback(film, state, exhaustion, asr_exhaustion=True):
                                     start_at = pipeline.STAGE_ORDER.index("5_h3")
@@ -4372,7 +5291,11 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                                     ledger = recovery.load_ledger(film)
                                     recovery.save_ledger(
                                         film, recovery.record_use(ledger, signature, PART1_ASR_I2V, verdict="fail"))
-                                    return failed
+                                    outcome = finish_shot(str(exc))
+                                    if outcome == "resume":
+                                        resume_stage("5_h3")
+                                        continue
+                                    return outcome
                         resume_after = min(resume_after, start_at)
                     else:
                         silenced = False
@@ -4382,6 +5305,8 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                         # New exhaustion can concern a different shot, including after a silent or placement repair.
                         if value == "other" and not silenced and repair_allowed and (exhaustion or not repair_prepared):
                             active_seed = _prepare_vo_repair(film, state, seed)
+                            if state.get("vo_pronunciation_repair") != previous_repair and exhaustion and exhaustion.get("shot"):
+                                note_shot_rollback(report, exhaustion["shot"], "vo_words", video=True)
                         if silenced:
                             start_at = 4
                         elif (state.get("vo_pronunciation_repair") != previous_repair
@@ -4390,8 +5315,13 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                             start_at = 1
                             pipeline.save(film, state)
                         else:
-                            if not exhaustion or exhaustion.get("repeated_speech"):
-                                return failed
+                            if (not exhaustion or exhaustion.get("repeated_speech")
+                                    or exhaustion.get("speech_i2v")):
+                                outcome = finish_shot(str(exc))
+                                if outcome == "resume":
+                                    resume_stage("5_h3")
+                                    continue
+                                return outcome
                             with h3_submit._submission_lock(film):
                                 if value == "other" and _prepare_placement_repair(
                                         film, state, exhaustion, provider=provider):
@@ -4400,7 +5330,11 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                                 elif _prepare_subclip_split(film, state, exhaustion, provider=provider):
                                     start_at = 4
                                 else:
-                                    return failed
+                                    outcome = finish_shot(str(exc))
+                                    if outcome == "resume":
+                                        resume_stage("5_h3")
+                                        continue
+                                    return outcome
                 except ERRORS as repair_error:
                     failed["repair_error"] = str(repair_error)
                     write_json(path, failed)

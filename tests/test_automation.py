@@ -46,7 +46,9 @@ class AutorunTests(unittest.TestCase):
             if stage == "6_assemble":
                 (film / "qa/captioned.mp4").write_bytes(b"assembled video")
 
-        with patch.dict(os.environ, env, clear=True), \
+        kept = {"PATH": os.environ.get("PATH", "")}
+        kept.update(env)
+        with patch.dict(os.environ, kept, clear=True), \
                 patch.object(automation, "_run_stage", side_effect=execute), \
                 patch.object(automation, "generation_attempt_counts", return_value={}), \
                 patch.object(pipeline, "_validate_stage", return_value=[]), \
@@ -220,8 +222,9 @@ class AutorunTests(unittest.TestCase):
                 write_json(path, {"words": words})
 
             with ExitStack() as stack:
-                for name in ("pipeline_require", "_encode_trimmed_clip"):
-                    stack.enter_context(patch.object(assemble_tools, name))
+                stack.enter_context(patch.object(assemble_tools, "pipeline_require"))
+                stack.enter_context(patch.object(assemble_tools, "_encode_trimmed_clip",
+                                                 side_effect=lambda src, dest, *args, **kw: dest.touch()))
                 stack.enter_context(patch.object(assemble_tools, "_has_audio_stream", return_value=False))
                 stack.enter_context(patch.object(assemble_tools, "audio_db_bins", return_value=[]))
                 stack.enter_context(patch.object(
@@ -285,12 +288,20 @@ class AutorunTests(unittest.TestCase):
 
     def test_assembly_stops_after_one_retry_for_missing_asr_or_subprocess(self):
         for failure in (assemble_tools.MissingAssemblyASR("S01: missing ASR JSON"),
-                        subprocess.CalledProcessError(1, ["ffmpeg"])):
+                        subprocess.CalledProcessError(1, ["ffmpeg"]),
+                        FileNotFoundError(2, "missing", "ffprobe")):
             with self.subTest(failure=failure), TemporaryDirectory() as directory:
-                with patch.object(assemble_tools, "assemble_film", side_effect=failure) as run:
-                    with self.assertRaises(type(failure)):
-                        assemble_tools.assemble_with_recovery(Path(directory))
-                self.assertEqual(run.call_count, 2)
+                with (patch.object(assemble_tools, "assemble_film", side_effect=failure) as run,
+                      patch.object(assemble_tools, "_transcribe") as transcribe,
+                      self.assertRaises(type(failure))):
+                    assemble_tools.assemble_with_recovery(Path(directory))
+                if isinstance(failure, assemble_tools.MissingAssemblyASR):
+                    transcribe.assert_called_once()
+                    self.assertEqual(transcribe.call_args.args[1], "S01")
+                    self.assertEqual(run.call_count, 2)
+                else:
+                    transcribe.assert_not_called()
+                    run.assert_called_once()
 
     def test_assembly_visual_lock_failure_is_not_retried(self):
         with TemporaryDirectory() as directory:
@@ -354,6 +365,82 @@ class AutorunTests(unittest.TestCase):
         self.assertEqual(automation.source_lines(asr, rows), ["轻巧", "粉色"])
         with self.assertRaisesRegex(ValueError, "shorter"):
             automation.cut_plan([{"t0": 0, "t1": 1, "kind": "product_demo"}])
+
+    def _assert_pending_stage_five_stops(self, final_result, *, progressing_task=None):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            state = pipeline.blank_state(film.name)
+            state["closeness"] = "other"
+            for stage in pipeline.STAGE_ORDER[:4]:
+                state["stages"][stage]["status"] = "pass"
+            pipeline.save(film, state)
+            pending = {"ok": False, "pending": True, "shot": "S01", "reason": "task still running"}
+            task = film / (progressing_task or "tasks/S01.task.json")
+            task.parent.mkdir(parents=True)
+            write_json(task, {"state": "UNCERTAIN_SUBMIT"})
+            expected_calls = 2
+
+            def generate_step(*args, **kwargs):
+                if generate.call_count == 1:
+                    return pending
+                self.assertLessEqual(generate.call_count, expected_calls)
+                report = automation.read_strict_json(film / automation.REPORT_NAME)
+                self.assertEqual(report["verdict"], "RUNNING")
+                self.assertEqual(report["stages"]["5_h3"]["shot"], pending["shot"])
+                self.assertEqual(report["stages"]["5_h3"]["reason"], pending["reason"])
+                self.assertEqual(pipeline.load(film)["stages"]["5_h3"]["status"], "running")
+                if progressing_task and generate.call_count == 2:
+                    write_json(task, {"state": "SUBMITTED", "task_id": "saved", "poll_started_epoch": 1})
+                    return pending.copy()
+                return final_result or pending.copy()
+
+            with ExitStack() as stack:
+                stack.enter_context(patch.dict(os.environ, {"H3_POLL_TIMEOUT_SEC": "0"}))
+                stack.enter_context(patch.object(pipeline, "_validate_stage", return_value=[]))
+                generate = stack.enter_context(patch.object(
+                    automation, "generate", side_effect=generate_step))
+                repairs = [stack.enter_context(patch.object(automation, name)) for name in dir(automation)
+                           if name.startswith("_prepare_") and name.endswith(
+                               ("_repair", "_redraw", "_fallback", "_split"))]
+
+                result = automation.autorun(film, resume_after=1)
+            self.assertEqual(generate.call_count, expected_calls)
+            self.assertEqual(result["verdict"], "FAIL")
+            self.assertEqual(result["failure_stage"], "5_h3")
+            if progressing_task:
+                self.assertEqual(result["failure_categories"], ["infra_poll_timeout"])
+            elif final_result is None:
+                self.assertEqual(result["failure_categories"], ["submit_missing_task_id"])
+            else:
+                self.assertEqual(result["failure_categories"], ["tool_error"])
+            self.assertEqual(result["stages"]["5_h3"]["status"], "fail")
+            self.assertEqual(pipeline.load(film)["stages"]["5_h3"]["status"], "fail")
+            for repair in repairs:
+                repair.assert_not_called()
+
+    def test_stage_five_pending_and_tool_stop_do_not_start_repair(self):
+        self._assert_pending_stage_five_stops({
+            "ok": False, "shot_stopped": True, "shot": "S01",
+            "attempts": [{"issues": ["task timed out"], "failure_categories": ["tool_error"]}],
+        })
+
+    def test_stage_five_identical_pending_results_stop_without_repair(self):
+        self._assert_pending_stage_five_stops(None)
+
+    def test_stage_five_resumes_when_task_contents_change(self):
+        for task in ("tasks/S01.task.json",
+                     "shots/candidates/S01/subclips/part-01/scope/take-01/take.task.json"):
+            with self.subTest(task=task):
+                self._assert_pending_stage_five_stops(None, progressing_task=task)
+
+    def test_source_words_use_largest_overlap_and_nearest_shot(self):
+        rows = [{"t0": 0, "t1": 4}, {"t0": 4, "t1": 5}, {"t0": 7, "t1": 9}]
+        asr = {"segments": [{"text": "长词空档尾音", "words": [
+            {"text": "长词", "start": 2, "end": 6.5},
+            {"text": "空档", "start": 6.3, "end": 6.5},
+            {"text": "尾音", "start": 9.1, "end": 9.2},
+        ]}]}
+        self.assertEqual(automation.source_lines(asr, rows), ["长词", "", "空档"])
 
     def test_subsecond_source_duration_preserves_the_vo_budget(self):
         row = automation.cut_plan([{"t0": 0, "t1": 3.471, "kind": "product_demo"}])["shots"][0]
@@ -720,7 +807,7 @@ class AutorunTests(unittest.TestCase):
                     self.assertIn("zipper pull", prompt)
                     self.assertIn("third-party logos", prompt)
                 if field in {"same_person", "identity_ok", "identity_match"}:
-                    self.assertIn("exclude loose straps and the carry loop", prompt)
+                    self.assertIn("excluding loose straps, carry loops or detachable accessories", prompt)
                     self.assertIn("do not use a head or torso behind it", prompt)
                 return responses[field], "codex:test"
 

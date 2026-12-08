@@ -130,6 +130,8 @@ def _call_openai_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *,
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         parsed = json.loads(resp.read().decode())
     raw_txt = parsed["choices"][0]["message"]["content"]
+    if raw_txt is None:
+        raise json.JSONDecodeError("VLM review returned no structured content", "", 0)
     return json.loads(raw_txt), f"openai:{model}"
 
 
@@ -337,7 +339,8 @@ def still_result(response: dict, context: dict, *, legacy: bool = False) -> dict
 
 
 def _still_inputs(film: Path, shot: str, still: Path, refs: list[tuple[str, Path]], *, end: bool,
-                  legacy: bool = False) -> dict:
+                  legacy: bool = False,
+                      legacy_scale: bool = False) -> dict:
     source, duration = source_info(film)
     row = shot_row(film, shot)
     start, stop = shot_interval(row, duration)
@@ -356,7 +359,8 @@ def _still_inputs(film: Path, shot: str, still: Path, refs: list[tuple[str, Path
             region["t0"] <= at < region["t1"] for region in regions["product_regions"]),
     }
     if not legacy:
-        inputs["visual_review_schema"] = review_policy.VISUAL_REVIEW_SCHEMA_VERSION
+        inputs["visual_review_schema"] = (review_policy.LEGACY_SCALE_SCHEMA_VERSION if legacy_scale
+                                          else review_policy.VISUAL_REVIEW_SCHEMA_VERSION)
     person = film / "qa/PERSON-LOCK.json"
     if script:
         inputs.update(beats.review_context(row), job=row["job"],
@@ -491,7 +495,8 @@ def _current_still_review_inputs(film: Path, sid: str, entry: dict, kind: str, *
     still = film / "first-frames/h3" / f"{sid}-{kind}.jpg"
     refs, _ = _gather_still_refs(film, sid, omit_canon=historical_canon)
     inputs = _still_inputs(film, sid, still, refs, end=kind == "end",
-                           legacy=review_policy.legacy_visual_review(entry))
+                           legacy=review_policy.legacy_visual_review(entry),
+                           legacy_scale=review_policy.uses_legacy_scale(entry))
     if historical_canon:
         inputs["refs_sha256"].update(historical_canon_hashes(entry["refs_sha256"]))
     return inputs
@@ -525,8 +530,27 @@ def _checked_still_response(film: Path, sid: str, entry: dict, kind: str, inputs
     return response
 
 
+def _independent_still_generation(film: Path, sid: str, entry: dict, generation: dict) -> bool:
+    person = read_strict_json(film / "qa/PERSON-LOCK.json")
+    canon = presenter_canon_ref(film, person)
+    path = bound_raw_path(film, generation)
+    raw = read_strict_json(path)
+    if (not path.name.startswith(f"{sid}-") or not path.stem.endswith("-image-first")
+            or file_sha256(film / "first-frames/h3" / f"{sid}-first.jpg") != generation["still_sha256"]):
+        raise ValueError("Historical canon review lacks matching still generation evidence")
+    inputs = raw["inputs"]
+    if "film_images" in inputs:
+        return not any((film / image).resolve() == canon.resolve() for image in inputs["film_images"])
+    old_canon = set(historical_canon_hashes(entry["refs_sha256"]).values())
+    return "image_sha256" in inputs and not old_canon.intersection(inputs["image_sha256"])
+
+
 def _checked_still(film: Path, sid: str, entry: dict, kind: str) -> dict:
-    inputs = _current_still_review_inputs(film, sid, entry, kind)
+    generation = entry.get("historical_canon_generation")
+    historical = bool(generation and _independent_still_generation(film, sid, entry, generation))
+    if generation and not historical:
+        raise ValueError("Still generation depended on the prior canon")
+    inputs = _current_still_review_inputs(film, sid, entry, kind, historical_canon=historical)
     return _checked_still_response(film, sid, entry, kind, inputs)
 
 
@@ -535,8 +559,13 @@ _STILL_LOCK_DIGESTS = frozenset({"size_lock_sha256", "person_lock_sha256"})
 
 def rebind_still_review(film: Path, sid: str, entry: dict, kind: str, *,
                         lock_digests: frozenset[str] | set[str] = _STILL_LOCK_DIGESTS,
-                        historical_canon: bool = False) -> tuple[dict, dict]:
+                        historical_canon: bool = False, generation: dict | None = None) -> tuple[dict, dict]:
     """Bind a verified PASS to new whole-file lock hashes when its other inputs match."""
+    generation = generation or entry.get("historical_canon_generation")
+    if generation is not None:
+        if not _independent_still_generation(film, sid, entry, generation):
+            raise ValueError("Still generation depended on the prior canon")
+        historical_canon = True
     inputs = _current_still_review_inputs(film, sid, entry, kind, historical_canon=historical_canon)
     old_hashes = {key: entry[key] for key in _STILL_LOCK_DIGESTS & lock_digests & inputs.keys() & entry.keys()
                   if entry[key] != inputs[key]}
@@ -546,15 +575,20 @@ def rebind_still_review(film: Path, sid: str, entry: dict, kind: str, *,
 
     # Verify the original receipt, keeping the current values for every other input.
     response = _checked_still_response(film, sid, entry, kind, {**inputs, **old_hashes})
-    if historical_canon or not old_hashes:
+    if (historical_canon and generation is None) or not old_hashes:
+        if generation is not None and "historical_canon_generation" not in entry:
+            return {**entry, "historical_canon_generation": generation}, response
         return entry, response
     review_id = uuid4().hex
     raw = save_raw(film, sid, review_id, f"still-{kind}", response, entry["provider"], inputs)
-    return {**entry, **inputs, "review_id": review_id, "raw": raw}, response
+    rebound = {**entry, **inputs, "review_id": review_id, "raw": raw}
+    if generation is not None:
+        rebound["historical_canon_generation"] = generation
+    return rebound, response
 
 
 @contextmanager
-def preserve_still_review_bindings(film: Path, shots: set[str]):
+def preserve_still_review_bindings(film: Path, shots: set[str], *, historical: dict | None = None):
     """Carry passing reviews across lock-file updates for other shots."""
     if not shots:
         yield
@@ -569,6 +603,7 @@ def preserve_still_review_bindings(film: Path, shots: set[str]):
         data.pop("updated", None)
         return data
 
+    historical = historical or {}
     contexts = {key: lock_context(path) for key, path in paths.items()}
     digests = {key: file_sha256(path) for key, path in paths.items()}
     review_path = film / VLM_STILL_LOCK_NAME
@@ -576,26 +611,37 @@ def preserve_still_review_bindings(film: Path, shots: set[str]):
     checked = []
     for sid in shots:
         entry = doc["shots"][sid]
-        _checked_still(film, sid, entry, "first")
+        if sid in historical:
+            rebind_still_review(film, sid, entry, "first", generation=historical[sid])
+        else:
+            _checked_still(film, sid, entry, "first")
         checked.append((sid, "first", entry))
         if (shot_row(film, sid).get("generation_mode") or {}).get("mode") == "first_frame":
             end = entry["end"]
-            _checked_still(film, sid, end, "end")
+            if sid in historical:
+                rebind_still_review(film, sid, end, "end", generation=historical[sid])
+            else:
+                _checked_still(film, sid, end, "end")
             checked.append((sid, "end", end))
 
     try:
         yield
     finally:
         changed = {key for key, path in paths.items() if file_sha256(path) != digests[key]}
-        if changed:
+        if changed or historical:
             if any(lock_context(paths[key]) != contexts[key] for key in changed):
                 raise ValueError("Still review lock inputs changed for a passing shot")
+            current = read_strict_json(review_path)
             for sid, kind, entry in checked:
-                if changed.isdisjoint(entry):
+                if changed.isdisjoint(entry) and sid not in historical:
                     continue
-                rebound, _ = rebind_still_review(film, sid, entry, kind, lock_digests=changed)
-                entry.update(rebound)
-            write_json(review_path, doc)
+                options = {"generation": historical[sid]} if sid in historical else {"lock_digests": changed}
+                rebound, _ = rebind_still_review(film, sid, entry, kind, **options)
+                if kind == "first":
+                    current["shots"][sid].update(rebound)
+                else:
+                    current["shots"][sid]["end"].update(rebound)
+            write_json(review_path, current)
 
 
 def validate_vlm_still_review_data(data: dict, film: Path, shots: list) -> list[str]:

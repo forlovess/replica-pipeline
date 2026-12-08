@@ -903,6 +903,29 @@ class RepairWorkflowTests(unittest.TestCase):
             self.assertEqual(meta["direction_sha256"], video_qa.file_sha256(raw))
             self.assertEqual(script_lint.read_strict_json(raw)["inputs"], {"job": self.row["job"]})
             self.assertIn(directions, prompt)
+            original_stamp = stamp.read_bytes()
+            task = self.film / "tasks/saved-direction.task.json"
+            _, _, _, bound = h3_submit._generation_inputs(self.film, self.row, replay_binding=True)
+            error = "Show the zipper pull without moving the bag."
+            vlm_review.write_json(task, {**bound, "acceptance": "FAIL", "task_id": "directions-original",
+                                        "acceptance_error": error, "failure_categories": ["beat_action"]})
+            item = {**bound, "task": str(task.relative_to(self.film)), "task_id": "directions-original", "seed": 83}
+            version, revised, revised_meta = h3_submit._visual_retry_prompt(
+                self.film, self.row, [item], 83, h3_submit.BEAT_PROMPT_VERSION, prompt, bound)
+            revision = h3_submit._direction_revision_path(self.film, self.row, revised_meta["direction_revision"])
+            self.assertTrue(revision.is_file())
+            self.assertEqual(revision.parent, stamp.parent)
+            self.assertEqual(stamp.read_bytes(), original_stamp)
+            self.assertEqual(revised, h3_submit._corrected_prompt(prompt, [error]))
+            self.assertEqual(h3_submit._generation_inputs(self.film, self.row)[0], prompt)
+            restored, _, _, restored_meta = h3_submit._generation_inputs(
+                self.film, self.row, beat_version=version, replay_binding=True, retry_corrections=[error],
+                direction_revision=revised_meta["direction_revision"])
+            self.assertEqual((restored, restored_meta), (revised, revised_meta))
+            legacy, _, _, legacy_meta = h3_submit._generation_inputs(
+                self.film, self.row, beat_version=version, replay_binding=True, retry_corrections=[error])
+            self.assertEqual(legacy, revised)
+            self.assertEqual(legacy_meta["prompt_sha256"], revised_meta["prompt_sha256"])
             changed = {**self.row, "job": "展示拉链。"}
             shutil.copyfile(stamp, h3_submit._direction_path(self.film, changed))
             with self.assertRaisesRegex(ValueError, "differ from the locked beat plan"):
@@ -1002,7 +1025,8 @@ class RepairWorkflowTests(unittest.TestCase):
         self.assertEqual(current["task_id"], "replacement")
         self.assertEqual(current["state"], "NEEDS_ACCEPTANCE")
         self.assertNotEqual(current.get("acceptance"), "PASS")
-        self.assertEqual(current["prompt_sha256"], saved["prompt_sha256"])
+        self.assertTrue(current["generic_carry"])
+        self.assertNotEqual(current["prompt_sha256"], saved["prompt_sha256"])
         self.assertEqual(current["frame_sha256"], video_qa.file_sha256(self.still))
         self.assertEqual(current["image_sha256"], [current["frame_sha256"], *saved["image_sha256"][1:]])
         self.assertEqual(video.read_bytes(), b"replacement video")
@@ -1053,7 +1077,7 @@ class RepairWorkflowTests(unittest.TestCase):
                         silent=False, spoken="你看这个包。", speech_pace="fast")
         self._mode("beat")
         base_seed = 20281148
-        original, _, _, _ = h3_submit._generation_inputs(self.film, self.row, beat_version=8)
+        original, _, _, _ = h3_submit._generation_inputs(self.film, self.row, beat_version=8, generic_carry=True)
         issues = ["0.000s: the bag is cropped.", "The bag is cut off at the left edge."]
 
         stack = self._mock_generation_media()
@@ -1532,10 +1556,14 @@ class RepairWorkflowTests(unittest.TestCase):
         bootstrap = self.film / "shots/S01.mp4"
         bootstrap.write_bytes(b"bootstrap video")
         voice = self.film / "qa/S01-voice.wav"
-        voice.write_bytes(b"voice bank")
+        import wave
+
+        with wave.open(str(voice), "wb") as audio:
+            audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            audio.writeframes(bytes(32000))
         write_json(self.film / "qa/VOICE-LOCK.json", {
             "source_shot": "S01", "source_sha256": video_qa.file_sha256(bootstrap),
-            "wav": "qa/S01-voice.wav", "wav_sha256": video_qa.file_sha256(voice),
+            "wav": "qa/S01-voice.wav", "wav_sha256": video_qa.file_sha256(voice), "trim_start_sec": 0,
         })
         directions = "Hold the bag in front of the camera."
         with mock.patch.object(h3_submit, "invoke_vlm", return_value=({"directions": directions}, "codex:test")):
@@ -1591,12 +1619,14 @@ class RepairWorkflowTests(unittest.TestCase):
         self.assertEqual(state["image_sha256"], meta["image_sha256"])
         prompt = submissions[0]["prompt"]
         self.assertEqual([body["prompt"] for body in submissions], [prompt] * 4)
-        self.assertEqual(prompt, "\n".join(line for line in previous_prompt.splitlines() if "<Audio 1>" not in line))
+        expected, _, _, _ = h3_submit._generation_inputs(
+            self.film, self.row, beat_version=h3_submit.BEAT_SYLLABLE_NOVOICE_VERSION, generic_carry=True)
+        self.assertEqual(prompt, expected)
         for body in submissions:
             self.assertNotIn("referenceAudiosBase64", body)
             self.assertEqual([base64.b64decode(image) for image in body["referenceImagesBase64"]], [b"first", b"product"])
         self.assertIn(directions, prompt)
-        self.assertIn(h3_submit.beats.carry_direction(self.row), prompt)
+        self.assertIn("Follow the described action and opening pose", prompt)
         self.assertIn("Maintain the specified shot size throughout.", prompt)
         self.assertIn("Speak only that single tagged syllable, immediately and alone, and do not add any other word.", prompt)
         self.assertEqual(script_lint.extract_dialogue_segments(prompt), ["从"])
@@ -1708,13 +1738,15 @@ class RepairWorkflowTests(unittest.TestCase):
         self.still.write_bytes(b"changed still")
         with mock.patch.dict(os.environ, {"REPLICA_H3_SIZE": "480x864"}):
             result = h3_submit.recheck_candidates(self.film)
-        self.assertFalse(result["ok"])
-        self.assertEqual(len(result["shots"]["S01"]["failures"]), 2)
-        for issues in result["shots"]["S01"]["failures"].values():
-            self.assertIn("generation inputs changed", issues[0])
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["shots"]["S01"]["failures"], {})
+            for item in candidates.load_candidates(self.film)["shots"]["S01"]["items"]:
+                explicit = h3_submit.recheck_candidates(self.film, candidate=item["candidate_id"])
+                issues, = explicit["shots"]["S01"]["failures"].values()
+                self.assertIn("generation inputs changed", issues[0])
         request.assert_not_called()
 
-    def test_generate_starts_fresh_attempts_after_size_change(self):
+    def test_generate_does_not_reset_attempts_after_size_change(self):
         self._assets()
         self._mode("motion")
         stack = self._mock_generation_media()
@@ -1729,11 +1761,13 @@ class RepairWorkflowTests(unittest.TestCase):
                 self._archive_attempt(f"old movie {attempt}".encode(), attempt)
         with mock.patch.dict(os.environ, {"REPLICA_H3_SIZE": "480x864"}):
             result = h3_submit.generate(self.film)
-        self.assertTrue(result["complete"])
-        payload = request.call_args_list[0].args[3]
-        self.assertEqual((payload["seed"], payload["width"], payload["height"]), (83, 480, 864))
-        task = json.loads((self.film / "tasks/S01.task.json").read_text())
-        self.assertEqual(task["h3_size"], {"width": 480, "height": 864})
+        self.assertFalse(result["ok"])
+        request.assert_not_called()
+        self.assertGreaterEqual(
+            h3_submit.video_attempts_used(
+                self.film, "S01", candidates.load_candidates(self.film)["shots"]["S01"]["items"]),
+            h3_submit.MAX_ATTEMPTS)
+        self.assertFalse(result.get("complete"))
 
     def test_recheck_promotes_first_passing_candidate_through_normal_gates(self):
         video = self._assets()
@@ -1802,7 +1836,7 @@ class RepairWorkflowTests(unittest.TestCase):
         stack = self._mock_generation_media()
         model = stack.enter_context(mock.patch.object(shot_review, "invoke_vlm", side_effect=[
             (pair_response(6, good=False), "codex:cli"), (product_response(6), "codex:cli"),
-        ] * 2 + [(pair_response(6), "codex:cli"), (product_response(6), "codex:cli")]))
+        ] + [(pair_response(6), "codex:cli"), (product_response(6), "codex:cli")]))
         request = stack.enter_context(mock.patch.object(h3_submit, "req", side_effect=[
             b'{"taskId":"next"}', b'{"status":"SUCCEEDED"}', b'new movie',
         ]))
@@ -1818,7 +1852,7 @@ class RepairWorkflowTests(unittest.TestCase):
         self.assertEqual(index["items"][0]["candidate_id"], first["candidate_id"])
         self.assertEqual(index["active"], "S01-attempt002")
         self.assertEqual(request.call_args_list[0].args[3]["seed"], 1083)
-        self.assertEqual(model.call_count, 6)
+        self.assertEqual(model.call_count, 4)
 
     def test_recovered_comfy_output_enters_normal_acceptance(self):
         video = self._assets()
@@ -1926,8 +1960,7 @@ class RepairWorkflowTests(unittest.TestCase):
     def test_uncertain_submission_blocks_other_shots(self):
         task = self.film / "tasks/S01.task.json"
         write_json(task, {"state": "UNCERTAIN_SUBMIT", "task_id": None})
-        with self.assertRaisesRegex(ValueError, "Active task exists"):
-            h3_submit.active_task_guard(task.parent, task.with_name("S02.task.json"))
+        self.assertEqual(h3_submit.active_task_guard(task.parent, task.with_name("S02.task.json")), task)
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
     def test_real_stage_gates_accept_a_mock_render_using_canon_scale(self):
@@ -1994,14 +2027,14 @@ class RepairWorkflowTests(unittest.TestCase):
         ):
             args = argparse.Namespace(film=self.film, shot=None, seed=83, provider="auto")
             self.assertEqual(pipeline.cmd_generate(args), 0)
-        candidates.archive_current_shot(self.film, "S01", clear_active=True)
+        archived = candidates.archive_current_shot(self.film, "S01", clear_active=True)
         with (
             mock.patch.object(h3_submit, "req", side_effect=AssertionError("unexpected H3 request")),
             mock.patch.object(shot_review, "invoke_vlm", side_effect=[
                 (pair_response(6), "codex:cli"), (product_response(6), "codex:cli")
             ]),
         ):
-            args = argparse.Namespace(film=self.film, shot=["S01"], provider="auto")
+            args = argparse.Namespace(film=self.film, shot=["S01"], provider="auto", candidate=archived["candidate_id"])
             self.assertEqual(pipeline.cmd_recheck_candidates(args), 0)
         self.assertEqual(pipeline.cmd_gate_check(argparse.Namespace(film=self.film, stage="5_h3")), 0)
         result = assemble_tools.assemble_film(self.film, allow_uncaptioned=True, width=144, height=256)

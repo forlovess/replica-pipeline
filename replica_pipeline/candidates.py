@@ -171,6 +171,8 @@ def archive_current_shot(
     }
     if "failure_categories" in task_meta:
         entry["failure_categories"] = task_meta["failure_categories"]
+    if "speech_prompt_sha256" in task_meta:
+        entry["speech_prompt_sha256"] = task_meta["speech_prompt_sha256"]
     if "beat_input_binding" in task_meta:
         entry["beat_input_binding"] = task_meta["beat_input_binding"]
     if ("beat_input_binding" in task_meta and task_meta.get("acceptance") == "FAIL"

@@ -375,11 +375,13 @@ def validate_vo_density(film: Path, *, remake_text: str | None = None) -> list[s
     if source.is_file() and source.stat().st_size and script.is_file() and script.stat().st_size:
         try:
             spec = read_strict_json(source)
-            actual_src = (sum(len(speech_chars(row["beat"]["source_line"])) for row in beats.film_plan_base(film)["shots"])
-                          if beats.script_film(film) else
-                          len(_source_transcript(film / (spec.get("asr_path") or "qa/source-asr.json"))))
-            text = script.read_text()
             rows = read_strict_json(film / "qa/REBEAT-PLAN.json")["shots"] if beats.script_film(film) else []
+            if rows:
+                base = beats.saved_film_plan_base(film, rows)
+                actual_src = sum(len(speech_chars(row["beat"]["source_line"])) for row in base["shots"])
+            else:
+                actual_src = len(_source_transcript(film / (spec.get("asr_path") or "qa/source-asr.json")))
+            text = script.read_text()
             if any("visible_outcome_repair" in row for row in rows):
                 if remake_text is None:
                     remake_text = text
@@ -664,7 +666,7 @@ def _generated_evidence(film: Path, stage: str) -> dict:
             source_rows = adaptation_inputs.get("source_rows")
             script = beats.script_film(film)
             if script:
-                base = beats.film_plan_base(film)
+                base = beats.saved_film_plan_base(film, rows)
                 expected_lines = [row["beat"]["source_line"] for row in base["shots"]]
                 expected_source_rows = [{**row, "asr": line, "source_chars": len(speech_chars(line))}
                                         for row, line in zip(base["shots"], expected_lines)]
@@ -736,7 +738,13 @@ def _generated_evidence(film: Path, stage: str) -> dict:
                 if label in row:
                     bind(row[label])
     elif stage == "4_stills":
+        if __package__:
+            from .vlm_review import VLM_STILL_LOCK_NAME, _independent_still_generation, historical_canon_hashes
+        else:
+            from vlm_review import VLM_STILL_LOCK_NAME, _independent_still_generation, historical_canon_hashes
+
         rows = read_strict_json(film / "qa/REBEAT-PLAN.json")["shots"]
+        still_reviews = read_strict_json(film / VLM_STILL_LOCK_NAME)["shots"]
         product, size, person = [read_strict_json(film / f"qa/{name}.json")
                                  for name in ("STILL-PRODUCT-LOCK", "SIZE-LOCK", "PERSON-LOCK")]
         if "presenter_evidence" in person:
@@ -750,7 +758,17 @@ def _generated_evidence(film: Path, stage: str) -> dict:
             bind(evidence)
             raw = read_strict_json(bound_raw_path(film, evidence))
             legacy = review_policy.legacy_visual_review(raw["inputs"])
-            inputs, _, _, _, _ = still_lock_inputs(film, row, legacy=legacy)
+            review = still_reviews.get(sid, {})
+            generation = review.get("historical_canon_generation")
+            canon = None
+            if generation is not None:
+                if not _independent_still_generation(film, sid, review, generation):
+                    raise ValueError(f"{sid}: archived still review depended on the prior canon")
+                bind(generation)
+                canon = historical_canon_hashes(raw["inputs"]["refs_sha256"])
+            inputs, _, _, _, _ = still_lock_inputs(
+                film, row, legacy=legacy, legacy_scale=review_policy.uses_legacy_scale(raw["inputs"]),
+                historical_canon=canon)
             response = raw["response"]
             decision = review_policy.still_review(response, inputs, legacy=legacy)
             mode = response["scale"]["mode"]
@@ -1142,7 +1160,8 @@ def cmd_recheck_candidates(args: argparse.Namespace) -> int:
     except ImportError:
         from h3_submit import recheck_candidates
     film = Path(args.film).resolve()
-    result = recheck_candidates(film, shots=args.shot, provider=args.provider)
+    options = {"candidate": args.candidate} if getattr(args, "candidate", None) else {}
+    result = recheck_candidates(film, shots=args.shot, provider=args.provider, **options)
     print(json.dumps(result, ensure_ascii=False))
     status = 0
     if result["complete"]:
@@ -1223,8 +1242,9 @@ def cmd_automation(args: argparse.Namespace) -> int:
         if args.cmd == "autorun":
             result = automation.autorun(film, source=Path(args.source) if args.source else None, product_kit=kit,
                                         provider=args.provider, seed=args.seed, assemble=args.assemble,
-                                        closeness=args.closeness, through_stage=args.through_stage)
-            ok = result["verdict"] == "PASS"
+                                        closeness=args.closeness, through_stage=args.through_stage,
+                                        allow_action_swap=getattr(args, "allow_action_swap", False))
+            ok = result["verdict"] in {"PASS", "RUNNING"}
         else:
             with automation.run_lock(film / "qa/.autorun.lock"):
                 if kit:
@@ -1614,6 +1634,7 @@ def main() -> int:
     p.add_argument("film")
     p.add_argument("--shot", action="extend", nargs="+")
     p.add_argument("--provider", choices=("auto", "codex", "openai"), default="auto")
+    p.add_argument("--candidate")
     p.set_defaults(func=cmd_recheck_candidates)
 
     p = sub.add_parser("audit-batch")
@@ -1670,6 +1691,8 @@ def main() -> int:
             p.add_argument("--assemble", action="store_true")
             p.add_argument("--closeness", choices=("other", "own"))
             p.add_argument("--through-stage", type=int, choices=range(1, 6), default=5)
+            p.add_argument("--allow-action-swap", action="store_true",
+                           help="Allow replacing an action that cannot be shown with a visible outcome")
         if name == "make-stills":
             p.add_argument("--attempts", type=int)
 

@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -55,9 +56,19 @@ def _request(base: str, key: str, path: str, *, method: str = "GET", payload=Non
     return urllib.request.urlopen(request, timeout=300)
 
 
-def _json_request(base, key, path, **kwargs) -> dict:
-    with _request(base, key, path, **kwargs) as response:
-        raw = response.read()
+def _json_request(base, key, path, *, on_response=None, **kwargs) -> dict:
+    try:
+        with _request(base, key, path, **kwargs) as response:
+            if on_response is not None:
+                on_response(None)
+            raw = response.read()
+    except urllib.error.HTTPError as exc:
+        if on_response is not None:
+            on_response(None)
+            on_response(exc.read().decode("utf-8", errors="replace"))
+        raise
+    if on_response is not None:
+        on_response(raw.decode("utf-8", errors="replace"))
     if not raw:
         return {}
     envelope = json.loads(raw)
@@ -168,7 +179,9 @@ def run_superres(film: Path, *, base_url: str | None = None, resume: bool = Fals
         journal = read_strict_json(task_path) if task_path.is_file() else {}
         tasks = journal.get("tasks", {})
         task = tasks.get(digest)
-        if task and resume and not base:
+        if task is None and journal.get("input_sha256") == digest:
+            task = {key: value for key, value in journal.items() if key != "tasks"}
+        if task and not base:
             base = task["base_url"]
         url = urlsplit(base)
         if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password or url.query or url.fragment:
@@ -182,18 +195,42 @@ def run_superres(film: Path, *, base_url: str | None = None, resume: bool = Fals
         if task:
             if base != task["base_url"]:
                 raise ValueError("superres task already exists on a different service; use its original URL")
-            if not task.get("task_id"):
-                raise ValueError("superres task creation is uncertain; recover task_id before retrying")
         else:
             task = {"input_sha256": digest, "input_bytes": size, "base_url": base, "state": "CREATING"}
             save()
-            response = _json_request(base, key, "/v1/upscales", method="POST", payload={"filename": source.name, "scale": 2})
-            try:
-                task_id = str(UUID(response["taskId"]))
-            except (KeyError, ValueError, TypeError, AttributeError) as exc:
-                raise ValueError("superres creation response lacked a valid taskId; do not repeat POST") from exc
-            task.update(task_id=task_id, state="UPLOADING")
-            save()
+        if not task.get("task_id"):
+            if "creation_response" not in task:
+                for field in ("response", "create_response"):
+                    if field in task:
+                        task["creation_response"] = task[field]
+                        save()
+                        break
+            if "creation_response" not in task and task.get("state") == "CREATING":
+                def save_response(body):
+                    task["creation_response"] = body
+                    save()
+
+                response = _json_request(base, key, "/v1/upscales", method="POST",
+                                         payload={"filename": source.name, "scale": 2}, on_response=save_response)
+                save_response(response)
+            response = task.get("creation_response")
+            if isinstance(response, str):
+                try:
+                    response = json.loads(response)
+                except ValueError:
+                    response = None
+            if isinstance(response, dict):
+                response = response.get("data", response)
+            for field in ("taskId", "task_id", "id"):
+                try:
+                    task_id = str(UUID(response[field]))
+                except (KeyError, ValueError, TypeError, AttributeError):
+                    continue
+                task.update(task_id=task_id, state="UPLOADING")
+                save()
+                break
+            else:
+                raise ValueError("superres creation response lacked a valid taskId; do not repeat POST")
         endpoint = "/v1/upscales/" + str(UUID(task["task_id"]))
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:

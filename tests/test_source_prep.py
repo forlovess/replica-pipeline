@@ -9,7 +9,7 @@ from replica_pipeline.video_qa import file_sha256
 
 
 class SourceStemCacheTests(unittest.TestCase):
-    def test_partial_stems_are_removed_before_separation(self):
+    def test_partial_stems_are_preserved_when_separation_fails(self):
         for stale in (("source-vocals.wav",), ("bgm.wav",), ("source-vocals.wav", "bgm.wav")):
             with self.subTest(stale=stale), tempfile.TemporaryDirectory() as directory:
                 film = Path(directory)
@@ -21,8 +21,10 @@ class SourceStemCacheTests(unittest.TestCase):
                     (qa / name).write_bytes(b"partial")
 
                 def check_cleanup(*args, **kwargs):
-                    self.assertFalse((qa / "source-vocals.wav").exists())
-                    self.assertFalse((qa / "bgm.wav").exists())
+                    for name in ("source-vocals.wav", "bgm.wav"):
+                        self.assertEqual((qa / name).exists(), name in stale)
+                        if name in stale:
+                            self.assertEqual((qa / name).read_bytes(), b"partial")
                     raise InterruptedError
 
                 with (
@@ -55,8 +57,8 @@ class SourceStemCacheTests(unittest.TestCase):
             (film / audio_stem.STEM_MANIFEST_NAME).write_text(json.dumps(manifest))
 
             def check_cleanup(*args):
-                self.assertFalse(vocals.exists())
-                self.assertFalse(bgm.exists())
+                self.assertEqual(vocals.read_bytes(), b"vocals")
+                self.assertEqual(bgm.read_bytes(), b"corrupted")
                 raise InterruptedError
 
             with patch.object(audio_stem, "probe_audio_stream", side_effect=check_cleanup) as probe:
@@ -107,6 +109,54 @@ class SourcePrepResumeTests(unittest.TestCase):
                 hypit_bridge.prepare_source(film, source, script=True, extract_bgm=False)
                 self.assertEqual(json.loads(cuts_path.read_text())["cuts"], [{"t": 6}])
                 self.assertEqual(probe.call_count, 2)
+
+    def test_saved_legacy_cuts_replay_without_a_checkpoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            source = film / "source.mp4"
+            source.write_bytes(b"source")
+            path = film / "qa/cuts.json"
+            path.parent.mkdir()
+            saved = b'{ "cuts": [2, 5] }\n'
+            path.write_bytes(saved)
+            with (patch.object(hypit_bridge, "probe_source_video", return_value={"duration": 8}),
+                  patch.object(hypit_bridge, "detect_source_boundaries") as detector,
+                  patch.object(hypit_bridge, "build_source_overview")):
+                result = hypit_bridge.prepare_source(film, source, script=True, extract_bgm=False)
+            self.assertEqual(result["cuts_count"], 2)
+            self.assertEqual(path.read_bytes(), saved)
+            detector.assert_not_called()
+
+    def test_reviews_only_new_ambiguous_cuts_and_replays_the_saved_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            source = film / "source.mp4"
+            source.write_bytes(b"source")
+            candidates = [{"t": 1, "score": .3, "decision": "ambiguous"},
+                          {"t": 2, "score": .4, "decision": "cut"},
+                          {"t": 3, "score": .2, "decision": "motion"},
+                          {"t": 4, "score": .3, "decision": "ambiguous"}]
+
+            def detect(_source, *, threshold, evidence):
+                evidence.extend(candidates)
+                return [{"t": 2, "score": .4}]
+
+            with (patch.object(hypit_bridge, "probe_source_video", return_value={"duration": 8}),
+                  patch.object(hypit_bridge, "detect_source_boundaries", side_effect=detect) as detector,
+                  patch.object(hypit_bridge, "extract_video_jpeg", side_effect=lambda _source, dest, **_kw: dest),
+                  patch.object(hypit_bridge, "build_source_overview"),
+                  patch("replica_pipeline.vlm_review.invoke_vlm", side_effect=[
+                      ({"cut": True}, "codex:test"), ({"cut": False}, "codex:test"),
+                  ]) as review):
+                hypit_bridge.prepare_source(film, source, script=True, extract_bgm=False)
+                path = film / "qa/cuts.json"
+                saved = path.read_bytes()
+                self.assertEqual(json.loads(saved)["cuts"], [{"t": 2, "score": .4}])
+                self.assertEqual(json.loads(saved)["candidates"], candidates)
+                hypit_bridge.prepare_source(film, source, script=True, extract_bgm=False)
+                self.assertEqual(path.read_bytes(), saved)
+                detector.assert_called_once()
+                self.assertEqual(review.call_count, 2)
 
     def test_completed_stems_and_asr_are_reused_while_artifacts_exist(self):
         with tempfile.TemporaryDirectory() as directory:

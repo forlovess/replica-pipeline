@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -325,8 +326,6 @@ def extract_source_stems(
         if cached is not None:
             return cached
 
-    vocals_dest.unlink(missing_ok=True)
-    bgm_dest.unlink(missing_ok=True)
     audio_info = probe_audio_stream(source)
     if not audio_info["has_audio"]:
         payload = {
@@ -341,7 +340,12 @@ def extract_source_stems(
             "reason": "source video has no audio track",
             "extracted_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
-        manifest_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        with tempfile.TemporaryDirectory(prefix=".stem-split-", dir=qa_dir) as directory:
+            pending = Path(directory) / manifest_p.name
+            pending.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            pending.replace(manifest_p)
+        vocals_dest.unlink(missing_ok=True)
+        bgm_dest.unlink(missing_ok=True)
         return payload
 
     chosen_engine, cmd_prefix = resolve_stem_engine(engine)
@@ -364,14 +368,15 @@ def extract_source_stems(
                 src_wav, work_dir, channels=int(audio_info["channels"])
             )
 
-        _normalize_stereo_wav(voc_cand, vocals_dest)
+        new_vocals = work_dir / vocals_dest.name
+        new_bgm = work_dir / bgm_dest.name
+        _normalize_stereo_wav(voc_cand, new_vocals)
         metrics = evaluate_bgm_track(bgm_cand)
         if metrics["usable_bgm"]:
-            _normalize_stereo_wav(bgm_cand, bgm_dest)
+            _normalize_stereo_wav(bgm_cand, new_bgm)
             bgm_rel: str | None = BGM_REL
-            bgm_sha: str | None = file_sha256(bgm_dest)
+            bgm_sha: str | None = file_sha256(new_bgm)
         else:
-            bgm_dest.unlink(missing_ok=True)
             bgm_rel = None
             bgm_sha = None
 
@@ -384,14 +389,23 @@ def extract_source_stems(
             "engine": chosen_engine,
             "model": model if chosen_engine == "demucs" else None,
             "vocals": VOCALS_REL,
-            "vocals_sha256": file_sha256(vocals_dest),
+            "vocals_sha256": file_sha256(new_vocals),
             "bgm": bgm_rel,
             "bgm_sha256": bgm_sha,
             "usable_bgm": bool(metrics["usable_bgm"]),
             "bgm_metrics": metrics,
             "extracted_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
-        manifest_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        if file_sha256(source) != src_sha:
+            raise ValueError("Source changed during stem separation")
+        manifest = work_dir / manifest_p.name
+        manifest.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        new_vocals.replace(vocals_dest)
+        if bgm_rel:
+            new_bgm.replace(bgm_dest)
+        else:
+            bgm_dest.unlink(missing_ok=True)
+        manifest.replace(manifest_p)
         return payload
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

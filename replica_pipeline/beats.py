@@ -128,6 +128,30 @@ def carry_direction(row: dict, *, film: Path | None = None, is_backpack: bool | 
     return BACKPACK_CARRY_DIRECTION
 
 
+def kit_carry_direction(row: dict, size: dict) -> str:
+    specs = [size[key].strip() for key in ("worn_rule", "phrase", "user_spec_text")
+             if isinstance(size.get(key), str) and size[key].strip()]
+    beat = row.get("beat") or {}
+    action = "\n".join(str(value or "") for value in (
+        beat.get("action_category"), beat.get("subject"), beat.get("copy_visual_sync"),
+        beat.get("opening_composition"), row.get("job"),
+    )).casefold()
+    worn = re.search(r"穿戴|佩戴|上身展示|上身效果|背戴|\b(?:wear(?:s|ing)?|worn|try[- ]on)\b", action)
+    held = re.search(r"手持|手提|提包|\b(?:hand[- ]held|held|lift(?:s|ing|ed)?)\b|"
+                     r"\bhold(?:s|ing)?\b(?! (?:the )?(?:camera|framing|shot|crop|pose)\b)", action)
+    if worn and not held:
+        handling = "Wear the product in the specified fit and position, following the beat."
+    elif held and not worn:
+        handling = "Keep it held as directed with its identifying features visible."
+    else:
+        handling = ("For worn actions, wear the product in the specified fit and position. "
+                    "For hand-held actions, keep it held as directed with its identifying features visible.")
+    direction = f"Follow the described action and opening pose. {handling}"
+    if specs:
+        direction += " Apply these product kit specifications: " + " | ".join(specs)
+    return direction
+
+
 def check_closeness(value: object) -> str:
     if value is None:
         return "other"
@@ -243,16 +267,39 @@ def markdown(sheet: dict) -> str:
 
 def build(film: Path, *, provider: str = "auto") -> dict:
     try:
-        from .automation import ask
-        from .vlm_review import write_json
+        from .automation import StageFailure, ask
+        from .vlm_review import bound_raw_path, save_raw, write_json
     except ImportError:
-        from automation import ask
-        from vlm_review import write_json
+        from automation import StageFailure, ask
+        from vlm_review import bound_raw_path, save_raw, write_json
 
     source, inputs, rows, _ = _source_data(film)
     summaries, reviewed, beat_rows = [], [], []
+    checkpoint = film / "qa/BEAT-SHEET-GROUPS.json"
+    try:
+        groups = read_strict_json(checkpoint)
+    except (OSError, ValueError):
+        groups = {}
     for start in range(0, len(rows), BEATS_PER_REVIEW):
         group = rows[start:start + BEATS_PER_REVIEW]
+        group_inputs = {**inputs, "source_rows": group}
+        key = group[0]["id"]
+        try:
+            evidence = groups[key]
+            raw_path = bound_raw_path(film, evidence)
+            raw = read_strict_json(raw_path)
+            if not raw_path.stem.endswith("-beat-sheet") or any(
+                    raw["inputs"].get(k) != v for k, v in group_inputs.items()):
+                raise ValueError("Beat group inputs changed")
+            result = raw["response"]
+            projected = _materialize(result, group)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        else:
+            reviewed.append(evidence)
+            beat_rows.extend(projected)
+            summaries.append(result["summary"])
+            continue
         prompt = (
             "Analyze a segment of a Chinese commerce video for script and structure replication. Return one beat per "
             "timed row in order. Each has two labeled representative frames, starting with its opening frame. "
@@ -279,17 +326,54 @@ def build(film: Path, *, provider: str = "auto") -> dict:
                                    extract_review_frame(source, at, work / f"{row['id']}-{index}.jpg")))
             sheets = [build_review_sheet(frames[i:i + 12], work / f"sheet-{i}.jpg", cols=6, work=work)
                       for i in range(0, len(frames), 12)]
-            group_inputs = {**inputs, "source_rows": group}
+            remaining = list(range(len(group)))
+            valid = {}
+            summary = None
             feedback = ""
+            history = []
             for attempt in range(3):
-                result, evidence = ask(film, "FILM", "beat-sheet", sheets, prompt + feedback, SCHEMA, provider, group_inputs)
+                requested = [group[i] for i in remaining]
+                request_inputs = {**group_inputs, "source_rows": requested}
                 try:
+                    response, evidence = ask(
+                        film, "FILM", "beat-sheet", sheets, prompt + feedback, SCHEMA, provider, request_inputs)
+                except StageFailure as exc:
+                    if not exc.evidence or attempt == 2:
+                        raise
+                    evidence = exc.evidence
+                    response = read_strict_json(bound_raw_path(film, evidence))["response"]
+                history.append(evidence["raw"])
+                supplied = response.get("summary") if isinstance(response, dict) else None
+                if (isinstance(supplied, dict) and supplied.keys() == DIMENSIONS.keys()
+                        and all(isinstance(v, str) and v.strip() for v in supplied.values())):
+                    summary = summary or supplied
+                details = response.get("beats") if isinstance(response, dict) else None
+                if isinstance(details, list) and len(details) == len(requested):
+                    for index, item in zip(remaining, details):
+                        try:
+                            _materialize({"summary": dict.fromkeys(DIMENSIONS, "valid"), "beats": [item]},
+                                         [group[index]])
+                        except (ValueError, TypeError, KeyError):
+                            continue
+                        valid[index] = item
+                remaining = [i for i in range(len(group)) if i not in valid]
+                if not remaining and summary is not None:
+                    result = {"summary": summary, "beats": [valid[i] for i in range(len(group))]}
                     projected = _materialize(result, group)
+                    if attempt:
+                        from uuid import uuid4
+                        used = evidence["provider"]
+                        raw = save_raw(film, "FILM", uuid4().hex, "beat-sheet", result, used,
+                                       {**group_inputs, "group_responses": history})
+                        evidence = {"provider": used, "raw": raw}
                     break
-                except (ValueError, TypeError, KeyError) as exc:
-                    if attempt == 2:
-                        raise ValueError(f"Invalid beat-sheet after 3 attempts: {exc}") from exc
-                    feedback = f" Correct the response schema or coverage: {exc}."
+                if attempt == 2:
+                    raise ValueError("Invalid beat-sheet after 3 attempts: incomplete summary or invalid beats")
+                ids = ", ".join(group[i]["id"] for i in remaining)
+                feedback = (f" Correct the response schema or coverage. Return beats only for these rows in order: "
+                            f"{ids or 'none'}. Supply the seven-dimension summary.")
+        groups[key] = evidence
+        write_json(checkpoint, groups)
         reviewed.append(evidence)
         beat_rows.extend(projected)
         summaries.append(result["summary"])
@@ -315,8 +399,10 @@ def load(film: Path) -> dict:
 
 def _load_with_asr(film: Path) -> tuple[dict, dict]:
     try:
+        from .automation import source_lines
         from .vlm_review import bound_raw_path
     except ImportError:
+        from automation import source_lines
         from vlm_review import bound_raw_path
 
     sheet = read_strict_json(film / SHEET)
@@ -329,9 +415,21 @@ def _load_with_asr(film: Path) -> tuple[dict, dict]:
     if not isinstance(reviews, list) or len(reviews) != len(groups):
         raise ValueError("BEAT-SHEET: missing raw beat group reviews")
     checked, summaries = [], []
+    legacy_lines = None
+    previous_overlap_lines = None
     for group, evidence in zip(groups, reviews):
         raw_path = bound_raw_path(film, evidence)
         raw = read_strict_json(raw_path)
+        if raw["inputs"].get("source_rows") != group and len(rows) > 1:
+            if previous_overlap_lines is None:
+                previous_overlap_lines = dict(zip((row["id"] for row in rows), source_lines(asr, rows, legacy_overlap=True)))
+            previous_group = [{**row, "source_line": previous_overlap_lines[row["id"]]} for row in group]
+            if raw["inputs"].get("source_rows") == previous_group:
+                group = previous_group
+            else:
+                if legacy_lines is None:
+                    legacy_lines = dict(zip((row["id"] for row in rows), source_lines(asr, rows, legacy_midpoint=True)))
+                group = [{**row, "source_line": legacy_lines[row["id"]]} for row in group]
         expected = {**inputs, "source_rows": group}
         if not raw_path.stem.endswith("-beat-sheet") or any(raw["inputs"].get(k) != v for k, v in expected.items()):
             raise ValueError("BEAT-SHEET raw source inputs changed")
@@ -343,29 +441,70 @@ def _load_with_asr(film: Path) -> tuple[dict, dict]:
     return sheet, asr
 
 
-def plan_base(sheet: dict, selected: str | None = None, *, asr: dict | None = None) -> dict:
+def plan_base(sheet: dict, selected: str | None = None, *, asr: dict | None = None,
+              legacy_midpoint: bool = False, legacy_overlap: bool = False) -> dict:
     try:
-        from .automation import source_lines
+        from .automation import merge_short_intervals, source_lines
     except ImportError:
-        from automation import source_lines
+        from automation import merge_short_intervals, source_lines
 
     value = check_closeness(sheet.get("closeness"))
-    included = [b for b in sheet["beats"] if b["kind"] not in CARD_KINDS and selected in (None, b["id"])]
+    content = [b for b in sheet["beats"] if b["kind"] not in CARD_KINDS]
+    included = [b for b in content if selected in (None, b["id"])]
     if not included:
         raise ValueError("No eligible source beats")
-    rows = []
+    for beat in included:
+        elapsed = beat["t1"] - beat["t0"]
+        if not 0 <= elapsed < math.inf:
+            raise ValueError(f"{beat['id']}: invalid source beat duration {elapsed:g}s")
+    cards = [beat for beat in sheet["beats"] if beat["kind"] in CARD_KINDS]
+    included = merge_short_intervals(included, MIN_SEC, keep_words=True, barriers=cards)
+    parts_by_beat = {}
+    split = set()
     for beat in included:
         start, end = beat["t0"], beat["t1"]
         elapsed = round(end - start, 9)
-        if not MIN_SEC <= elapsed < math.inf:
-            raise ValueError(f"{beat['id']}: {elapsed:g}s source beat exceeds H3 duration limits")
-        parts = [beat]
-        if elapsed > MAX_SEC:
-            count = math.ceil(elapsed / MAX_SEC)
-            edges = [start] + [start + (end - start) * i / count for i in range(1, count)] + [end]
-            parts = [{**beat, "t0": left, "t1": right} for left, right in zip(edges, edges[1:])]
-            for part, line in zip(parts, source_lines(asr or {}, parts)):
-                part["source_line"] = line
+        if elapsed < MIN_SEC:
+            raise ValueError(f"{beat['id']}: source beat is shorter than {MIN_SEC}s")
+        count = math.ceil(elapsed / MAX_SEC)
+        if count == 1:
+            parts_by_beat[beat["id"]] = [dict(beat)]
+            continue
+        edges = [start] + [start + (end - start) * i / count for i in range(1, count)] + [end]
+        parts_by_beat[beat["id"]] = [{**beat, "t0": a, "t1": b} for a, b in zip(edges, edges[1:])]
+        split.add(beat["id"])
+    if split:
+        if legacy_midpoint or legacy_overlap:
+            for sid in split:
+                parts = parts_by_beat[sid]
+                allocation = parts
+                if legacy_overlap:
+                    allocation = [*parts, *(other for other in sheet["beats"] if other["id"] != sid)]
+                lines = source_lines(asr or {}, allocation, legacy_midpoint=legacy_midpoint, legacy_overlap=legacy_overlap)
+                for part, line in zip(parts, lines):
+                    part["source_line"] = line
+        else:
+            allocations = [part for parts in parts_by_beat.values() for part in parts]
+            if selected is not None:
+                allocations += [dict(beat) for beat in content if beat["id"] != selected]
+            order = list(dict.fromkeys(part["id"] for part in sorted(allocations, key=lambda part: part["t0"])))
+            split_groups = []
+            for beat in included:
+                sid = beat["id"]
+                if sid in split:
+                    position = order.index(sid)
+                    neighbors = set(order[max(0, position - 1):position + 2])
+                    indices = {i for i, part in enumerate(allocations) if part["id"] in neighbors}
+                    split_groups.append((beat["t0"], beat["t1"], indices))
+            keep_existing = {i for i, part in enumerate(allocations) if part["id"] not in split}
+            lines = source_lines(asr or {}, allocations, split_groups=split_groups, keep_existing=keep_existing)
+            for part, line in zip(allocations, lines):
+                if part["id"] in split:
+                    part["source_line"] = line
+                elif line:
+                    part["source_line"] += line
+    rows = []
+    for parts in parts_by_beat.values():
         for part in parts:
             left, right = part["t0"], part["t1"]
             rows.append({"id": f"S{len(rows) + 1:02d}", "t0": left, "t1": right, "sec": round(right - left, 9),
@@ -373,10 +512,25 @@ def plan_base(sheet: dict, selected: str | None = None, *, asr: dict | None = No
     return {"source_basis": "beat sheet", "closeness": value, "shots": rows}
 
 
-def film_plan_base(film: Path) -> dict:
+def film_plan_base(film: Path, *, legacy_overlap: bool = False) -> dict:
     sheet, asr = _load_with_asr(film)
     state = read_strict_json(film / STATE) if (film / STATE).is_file() else {}
-    return plan_base(sheet, state.get("selected_beat"), asr=asr)
+    return plan_base(sheet, state.get("selected_beat"), asr=asr, legacy_overlap=legacy_overlap)
+
+
+def saved_film_plan_base(film: Path, rows: list[dict]) -> dict:
+    base = film_plan_base(film)
+
+    def matches(items):
+        return len(rows) == len(items) and all(
+            row.get("beat") == item["beat"] and row.get("id") == item["id"]
+            for row, item in zip(rows, items))
+
+    if not matches(base["shots"]):
+        legacy = film_plan_base(film, legacy_overlap=True)
+        if matches(legacy["shots"]):
+            return legacy
+    return base
 
 
 def review_context(row: dict) -> dict:

@@ -209,7 +209,7 @@ def scan_video(source: Path, cache: Path, provider: str) -> dict:
 def scan_script_video(source: Path, cache: Path, provider: str) -> dict:
     directory = cache / source.name
     if not (directory / "qa/source.json").is_file():
-        prepare_source(directory, source, transcribe=True, project_asr=True, script=True)
+        prepare_source(directory, source, transcribe=True, project_asr=True, script=True, vlm_provider=provider)
     if not (directory / beats.SHEET).is_file():
         beats.build(directory, provider=provider)
     sheet = beats.load(directory)

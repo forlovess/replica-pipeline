@@ -39,6 +39,17 @@ PRODUCT_FLAGS = ("person_consistent", "no_baked_captions", "no_hallucinated_tags
 FRAME_NUMBERS = {"type": "array", "items": {"type": "integer"}}
 ACTION_SAMPLES = ("earlier", "aligned", "later")
 PAIR_REVIEW_ATTEMPTS = 3
+class ReviewSchemaError(ValueError):
+    """The reviewer returned invalid structured output."""
+
+
+def _invoke_shot_review(*args, **kwargs):
+    try:
+        return invoke_vlm(*args, **kwargs)
+    except json.JSONDecodeError as exc:
+        raise ReviewSchemaError(str(exc)) from exc
+
+
 PAIR_SCHEMA = object_schema(
     action_match={"type": "array", "items": object_schema(
         **dict.fromkeys(ACTION_SAMPLES, BOOL), reason={"type": "string"},
@@ -156,7 +167,8 @@ def beat_decision(response: dict, inputs: dict, *, policy: dict | None = None, l
         computed.append(review_policy.issue("beat_duration", f"Decoded duration {inputs['actual_sec']:.3f}s "
                                             f"exceeds the {beats.tolerance(inputs['closeness']):.0%} beat tolerance.",
                                             "Generate at the bound beat duration."))
-    computed.extend(_product_checks(response, count, inputs["size"], policy=policy, legacy=legacy))
+    computed.extend(_product_checks(response, count, inputs["size"], policy=policy, legacy=legacy,
+                                    legacy_carry=review_policy.uses_legacy_scale(inputs)))
     decision = review_policy.evaluate(response["issues"], computed, policy=policy, advisory_reported=advisory)
     decision = review_policy.scope_hook_decision(decision, visual_hook=hook, strict_hook=inputs["strict_hook"])
     return _review_result(decision, [{"product_visible": seen} for seen in visible])
@@ -219,7 +231,8 @@ def _action_matches(pair: dict, windows: list[dict]) -> list[dict]:
     return actions
 
 
-def shot_decision(pair: dict, product: dict, windows: list[dict], size: dict, *, legacy: bool = False) -> dict:
+def shot_decision(pair: dict, product: dict, windows: list[dict], size: dict, *, legacy: bool = False,
+                  legacy_carry: bool = False) -> dict:
     frames = [{"adapted": window["replacement_action"] is not None, "matched_source": None} for window in windows]
     count = len(windows)
     computed = []
@@ -241,15 +254,18 @@ def shot_decision(pair: dict, product: dict, windows: list[dict], size: dict, *,
             raise ValueError(f"invalid {key}")
         if flagged:
             computed.append(review_policy.issue(check, f"{key}: {flagged}", f"Remove residual source {check}."))
-    computed.extend(_product_checks(product, count, size, legacy=legacy))
+    computed.extend(_product_checks(product, count, size, legacy=legacy, legacy_carry=legacy_carry))
     for response in (pair, product):
         if not isinstance(response.get("issues"), list):
             raise ValueError("missing structured shot review issues")
     return _review_result(review_policy.evaluate(pair["issues"] + product["issues"], computed), frames)
 
 
-def _product_checks(product: dict, count: int, size: dict, *, policy: dict | None = None, legacy: bool = False) -> list[dict]:
+def _product_checks(product: dict, count: int, size: dict, *, policy: dict | None = None, legacy: bool = False,
+                    legacy_carry: bool = False) -> list[dict]:
     computed = []
+    if not isinstance(product, dict):
+        raise ValueError("missing structured product review fields")
     identities, scales = product.get("identity_ok"), product.get("scale")
     if not isinstance(identities, list) or len(identities) != count or any(type(value) is not bool for value in identities):
         raise ValueError("missing per-frame identity_ok")
@@ -259,13 +275,14 @@ def _product_checks(product: dict, count: int, size: dict, *, policy: dict | Non
         if not identity:
             computed.append(review_policy.issue("identity", f"frame {i}: identity_ok = false", "Match the target product."))
         computed.extend({**item, "evidence": f"frame {i}: {item['evidence']}"}
-                        for item in review_policy.scale_issues(scale, size, policy=policy, legacy=legacy))
+                        for item in review_policy.scale_issues(scale, size, policy=policy, legacy=legacy, legacy_carry=legacy_carry))
     computed.extend(review_policy.flag_issues(product, dict(zip(PRODUCT_FLAGS, ("person", "captions", "identity")))))
     return computed
 
 
 def _review_inputs(film: Path, row: dict, *, video: Path | None = None,
-                   legacy: bool = False) -> tuple[dict, Path, list[tuple[str, Path]], dict]:
+                   legacy: bool = False,
+                      legacy_scale: bool = False) -> tuple[dict, Path, list[tuple[str, Path]], dict]:
     shot = row["id"]
     source, duration = source_info(film)
     refs, size = _gather_still_refs(film, shot)
@@ -285,7 +302,8 @@ def _review_inputs(film: Path, row: dict, *, video: Path | None = None,
         "refs_sha256": {label: file_sha256(path) for label, path in refs},
     }
     if not legacy:
-        inputs["visual_review_schema"] = review_policy.VISUAL_REVIEW_SCHEMA_VERSION
+        inputs["visual_review_schema"] = (review_policy.LEGACY_SCALE_SCHEMA_VERSION if legacy_scale
+                                          else review_policy.VISUAL_REVIEW_SCHEMA_VERSION)
     person = film / "qa/PERSON-LOCK.json"
     if person.is_file():
         inputs["person_lock_sha256"] = file_sha256(person)
@@ -296,7 +314,8 @@ def _sheet_path(film: Path, shot: str, review_id: str, kind: str) -> Path:
     return film / CONTACT_DIR_NAME / f"{shot}-{review_id}-{kind}.jpg"
 
 
-def _beat_inputs(film: Path, row: dict, video: Path, refs: list, size: dict, *, legacy: bool = False) -> dict:
+def _beat_inputs(film: Path, row: dict, video: Path, refs: list, size: dict, *, legacy: bool = False,
+                      legacy_scale: bool = False) -> dict:
     digest = file_sha256(video)
     try:
         actual = ffprobe_duration(video)
@@ -314,7 +333,8 @@ def _beat_inputs(film: Path, row: dict, video: Path, refs: list, size: dict, *, 
               "size": review_policy.size_context(size), "size_lock_sha256": file_sha256(film / "qa/SIZE-LOCK.json"),
               "refs_sha256": {label: file_sha256(path) for label, path in refs}}
     if not legacy:
-        inputs["visual_review_schema"] = review_policy.VISUAL_REVIEW_SCHEMA_VERSION
+        inputs["visual_review_schema"] = (review_policy.LEGACY_SCALE_SCHEMA_VERSION if legacy_scale
+                                          else review_policy.VISUAL_REVIEW_SCHEMA_VERSION)
     if person.is_file():
         inputs["person_lock_sha256"] = file_sha256(person)
     if "placement_repair" in row:
@@ -387,6 +407,7 @@ def _review_beat(film: Path, row: dict, video: Path, provider: str, *, record: b
         "Give one identity_ok, product_visible and scale entry per generated frame. When product is unseen, "
         "set product_visible false and identity_ok true unless a visibly wrong product appears. "
         f"{PRODUCT_IDENTITY_RULE} {review_policy.SCALE_PROMPT} {OUTFIT_RULE} "
+        f"Apply the kit's worn fit where applicable: {json.dumps(size.get('worn_rule'), ensure_ascii=False)}. "
         f"Presenter casting: {json.dumps(person.get('traits', {}), ensure_ascii=False)}. "
         "Use the generated still and target presenter canon to judge continuity. No presenter is expected in "
         "a product-only beat. Report any baked captions, watermarks and hallucinated attached tags. "
@@ -394,14 +415,20 @@ def _review_beat(film: Path, row: dict, video: Path, provider: str, *, record: b
     )
     invalid = []
     for attempt in range(PAIR_REVIEW_ATTEMPTS):
-        response, used = invoke_vlm([dest], prompt, BEAT_SCHEMA, provider=provider)
+        try:
+            response, used = _invoke_shot_review([dest], prompt, BEAT_SCHEMA, provider=provider)
+        except ReviewSchemaError as exc:
+            if attempt + 1 == PAIR_REVIEW_ATTEMPTS:
+                raise
+            prompt += f" Correct the previous response: {exc}."
+            continue
         raw = save_raw(film, shot, review_id, f"beat-attempt-{attempt + 1}", response, used, inputs)
         try:
             decision = beat_decision(response, inputs)
         except ValueError as exc:
             invalid.append(raw)
             if attempt + 1 == PAIR_REVIEW_ATTEMPTS:
-                raise
+                raise ReviewSchemaError(str(exc)) from exc
             prompt += f" Correct the previous response: {exc}."
         else:
             break
@@ -483,7 +510,14 @@ def review_shot(film: Path, shot: str, *, provider: str = "auto", candidate_vide
         )
         feedback = ""
         for attempt in range(1, PAIR_REVIEW_ATTEMPTS + 1):
-            pair, pair_provider = invoke_vlm([pair_sheet], pair_prompt + feedback, PAIR_SCHEMA, provider=provider)
+            try:
+                pair, pair_provider = _invoke_shot_review(
+                    [pair_sheet], pair_prompt + feedback, PAIR_SCHEMA, provider=provider)
+            except ReviewSchemaError as exc:
+                if attempt == PAIR_REVIEW_ATTEMPTS:
+                    raise
+                feedback = f" Previous response was invalid: {exc}. Review the same sheet and return a complete response."
+                continue
             require_provider(pair_provider)
             try:
                 _action_matches(pair, windows)
@@ -496,11 +530,11 @@ def review_shot(film: Path, shot: str, *, provider: str = "auto", candidate_vide
                     save_raw(film, shot, review_id, f"pair-invalid-{attempt}", pair, pair_provider, invalid_inputs)
                 )
                 if attempt == PAIR_REVIEW_ATTEMPTS:
-                    raise
+                    raise ReviewSchemaError(str(exc)) from exc
                 feedback = f" Previous response was invalid: {exc}. Review the same sheet and return a complete response."
             else:
                 break
-        product, product_provider = invoke_vlm(
+        product, product_provider = _invoke_shot_review(
             [product_sheet],
             f"Top row starts with these references in order: {', '.join(label for label, _ in refs)}. "
             f"Inspect all {count} numbered generated frames in the bottom row. For each in order, give identity_ok "
@@ -527,7 +561,10 @@ def review_shot(film: Path, shot: str, *, provider: str = "auto", candidate_vide
             inputs[f"{kind}_sheet_sha256"] = file_sha256(dest)
     raw = {kind: save_raw(film, shot, review_id, kind, response, pair_provider, inputs)
            for kind, response in (("pair", pair), ("product", product))}
-    decision = shot_decision(pair, product, windows, size)
+    try:
+        decision = shot_decision(pair, product, windows, size)
+    except ValueError as exc:
+        raise ReviewSchemaError(str(exc)) from exc
     entry = {**inputs, **decision, "review_id": review_id, "provider": pair_provider, "raw": raw}
     if invalid_pair_attempts:
         entry["invalid_pair_attempts"] = invalid_pair_attempts
@@ -563,7 +600,8 @@ def _checked_beat_response(film: Path, row: dict, entry: dict, video: Path, *,
     sid = row["id"]
     review_id = _checked_review_id(entry)
     legacy = review_policy.legacy_visual_review(entry)
-    inputs = _beat_inputs(film, row, video, *_beat_refs(film, sid), legacy=legacy)
+    inputs = _beat_inputs(film, row, video, *_beat_refs(film, sid), legacy=legacy,
+                          legacy_scale=review_policy.uses_legacy_scale(entry))
     inputs["beat_sheet_sha256"] = file_sha256(_sheet_path(film, sid, review_id, "beat"))
     recorded = dict(inputs)
     if rebind_locks:
@@ -608,7 +646,8 @@ def checked_review(film: Path, row: dict, entry: dict, *, video: Path | None = N
     review_id = _checked_review_id(entry)
     provider = entry["provider"]
     legacy = review_policy.legacy_visual_review(entry)
-    inputs = _review_inputs(film, row, video=video, legacy=legacy)[0]
+    inputs = _review_inputs(film, row, video=video, legacy=legacy,
+                            legacy_scale=review_policy.uses_legacy_scale(entry))[0]
     if inputs["shot_sha256"] != entry.get("shot_sha256"):
         raise ValueError("shot_sha256 mismatch; video changed since review")
     if "decoded_sample_times" in entry:
@@ -620,7 +659,8 @@ def checked_review(film: Path, row: dict, entry: dict, *, video: Path | None = N
             raise ValueError(f"{key} mismatch; review inputs changed")
     pair, product = (read_raw(film, entry["raw"].get(kind), sid, review_id, kind, provider, inputs)
                      for kind in ("pair", "product"))
-    result = shot_decision(pair, product, inputs["action_windows"], inputs["size"], legacy=legacy)
+    result = shot_decision(pair, product, inputs["action_windows"], inputs["size"], legacy=legacy,
+                           legacy_carry=review_policy.uses_legacy_scale(inputs))
     if any(entry.get(key) != value for key, value in result.items()):
         raise ValueError("status, frame matches or issues differ from raw responses or current policy")
     return result["status"], result["issues"]

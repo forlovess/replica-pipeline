@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -269,15 +270,12 @@ def mix_audio_with_ducking(
 
 
 def _ffmpeg_has_filter(name: str) -> bool:
-    try:
-        out = subprocess.check_output(
-            ["ffmpeg", "-hide_banner", "-filters"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        )
-        return re.search(rf"\b{re.escape(name)}\b", out) is not None
-    except Exception:
-        return False
+    out = subprocess.check_output(
+        ["ffmpeg", "-hide_banner", "-filters"],
+        text=True,
+        stderr=subprocess.DEVNULL,
+    )
+    return re.search(rf"\b{re.escape(name)}\b", out) is not None
 
 
 def _find_pil_runner() -> list[str] | None:
@@ -703,8 +701,7 @@ def _default_phrases_for_shot(film: Path, shot_obj: dict[str, Any]) -> list[dict
 
 
 def _has_audio_stream(video_path: Path) -> bool:
-    try:
-        out = subprocess.check_output(
+    return bool(subprocess.check_output(
             [
                 "ffprobe",
                 "-v",
@@ -719,10 +716,7 @@ def _has_audio_stream(video_path: Path) -> bool:
             ],
             text=True,
             stderr=subprocess.DEVNULL,
-        ).strip()
-        return bool(out)
-    except Exception:
-        return True
+        ).strip())
 
 
 def _encode_trimmed_clip(src: Path, dest: Path, t0: float, t1: float, *, width: int, height: int, mute: bool = False, variation: dict | None = None) -> None:
@@ -916,189 +910,226 @@ def assemble_film(
                      "contrast": round(0.97 + digest[1] / 255 * 0.06, 5),
                      "saturation": round(0.97 + digest[2] / 255 * 0.06, 5)}
 
-    work = film / "qa" / "assemble-work"
-    if work.exists():
-        shutil.rmtree(work)
-    clips_dir = work / "clips"
-    clips_dir.mkdir(parents=True)
-    lock_path = film / "qa/H3-MEANING.json"
-    meaning = read_strict_json(lock_path)["shots"] if not skip_gate else {}
-    inputs = {str(plan_path.relative_to(film)): file_sha256(plan_path)}
+    with tempfile.TemporaryDirectory(prefix=".assemble-", dir=film / "qa") as directory:
+        staging = Path(directory)
+        qa = film / "qa"
+        previous = qa / "assemble-work"
+        work = staging / previous.name
+        clips_dir = work / "clips"
+        clips_dir.mkdir(parents=True)
+        lock_path = film / "qa/H3-MEANING.json"
+        meaning = read_strict_json(lock_path)["shots"] if not skip_gate else {}
+        inputs = {str(plan_path.relative_to(film)): file_sha256(plan_path)}
 
-    timing_shot = _timing_asr[0] if _timing_asr is not None else None
-    trim_jobs: list[tuple[dict[str, Any], Path, Path, list[dict[str, Any]], dict[str, Any], list[dict]]] = []
-    for s in shots:
-        sid = s["id"]
-        src = film / "shots" / f"{sid}.mp4"
-        if not src.is_file():
-            raise FileNotFoundError(f"missing shot video: {src}")
-        inputs[str(src.relative_to(film))] = file_sha256(src)
-        asr_cand = (Path(asr_dir) / f"{sid}.json") if asr_dir else (film / "qa" / "asr" / f"{sid}.json")
-        phrases = _default_phrases_for_shot(film, s)
-        if sid in meaning and phrases:
-            evidence = meaning[sid]
-            if asr_dir is None:
-                asr_cand = film / evidence["asr_path"]
-            if not asr_cand.is_file():
-                raise MissingAssemblyASR(f"{sid}: missing accepted ASR JSON {asr_cand}")
-            if file_sha256(asr_cand) != evidence["asr_sha256"]:
-                raise ValueError(f"{sid}: assembly ASR must match accepted meaning evidence")
-        if _timing_asr is not None and sid == timing_shot:
-            if sid in meaning:
-                spoken = "".join(phrase["spoken"] for phrase in phrases)
-                if speech_chars(spoken) != speech_chars(meaning[sid]["expected_spoken"]):
-                    raise ValueError(f"{sid}: assembly phrases must match accepted spoken text")
+        timing_shot = _timing_asr[0] if _timing_asr is not None else None
+        trim_jobs: list[tuple[dict[str, Any], Path, Path, list[dict[str, Any]], dict[str, Any], list[dict]]] = []
+        for s in shots:
+            sid = s["id"]
+            src = film / "shots" / f"{sid}.mp4"
+            if not src.is_file():
+                raise FileNotFoundError(f"missing shot video: {src}")
+            inputs[str(src.relative_to(film))] = file_sha256(src)
+            asr_cand = (Path(asr_dir) / f"{sid}.json") if asr_dir else (film / "qa" / "asr" / f"{sid}.json")
+            phrases = _default_phrases_for_shot(film, s)
+            if sid in meaning and phrases:
+                evidence = meaning[sid]
+                if asr_dir is None:
+                    asr_cand = film / evidence["asr_path"]
+                if not asr_cand.is_file() and sid != timing_shot:
+                    raise MissingAssemblyASR(f"{sid}: missing accepted ASR JSON {asr_cand}")
+                if asr_cand.is_file() and file_sha256(asr_cand) != evidence["asr_sha256"]:
+                    raise ValueError(f"{sid}: assembly ASR must match accepted meaning evidence")
+            if _timing_asr is not None and sid == timing_shot:
+                if sid in meaning:
+                    spoken = "".join(phrase["spoken"] for phrase in phrases)
+                    if speech_chars(spoken) != speech_chars(meaning[sid]["expected_spoken"]):
+                        raise ValueError(f"{sid}: assembly phrases must match accepted spoken text")
+                if phrases and asr_cand.is_file():
+                    inputs[str(asr_cand.resolve())] = file_sha256(asr_cand)
+                asr_cand = _timing_asr[1]
+            if phrases and not asr_cand.is_file() and (sid == timing_shot or not allow_uncaptioned):
+                raise MissingAssemblyASR(
+                    f"{sid}: shot has spoken phrases ({len(phrases)}) but missing ASR JSON {asr_cand}; "
+                    "provide --asr-dir / hypit transcribe or pass --allow-uncaptioned explicitly"
+                )
             if phrases and asr_cand.is_file():
                 inputs[str(asr_cand.resolve())] = file_sha256(asr_cand)
-            asr_cand = _timing_asr[1]
-        if sid != timing_shot and not asr_cand.is_file() and phrases and shutil.which("hypit"):
-            asr_cand.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run(
-                ["hypit", "transcribe", str(src), "--language", language, "--to", str(asr_cand)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-        if phrases and not asr_cand.is_file() and (sid == timing_shot or not allow_uncaptioned):
-            raise MissingAssemblyASR(
-                f"{sid}: shot has spoken phrases ({len(phrases)}) but missing ASR JSON {asr_cand}; "
-                "provide --asr-dir / hypit transcribe or pass --allow-uncaptioned explicitly"
-            )
-        if phrases and asr_cand.is_file():
-            inputs[str(asr_cand.resolve())] = file_sha256(asr_cand)
-        chars = asr_chars(asr_cand) if phrases and asr_cand.is_file() else []
-        if phrases and not chars and sid == timing_shot:
-            raise ASRTimingMismatch(sid, phrases[0]["spoken"])
-        if phrases and not chars and (not allow_uncaptioned or not skip_gate):
-            raise ValueError(f"{sid}: verified ASR needs usable word timestamps for captions")
-        if timeline:
-            length = timeline["visuals"][len(trim_jobs)]["duration"]
-            win = {"t0": 0.0, "t1": length, "skip_head_chars": 0}
-        elif _has_audio_stream(src):
-            win = detect_trim_window(src, chars)
-        else:
-            sdur = round(ffprobe_duration(src), 3)
-            win = {"t0": 0.0, "t1": sdur, "skip_head_chars": 0, "leading_glitch": None, "duration": sdur}
-        trim_jobs.append((s, src, clips_dir / f"{sid}.mp4", chars, win, phrases))
+            chars = asr_chars(asr_cand) if phrases and asr_cand.is_file() else []
+            if phrases and not chars and sid == timing_shot:
+                raise ASRTimingMismatch(sid, phrases[0]["spoken"])
+            if phrases and not chars and (not allow_uncaptioned or not skip_gate):
+                raise ValueError(f"{sid}: verified ASR needs usable word timestamps for captions")
+            if timeline:
+                length = timeline["visuals"][len(trim_jobs)]["duration"]
+                win = {"t0": 0.0, "t1": length, "skip_head_chars": 0}
+            elif _has_audio_stream(src):
+                win = detect_trim_window(src, chars)
+            else:
+                sdur = round(ffprobe_duration(src), 3)
+                win = {"t0": 0.0, "t1": sdur, "skip_head_chars": 0, "leading_glitch": None, "duration": sdur}
+            trim_jobs.append((s, src, clips_dir / f"{sid}.mp4", chars, win, phrases))
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        futs = [
-            pool.submit(_encode_trimmed_clip, src, dest, win["t0"], win["t1"], width=width, height=height, mute=spanning, variation=variation)
-            for _, src, dest, _, win, _ in trim_jobs
-        ]
-        for fut in futs:
-            fut.result()
+        manifest = "encode-cache.json"
+        try:
+            cached = read_strict_json(previous / manifest)
+        except (OSError, ValueError):
+            cached = {}
+        encoded = {}
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            jobs = []
+            for _, src, dest, _, win, _ in trim_jobs:
+                settings = {"source_sha256": inputs[str(src.relative_to(film))],
+                            "t0": win["t0"], "t1": win["t1"], "width": width, "height": height,
+                            "mute": spanning, "variation": variation}
+                old = previous / "clips" / dest.name
+                saved = cached.get(dest.name, {})
+                if (saved.get("settings") == settings and old.is_file()
+                        and saved.get("clip_sha256") == file_sha256(old)):
+                    shutil.copyfile(old, dest)
+                else:
+                    jobs.append(pool.submit(_encode_trimmed_clip, src, dest, win["t0"], win["t1"],
+                                            width=width, height=height, mute=spanning, variation=variation))
+                encoded[dest.name] = {"settings": settings}
+            for job in jobs:
+                job.result()
+        for name, entry in encoded.items():
+            entry["clip_sha256"] = file_sha256(clips_dir / name)
+        (work / manifest).write_text(json.dumps(encoded, indent=2) + "\n")
 
-    concat_list = work / "concat.txt"
-    concat_list.write_text("\n".join(f"file 'clips/{dest.name}'" for _, _, dest, _, _, _ in trim_jobs) + "\n")
-    raw_concat = work / "concat.mp4"
-    subprocess.run(
-        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", *STRIP_METADATA, str(raw_concat)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=True,
-    )
-    if timeline:
-        muxed = work / "timeline.mp4"
-        _mux_timeline_audio(film, raw_concat, timeline, muxed)
-        raw_concat = muxed
-
-    strict_bgm = film / "qa" / "strict-with-bgm.mp4"
-    bgm_file = Path(bgm_path) if bgm_path else next((path for path in sorted((film / "qa").glob("bgm.*"))
-                                                    if path.suffix.lower() in {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus"}), None)
-    if bgm_path is not None and not bgm_file.is_file():
-        raise FileNotFoundError(bgm_file)
-    eff_bgm_source = bgm_source if bgm_source in {"source", "new", "none"} else "none"
-    has_spoken = any(phrases for _, _, _, _, _, phrases in trim_jobs)
-    eff_bgm_db = float(bgm_db) if bgm_db is not None else (-14.0 if has_spoken else -4.0)
-    if bgm_file and bgm_file.is_file():
-        inputs[str(bgm_file.resolve())] = file_sha256(bgm_file)
-        mix_audio_with_ducking(raw_concat, bgm_file, strict_bgm, bgm_db=eff_bgm_db)
-        if eff_bgm_source == "none":
-            eff_bgm_source = "source"
-    else:
-        _clean_remux(raw_concat, strict_bgm)
-
-    cues: list[dict[str, Any]] = []
-    offset = 0.0
-    for s, src, dest, chars, win, phrases in ([] if timeline else trim_jobs):
-        sid = s["id"]
-        clip_dur = ffprobe_duration(dest)
-        if chars and phrases:
-            cues.extend(
-                align_phrases_to_asr(
-                    src,
-                    chars,
-                    phrases,
-                    trim_t0=win["t0"],
-                    clip_dur=clip_dur,
-                    offset=offset,
-                    shot=sid,
-                    skip_head=win["skip_head_chars"],
-                    window_fallback=sid == timing_shot,
-                )
-            )
-        offset += clip_dur
-    if timeline:
-        owner_cues = {}
-        for row, src, _, chars, _, phrases in trim_jobs:
-            if chars and phrases:
-                owner_cues[row["id"]] = align_phrases_to_asr(src, chars, phrases, trim_t0=0,
-                                                           clip_dur=ffprobe_duration(src), shot=row["id"],
-                                                           window_fallback=row["id"] == timing_shot)
-        for span in timeline["audio"]:
-            for cue in owner_cues.get(span["owner"], []):
-                start = max(cue["start"], span["audio_in"])
-                end = min(cue["end"], span["audio_out"])
-                if end > start:
-                    shift = span["start"] - span["audio_in"]
-                    cues.append({**cue, "start": round(start + shift, 3), "end": round(end + shift, 3)})
-        offset = timeline["duration"]
-
-    if not cues and (not allow_uncaptioned or (has_spoken and not skip_gate)):
-        raise ValueError(
-            "No caption cues produced (fail-closed). Check qa/asr/Sxx.json & spoken text, "
-            "or pass --allow-uncaptioned for an explicitly silent video."
+        concat_list = work / "concat.txt"
+        concat_list.write_text("\n".join(f"file 'clips/{dest.name}'" for _, _, dest, _, _, _ in trim_jobs) + "\n")
+        raw_concat = work / "concat.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", *STRIP_METADATA, str(raw_concat)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
         )
+        if timeline:
+            muxed = work / "timeline.mp4"
+            _mux_timeline_audio(film, raw_concat, timeline, muxed)
+            raw_concat = muxed
 
-    cues_path = film / "qa" / "captions.asr-cues.json"
-    cues_path.write_text(json.dumps(cues, ensure_ascii=False, indent=2) + "\n")
-    ass_path = film / "qa" / "captions.ass"
-    captioned = film / "qa" / "captioned.mp4"
+        strict_bgm = staging / "strict-with-bgm.mp4"
+        bgm_file = Path(bgm_path) if bgm_path else next((path for path in sorted((film / "qa").glob("bgm.*"))
+                                                        if path.suffix.lower() in {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus"}), None)
+        if bgm_path is not None and not bgm_file.is_file():
+            raise FileNotFoundError(bgm_file)
+        eff_bgm_source = bgm_source if bgm_source in {"source", "new", "none"} else "none"
+        has_spoken = any(phrases for _, _, _, _, _, phrases in trim_jobs)
+        eff_bgm_db = float(bgm_db) if bgm_db is not None else (-14.0 if has_spoken else -4.0)
+        if bgm_file and bgm_file.is_file():
+            inputs[str(bgm_file.resolve())] = file_sha256(bgm_file)
+            mix_audio_with_ducking(raw_concat, bgm_file, strict_bgm, bgm_db=eff_bgm_db)
+            if eff_bgm_source == "none":
+                eff_bgm_source = "source"
+        else:
+            _clean_remux(raw_concat, strict_bgm)
 
-    if cues:
-        burn_subtitles(strict_bgm, cues, captioned, width=width, height=height, ass_path=ass_path, work_dir=work / "pngs")
-        align_mode = "asr_words"
-    else:
-        ass_path.write_text(build_ass_subtitles([], width=width, height=height))
-        _clean_remux(strict_bgm, captioned)
-        align_mode = "none"
+        cues: list[dict[str, Any]] = []
+        offset = 0.0
+        for s, src, dest, chars, win, phrases in ([] if timeline else trim_jobs):
+            sid = s["id"]
+            clip_dur = ffprobe_duration(dest)
+            if chars and phrases:
+                cues.extend(
+                    align_phrases_to_asr(
+                        src,
+                        chars,
+                        phrases,
+                        trim_t0=win["t0"],
+                        clip_dur=clip_dur,
+                        offset=offset,
+                        shot=sid,
+                        skip_head=win["skip_head_chars"],
+                        window_fallback=sid == timing_shot,
+                    )
+                )
+            offset += clip_dur
+        if timeline:
+            owner_cues = {}
+            for row, src, _, chars, _, phrases in trim_jobs:
+                if chars and phrases:
+                    owner_cues[row["id"]] = align_phrases_to_asr(src, chars, phrases, trim_t0=0,
+                                                               clip_dur=ffprobe_duration(src), shot=row["id"],
+                                                               window_fallback=row["id"] == timing_shot)
+            for span in timeline["audio"]:
+                for cue in owner_cues.get(span["owner"], []):
+                    start = max(cue["start"], span["audio_in"])
+                    end = min(cue["end"], span["audio_out"])
+                    if end > start:
+                        shift = span["start"] - span["audio_in"]
+                        cues.append({**cue, "start": round(start + shift, 3), "end": round(end + shift, 3)})
+            offset = timeline["duration"]
 
-    chk = {
-        "bgm_source": eff_bgm_source,
-        "action_adaptations": adaptations,
-        "bgm_ducked": bool(bgm_file and bgm_file.is_file()),
-        "has_captions": bool(cues),
-        "explicit_silent": bool(not cues and allow_uncaptioned),
-        "cues_count": len(cues),
-        "caption_align": align_mode,
-        "width": width,
-        "height": height,
-        "caption_font_px": recommended_font_size(width),
-        "caption_cues_path": "qa/captions.asr-cues.json",
-        "leading_glitch_trimmed": True,
-        "shots_count": len(trim_jobs),
-        "total_duration": round(offset, 3),
-        "assembled_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "matrix_variation": variation,
-        "audio_timeline": timeline,
-        "bgm_path": str(bgm_file.resolve()) if bgm_file and bgm_file.is_file() else None,
-        "output_sha256": {path.name: file_sha256(path) for path in (captioned, strict_bgm, cues_path)},
-        "input_sha256": inputs,
-    }
-    (film / "qa" / "assemble-check.json").write_text(json.dumps(chk, ensure_ascii=False, indent=2) + "\n")
-    return {"ok": True, "film": film.name, "captioned": str(captioned),
-            "action_adaptations": adaptations, "assemble_check": chk}
+        if not cues and (not allow_uncaptioned or (has_spoken and not skip_gate)):
+            raise ValueError(
+                "No caption cues produced (fail-closed). Check qa/asr/Sxx.json & spoken text, "
+                "or pass --allow-uncaptioned for an explicitly silent video."
+            )
+
+        cues_path = staging / "captions.asr-cues.json"
+        cues_path.write_text(json.dumps(cues, ensure_ascii=False, indent=2) + "\n")
+        ass_path = staging / "captions.ass"
+        captioned = staging / "captioned.mp4"
+
+        if cues:
+            burn_subtitles(strict_bgm, cues, captioned, width=width, height=height, ass_path=ass_path, work_dir=work / "pngs")
+            if not ass_path.exists():
+                ass_path.write_text(build_ass_subtitles(cues, width=width, height=height))
+            align_mode = "asr_words"
+        else:
+            ass_path.write_text(build_ass_subtitles([], width=width, height=height))
+            _clean_remux(strict_bgm, captioned)
+            align_mode = "none"
+
+        chk = {
+            "bgm_source": eff_bgm_source,
+            "action_adaptations": adaptations,
+            "bgm_ducked": bool(bgm_file and bgm_file.is_file()),
+            "has_captions": bool(cues),
+            "explicit_silent": bool(not cues and allow_uncaptioned),
+            "cues_count": len(cues),
+            "caption_align": align_mode,
+            "width": width,
+            "height": height,
+            "caption_font_px": recommended_font_size(width),
+            "caption_cues_path": "qa/captions.asr-cues.json",
+            "leading_glitch_trimmed": True,
+            "shots_count": len(trim_jobs),
+            "total_duration": round(offset, 3),
+            "assembled_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "matrix_variation": variation,
+            "audio_timeline": timeline,
+            "bgm_path": str(bgm_file.resolve()) if bgm_file and bgm_file.is_file() else None,
+            "output_sha256": {path.name: file_sha256(path) for path in (captioned, strict_bgm, cues_path)},
+            "input_sha256": inputs,
+        }
+        check = staging / "assemble-check.json"
+        check.write_text(json.dumps(chk, ensure_ascii=False, indent=2) + "\n")
+        _publish_assembly(qa, staging, [work, strict_bgm, cues_path, ass_path, captioned, check])
+        return {"ok": True, "film": film.name, "captioned": str(qa / captioned.name),
+                "action_adaptations": adaptations, "assemble_check": chk}
+
+
+def _publish_assembly(qa: Path, staging: Path, outputs: list[Path]) -> None:
+    backup = staging / "previous"
+    backup.mkdir()
+    saved, published = [], []
+    try:
+        for output in outputs:
+            target = qa / output.name
+            if target.exists():
+                target.replace(backup / target.name)
+                saved.append(target)
+            output.replace(target)
+            published.append(target)
+    except OSError:
+        for target in reversed(published):
+            target.replace(staging / target.name)
+        for target in reversed(saved):
+            (backup / target.name).replace(target)
+        raise
 
 
 def assemble_with_recovery(film: Path, **options) -> dict[str, Any]:
@@ -1127,12 +1158,17 @@ def assemble_with_recovery(film: Path, **options) -> dict[str, Any]:
         except Exception:
             timing.unlink(missing_ok=True)
             raise
-    except (MissingAssemblyASR, subprocess.SubprocessError):
-        pass
-    except FileNotFoundError as exc:
-        if exc.filename not in {"ffmpeg", "ffprobe"}:
+    except MissingAssemblyASR as exc:
+        shot = str(exc).partition(":")[0]
+        if not SHOT_RE.fullmatch(shot):
             raise
-    return assemble_film(film, **options)
+        timing = film / "qa/asr" / f"{shot}.assembly-{uuid4().hex}.json"
+        try:
+            _transcribe(film, shot, film / "shots" / f"{shot}.mp4", timing, options.get("language", "zh"))
+            return assemble_film(film, **options, _timing_asr=(shot, timing))
+        except Exception:
+            timing.unlink(missing_ok=True)
+            raise
 
 
 def validate_assemble_data(film: Path, *, strict: bool = False) -> list[str]:

@@ -15,7 +15,8 @@ except ImportError:
 POLICY_PATH = Path(__file__).with_suffix(".json")
 SHOT_REFERENCE_RE = re.compile(r"(?<![A-Za-z0-9_])(S[0-9]+)(?:\s*[-–→]\s*(S[0-9]+))?")
 VO_STRUCTURE_CHECKS = ("structure", "beat_structure")
-VISUAL_REVIEW_SCHEMA_VERSION = 2
+VISUAL_REVIEW_SCHEMA_VERSION = 3
+LEGACY_SCALE_SCHEMA_VERSION = 2
 ISSUES_SCHEMA = {"type": "array", "items": {
     "type": "object", "additionalProperties": False,
     "required": ["check", "severity", "evidence", "fix"],
@@ -37,23 +38,39 @@ SCALE_SCHEMA = {
         "bottom_above_waist": {"type": ["boolean", "null"]},
     },
 }
-SCALE_PROMPT = (
-    "Return scale with mode (held, worn, desk, detail, other), carry, measurements and bottom_above_waist. "
-    "For carry, use both_shoulders when the target product is worn properly per spec, for example a backpack "
-    "on the back with both straps over the shoulders. Use in_hands when held by hand, and not_worn for tabletop "
-    "or detail views or when no body is visible. Use unnatural for an unnatural carry or wear, for example "
-    "a backpack slung by one strap, hanging in front of the torso or at the hip, with a strap across the chest "
-    "or twisted or detached, or held upside down. "
+_SCALE_MEASUREMENT_PROMPT = (
     "Report each visibly measurable target product height, width, or depth as a pixel ratio to a visible head_height, "
     "torso_width or hand_width at comparable depth, choosing the clearest cue for each dimension. "
     "Use the extent marked on the size diagram when supplied, excluding loose straps, carry loops or detachable "
-    "accessories from product body dimensions when applicable. For a bag body, for example, exclude loose straps and the carry loop. "
+    "accessories from product body dimensions when applicable. "
+)
+_SCALE_VISIBILITY_PROMPT = (
     "When the product is held forward, do not use a head or torso behind it for scale. Use a hand at the product's depth "
     "only when its width is clearly visible without foreshortening. "
     "Do not substitute the outline of a hood or bulky outerwear for a head or torso measurement. "
     "Measure only fully visible dimensions with little foreshortening. Use [] "
     "when no cue is visible. Report bottom_above_waist as null unless the product is worn and its bottom and the "
     "waist are both visible."
+)
+LEGACY_SCALE_PROMPT = (
+    "Return scale with mode (held, worn, desk, detail, other), carry, measurements and bottom_above_waist. "
+    "For carry, use both_shoulders when the target product is worn properly per spec, for example a backpack "
+    "on the back with both straps over the shoulders. Use in_hands when held by hand, and not_worn for tabletop "
+    "or detail views or when no body is visible. Use unnatural for an unnatural carry or wear, for example "
+    "a backpack slung by one strap, hanging in front of the torso or at the hip, with a strap across the chest "
+    "or twisted or detached, or held upside down. "
+    + _SCALE_MEASUREMENT_PROMPT
+    + "For a bag body, for example, exclude loose straps and the carry loop. "
+    + _SCALE_VISIBILITY_PROMPT
+)
+SCALE_PROMPT = (
+    "Return scale with mode (held, worn, desk, detail, other), carry, measurements and bottom_above_waist. "
+    "Use the carry value both_shoulders for any product worn properly per its specified fit and position. "
+    "Use in_hands when held by hand, and not_worn for tabletop or detail views or when no body is visible. "
+    "Use unnatural for an unnatural carry or wear, for example a wearable product worn off its specified "
+    "position or a product held upside down. "
+    + _SCALE_MEASUREMENT_PROMPT
+    + _SCALE_VISIBILITY_PROMPT
 )
 SHOT_SIZE_SCHEMA = {"type": "integer", "minimum": 0}
 SHOT_SIZE_PROMPT = (
@@ -88,9 +105,13 @@ def legacy_visual_review(inputs: dict) -> bool:
     if "visual_review_schema" not in inputs:
         return True
     version = inputs["visual_review_schema"]
-    if type(version) is not int or version != VISUAL_REVIEW_SCHEMA_VERSION:
+    if type(version) is not int or version not in (LEGACY_SCALE_SCHEMA_VERSION, VISUAL_REVIEW_SCHEMA_VERSION):
         raise ValueError("Unsupported visual_review_schema")
     return False
+
+
+def uses_legacy_scale(inputs: dict) -> bool:
+    return inputs.get("visual_review_schema") != VISUAL_REVIEW_SCHEMA_VERSION
 
 
 def issue(check: str, evidence: str, fix: str, severity: str = "minor") -> dict:
@@ -205,7 +226,8 @@ def size_issues(scale: dict, size: dict, *, policy: dict | None = None) -> list[
     return issues
 
 
-def scale_issues(scale: dict, size: dict, *, policy: dict | None = None, legacy: bool = False) -> list[dict]:
+def scale_issues(scale: dict, size: dict, *, policy: dict | None = None, legacy: bool = False,
+                 legacy_carry: bool = False) -> list[dict]:
     issues = size_issues(scale, size, policy=policy)
     if legacy and "carry" not in scale:
         return issues
@@ -214,8 +236,9 @@ def scale_issues(scale: dict, size: dict, *, policy: dict | None = None, legacy:
         raise ValueError("Missing or invalid scale carry")
     if carry == "unnatural":
         issues.append(issue("carry_pose", "scale.carry=unnatural",
-                            "Wear the backpack on the back with both straps over the shoulders, "
-                            "or hold it in the hands as the action calls for."))
+                            ("Wear the backpack on the back with both straps over the shoulders, "
+                             "or hold it in the hands as the action calls for.") if legacy_carry else
+                            "Follow the kit worn rule and the beat's intended handling."))
     return issues
 
 
@@ -273,7 +296,8 @@ def still_review(response: dict, context: dict, *, policy: dict | None = None, l
         computed.extend(shot_size_issues(response, context["beat"], legacy_flag=legacy_flag))
         if not locks and context["strict_hook"]:
             computed.extend(flag_issues(response, {"opening_composition_match": "hook_composition"}))
-    computed.extend(scale_issues(response.get("scale"), context["size"], policy=policy, legacy=legacy))
+    computed.extend(scale_issues(response.get("scale"), context["size"], policy=policy, legacy=legacy,
+                                 legacy_carry=uses_legacy_scale(context)))
     decision = evaluate(response.get("issues"), computed, policy=policy)
     if "beat" in context:
         try:

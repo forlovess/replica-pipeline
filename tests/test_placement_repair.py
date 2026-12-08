@@ -91,6 +91,8 @@ class PlacementRepairTests(unittest.TestCase):
         self.failure = {"ok": False, "shot": "S08", "attempts": self.attempts, "prompt_sha256": "a" * 64}
         (self.film / "product.jpg").write_bytes(b"product")
         vlm_review.write_json(self.film / "qa/PRODUCT-REFS.json", {"clean": ["product.jpg"]})
+        self.enterContext(patch.object(automation, "_kit_presenter",
+                                       return_value=({"outfit": "Plain linen shirt", "gender": "female", "apparent_age": "adult", "hair": "Brown curls"}, "Daylit studio")))
         vlm_review.write_json(self.film / "qa/SIZE-LOCK.json", {})
         vlm_review.write_json(self.film / "tasks/S01.task.json", {"acceptance": "PASS"})
         (self.film / "qa/VO-REMAKE.md").write_text(f"S01: 看这个包。\nS08: {SPOKEN}\n")

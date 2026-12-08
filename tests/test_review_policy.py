@@ -185,6 +185,18 @@ class ReviewPolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "carry"):
                 review_policy.replay_review(raw)
 
+    def test_carry_pose_fix_follows_review_prompt_generation(self):
+        for decide, context, response in self.visual_review_cases():
+            scale = response["scale"][0] if context["review_kind"] == "h3-beat" else response["scale"]
+            scale["carry"] = "unnatural"
+            old = decide(response, {**context, "visual_review_schema": review_policy.LEGACY_SCALE_SCHEMA_VERSION})
+            new = decide(response, {**context, "visual_review_schema": review_policy.VISUAL_REVIEW_SCHEMA_VERSION})
+            self.assertEqual(old["verdict"], new["verdict"])
+            self.assertIn("Wear the backpack on the back with both straps over the shoulders",
+                          old["blocking_issues"][0]["fix"])
+            self.assertEqual(new["blocking_issues"][0]["fix"],
+                             "Follow the kit worn rule and the beat's intended handling.")
+
     def test_shot_size_delta_controls_severity_and_is_required(self):
         for decide, context, response in self.visual_review_cases():
             response["issues"] = [review_policy.issue("shot_size", "Different framing.", "Move closer.", "blocking")]
@@ -335,7 +347,7 @@ class ReviewPolicyTests(unittest.TestCase):
                 result = automation.make_stills(film, attempts=2)
             first, second = result["history"]
             self.assertEqual(calls[0][0], [b"source", b"product"])
-            self.assertEqual(calls[1][0], [b"candidate 1", b"source", b"product"])
+            self.assertEqual(calls[1][0], [b"candidate 1"])
             self.assertIn("Restore one front pocket.", calls[1][1])
             self.assertNotIn("Restore the shirt logo.", calls[1][1])
             self.assertIsNone(first["parent_sha256"])

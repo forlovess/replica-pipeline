@@ -24,13 +24,13 @@ from xml.sax.saxutils import escape as xml_escape, quoteattr
 try:
     from .audio_stem import extract_source_stems, read_cached_stems
     from .assemble_tools import build_assembly_timeline
-    from .config import DEFAULT_CUT_THRESHOLD
+    from .config import DEFAULT_CUT_THRESHOLD, MIN_SHOT_SEC
     from .script_lint import DIALOGUE_RE, DUAL_TEXT_RE, ROLE_RE, TAG_PREFIX_RE, speech_chars
     from .video_qa import extract_video_jpeg, ffprobe_duration, file_sha256
 except ImportError:
     from audio_stem import extract_source_stems, read_cached_stems
     from assemble_tools import build_assembly_timeline
-    from config import DEFAULT_CUT_THRESHOLD
+    from config import DEFAULT_CUT_THRESHOLD, MIN_SHOT_SEC
     from script_lint import DIALOGUE_RE, DUAL_TEXT_RE, ROLE_RE, TAG_PREFIX_RE, speech_chars
     from video_qa import extract_video_jpeg, ffprobe_duration, file_sha256
 
@@ -237,6 +237,48 @@ def prepare_source_excerpt(film: Path, source: Path, seconds: float) -> Path:
     return target
 
 
+def _review_ambiguous_cuts(source: Path, cuts: list, candidates: list, duration: float,
+                           provider: str, *, reviews: dict | None = None, save=None) -> list:
+    if __package__:
+        from .reference_clip import object_schema
+        from .vlm_review import invoke_vlm
+    else:
+        from reference_clip import object_schema
+        from vlm_review import invoke_vlm
+
+    confirmed = []
+    if reviews is None:
+        reviews = {}
+    for candidate in candidates:
+        if candidate["decision"] != "ambiguous":
+            continue
+        at = candidate["t"]
+        key = str(at)
+        if type(reviews.get(key)) is not bool:
+            with tempfile.TemporaryDirectory(prefix="replica-source-cut-") as directory:
+                images = [extract_video_jpeg(source, Path(directory) / f"{index}.jpg", at=sample)
+                          for index, sample in enumerate((max(0, at - .08), at, min(at + .08, duration - .001)))]
+                response, _ = invoke_vlm(
+                    images, f"Does a hard shot cut occur at {at:.3f}s? The images are before, at, and after "
+                    "that timestamp. Distinguish a shot cut from movement or exposure changes within one shot.",
+                    object_schema(cut={"type": "boolean"}), provider=provider)
+            if not isinstance(response, dict) or type(response.get("cut")) is not bool:
+                raise ValueError(f"Invalid source cut review at {at:.3f}s")
+            reviews[key] = response["cut"]
+            if save is not None:
+                save()
+        candidate["review_cut"] = reviews[key]
+        if reviews[key]:
+            confirmed.append({"t": at, "score": candidate["score"]})
+    result = list(cuts)
+    for cut in sorted(confirmed, key=lambda candidate: -candidate["score"]):
+        edges = [0, duration, *(other["t"] for other in result)]
+        if all(abs(cut["t"] - edge) >= MIN_SHOT_SEC for edge in edges) and all(
+                abs(cut["t"] - other["t"]) >= MIN_CUT_GAP_SEC for other in result):
+            result.append(cut)
+    return sorted(result, key=lambda cut: cut["t"])
+
+
 def prepare_source(
     film: Path,
     source: Path,
@@ -283,9 +325,8 @@ def prepare_source(
         write_json(checkpoint, steps)
 
     asr_path = qa_dir / "source-asr.json"
-    if steps and not completed("probe"):
-        asr_path.unlink(missing_ok=True)
-        steps = {}
+    old_cut_step = steps.get("cuts")
+    old_cut_sha = old_cut_step.get("source_sha256") if isinstance(old_cut_step, dict) else None
 
     hypit_probe = use_hypit and not project_asr
     probe = completed("probe", use_hypit=hypit_probe).get("result")
@@ -297,32 +338,44 @@ def prepare_source(
     cuts_path = qa_dir / "cuts.json"
     cut_settings = cut_detection_settings(threshold)
     cuts = None
-    if completed("cuts", settings=cut_settings):
+    if cuts_path.is_file():
         try:
-            cuts = json.loads(cuts_path.read_text()).get("cuts")
+            saved = json.loads(cuts_path.read_text())
+            if (saved.get("source", str(source)) == str(source) and saved.get("duration", dur) == dur
+                    and saved.get("source_sha256", old_cut_sha or source_sha256) == source_sha256
+                    and all(saved.get(key, value) == value for key, value in cut_settings.items())):
+                cuts = saved.get("cuts")
         except (OSError, ValueError, AttributeError):
             pass
-    if not isinstance(cuts, list):
+    created_cuts = not isinstance(cuts, list)
+    if created_cuts:
         candidates = []
         cuts = detect_source_boundaries(source, threshold=threshold, evidence=candidates)
+        review_settings = {"duration": dur, "source": str(source), "settings": cut_settings}
+        reviews = completed("ambiguous_cuts", **review_settings).get("reviews", {})
+        cuts = _review_ambiguous_cuts(
+            source, cuts, candidates, dur, vlm_provider, reviews=reviews,
+            save=lambda: save_step("ambiguous_cuts", **review_settings, reviews=reviews))
         write_json(cuts_path, {
             "source": str(source),
+            "source_sha256": source_sha256,
             "duration": dur,
             **cut_settings,
             "cuts": cuts,
             "candidates": candidates,
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         })
+    if created_cuts or not completed("cuts", settings=cut_settings):
         save_step("cuts", settings=cut_settings)
 
     stem_info: dict[str, Any] | None = None
     transcribe_input = source
     input_sha256 = source_sha256
     if extract_bgm:
-        if completed("stems", engine=bgm_engine):
-            stem_info = read_cached_stems(film, source_sha256, bgm_engine)
+        stem_info = read_cached_stems(film, source_sha256, bgm_engine)
         if stem_info is None:
             stem_info = extract_source_stems(film, source, engine=bgm_engine)
+        if not completed("stems", engine=bgm_engine):
             save_step("stems", engine=bgm_engine)
         voc_rel = stem_info.get("vocals")
         if voc_rel and (film / voc_rel).is_file():
@@ -336,39 +389,44 @@ def prepare_source(
         and asr_step.get("artifact_sha256") == file_sha256(asr_path)
     )
     run_asr = transcribe and not reuse_asr and (project_asr or has_hypit())
-    if run_asr and project_asr:
-        try:
-            from .asr_verify import _transcribe
-            from .script_lint import read_strict_json
-        except ImportError:
-            from asr_verify import _transcribe
-            from script_lint import read_strict_json
-        if probe.get("has_audio") is False:
-            asr_path.write_text('{"segments": []}\n')
-        else:
-            _transcribe(film, "source", transcribe_input, asr_path, language)
-        transcript = read_strict_json(asr_path)
-        if not (any(isinstance(transcript.get(key), list) for key in ("passages", "segments", "word_segments", "words"))
-                or isinstance(transcript.get("text"), str)):
-            raise ValueError("Source ASR did not return a transcript")
-    elif run_asr:
-        subprocess.run(
-            [
-                "hypit",
-                "transcribe",
-                str(transcribe_input),
-                "--language",
-                language,
-                "--to",
-                str(asr_path),
-            ],
-            check=True,
-        )
+    if run_asr:
+        with tempfile.TemporaryDirectory(prefix=".source-asr-", dir=qa_dir) as directory:
+            pending_asr = Path(directory) / asr_path.name
+            if project_asr:
+                try:
+                    from .asr_verify import _transcribe
+                    from .script_lint import read_strict_json
+                except ImportError:
+                    from asr_verify import _transcribe
+                    from script_lint import read_strict_json
+                if probe.get("has_audio") is False:
+                    pending_asr.write_text('{"segments": []}\n')
+                else:
+                    _transcribe(film, "source", transcribe_input, pending_asr, language)
+                transcript = read_strict_json(pending_asr)
+                if not (any(isinstance(transcript.get(key), list) for key in ("passages", "segments", "word_segments", "words"))
+                        or isinstance(transcript.get("text"), str)):
+                    raise ValueError("Source ASR did not return a transcript")
+            else:
+                subprocess.run(
+                    [
+                        "hypit",
+                        "transcribe",
+                        str(transcribe_input),
+                        "--language",
+                        language,
+                        "--to",
+                        str(pending_asr),
+                    ],
+                    check=True,
+                )
+            pending_asr.replace(asr_path)
     if run_asr and asr_path.is_file():
         save_step("asr", **asr_settings, artifact_sha256=file_sha256(asr_path))
 
+    asr_available = asr_path.is_file() and (run_asr or reuse_asr or "asr" not in steps)
     asr_chars = 0
-    if asr_path.is_file():
+    if asr_available:
         try:
             try:
                 from .asr_verify import transcript_text
@@ -384,7 +442,7 @@ def prepare_source(
         source,
         overview_path,
         duration=dur,
-        transcript_json=asr_path if asr_path.is_file() else None,
+        transcript_json=asr_path if asr_available else None,
         use_hypit=use_hypit,
     )
 
@@ -397,7 +455,7 @@ def prepare_source(
         "cuts_count": len(cuts),
         "cuts_path": "qa/cuts.json",
         "overview_path": "qa/source-overview.jpg",
-        "asr_path": "qa/source-asr.json" if asr_path.is_file() else "",
+        "asr_path": "qa/source-asr.json" if asr_available else "",
         "asr_chars": asr_chars,
         "engine": "hypit" if (use_hypit and has_hypit()) else "ffmpeg",
         "prepared_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -420,7 +478,7 @@ def prepare_source(
             from reference_clip import SOURCE_REGIONS_NAME, detect_source_regions
         detect_source_regions(film, source, dur, cuts, provider=vlm_provider)
         src_payload["regions_path"] = SOURCE_REGIONS_NAME
-    src_json.write_text(json.dumps(src_payload, ensure_ascii=False, indent=2) + "\n")
+    write_json(src_json, src_payload)
     return src_payload
 
 

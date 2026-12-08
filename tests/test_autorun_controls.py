@@ -1,0 +1,249 @@
+"""Autorun preflight, shot ledger, failure routing, and card-aware cut merges."""
+import argparse
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from replica_pipeline import automation, h3_submit, pipeline
+from replica_pipeline.script_lint import lint_prompt
+from replica_pipeline.vlm_review import write_json
+
+
+def _failure(shot, category="tool_error"):
+    return {
+        "ok": False, "shot": shot, "shot_stopped": True,
+        "attempts": [{"issues": [f"{shot} stopped"], "failure_categories": [category], "shot_stopped": True}],
+    }
+
+
+class AutorunControlTests(unittest.TestCase):
+    def test_missing_presenter_fails_preflight_with_exit_code_2(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            write_json(film / "qa/source.json", {"path": "source.mp4", "duration": 8, "beat_sheet_required": True})
+            with patch.object(automation.shutil, "which", return_value="/usr/bin/ffmpeg"):
+                with self.assertRaises(automation.StageFailure) as caught:
+                    automation.preflight_check(film, script=True)
+            self.assertEqual(caught.exception.categories, ["missing_presenter"])
+            self.assertEqual(caught.exception.evidence["stage"], "preflight")
+
+            args = argparse.Namespace(
+                cmd="autorun", film=str(film), source=None, product_kit=None, provider="codex",
+                seed=83, assemble=False, closeness="other", through_stage=1, allow_action_swap=False,
+            )
+            with patch.object(automation.shutil, "which", return_value="/usr/bin/ffmpeg"), \
+                    patch("builtins.print"):
+                code = pipeline.cmd_automation(args)
+            report = automation.read_strict_json(film / automation.REPORT_NAME)
+            self.assertEqual(code, 2)
+            self.assertEqual(report["verdict"], "FAIL")
+            self.assertEqual(report["stage"], "preflight")
+            self.assertEqual(report["stop_reason"], "missing presenter traits and place")
+            self.assertFalse((film / "qa/PRESENTER-PLACE.json").exists())
+
+    def test_seed_and_frame_changes_do_not_reset_attempt_or_rollback_quota(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            items = [
+                {"task_id": f"task-{index}", "seed": 83 + index * 1000, "frame_sha256": f"frame-{index}",
+                 "h3_size": {"width": 480 + index * 32, "height": 864}, "issues": ["crop"]}
+                for index in range(4)
+            ]
+            write_json(film / automation.REPORT_NAME, {"shots": {"S01": {
+                "status": "running", "stage": "h3_video", "still_attempts": 0, "still_rollback_used": False,
+                "video_attempts": 4, "video_rollback_used": False, "used_rollbacks": [],
+                "last_failure_category": "", "stop_reason": "",
+            }}})
+            self.assertEqual(h3_submit.video_attempts_used(film, "S01", items), 4)
+            self.assertEqual(h3_submit.video_attempt_cap(film, "S01"), h3_submit.MAX_ATTEMPTS)
+            self.assertGreaterEqual(h3_submit.video_attempts_used(film, "S01", items),
+                                    h3_submit.video_attempt_cap(film, "S01"))
+
+            state = automation.read_strict_json(film / automation.REPORT_NAME)["shots"]["S01"]
+            rollback = automation.route_shot_failure(state, "visual", categories=["identity"])
+            self.assertEqual(rollback["action"], "rollback")
+            self.assertEqual(rollback["rollback"], "still_redraw")
+            report = automation.read_strict_json(film / automation.REPORT_NAME)
+            automation.note_shot_rollback(report, "S01", "still_redraw", video=True)
+            report["shots"]["S01"]["video_attempts"] = 4
+            write_json(film / automation.REPORT_NAME, report)
+
+            self.assertEqual(h3_submit.video_attempt_cap(film, "S01"), h3_submit.VIDEO_HARD_CAP)
+            self.assertLess(h3_submit.video_attempts_used(film, "S01", items), h3_submit.video_attempt_cap(film, "S01"))
+            items.append({"task_id": "verify", "seed": 99999, "frame_sha256": "other-frame",
+                          "h3_size": {"width": 320, "height": 576}, "issues": ["still bad"]})
+            report["shots"]["S01"]["video_attempts"] = 5
+            write_json(film / automation.REPORT_NAME, report)
+            stopped = automation.route_shot_failure(report["shots"]["S01"], "visual", categories=["identity"])
+            self.assertEqual(stopped["action"], "stop")
+            self.assertGreaterEqual(h3_submit.video_attempts_used(film, "S01", items),
+                                    h3_submit.video_attempt_cap(film, "S01"))
+
+    def test_failure_routes_do_not_cross_speech_and_picture_or_swap_actions_by_default(self):
+        speech = automation.route_shot_failure(
+            automation.blank_shot_state(), "speech_asr", closeness="other", categories=["asr_meaning"])
+        own = automation.route_shot_failure(
+            automation.blank_shot_state(), "speech_asr", closeness="own", categories=["asr_meaning"])
+        visual = automation.route_shot_failure(
+            automation.blank_shot_state(), "visual", categories=["identity"])
+        swapped = automation.route_shot_failure(
+            automation.blank_shot_state(), "visible_outcome", allow_action_swap=False)
+        explicit = automation.route_shot_failure(
+            automation.blank_shot_state(), "visible_outcome", allow_action_swap=True)
+        self.assertEqual(speech["rollback"], "vo_words")
+        self.assertNotEqual(speech["rollback"], "still_redraw")
+        self.assertEqual(own["action"], "stop")
+        self.assertIsNone(own["rollback"])
+        self.assertEqual(visual["rollback"], "still_redraw")
+        self.assertNotEqual(visual["rollback"], "vo_words")
+        self.assertEqual(swapped["action"], "stop")
+        self.assertEqual(explicit["rollback"], "visible_outcome")
+
+    def test_default_autorun_does_not_swap_the_action(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            state = pipeline.blank_state(film.name)
+            state["closeness"] = "other"
+            for stage in pipeline.STAGE_ORDER[:4]:
+                state["stages"][stage]["status"] = "pass"
+            pipeline.save(film, state)
+            write_json(film / automation.PLAN_NAME, {"shots": [{"id": "S01", "sec": 4, "job": "Turn the dial."}]})
+            failure = {"ok": False, "shot": "S01", "subclip_chain": True, "attempts": [{
+                "part": 1, "failure_categories": ["subclip_visual"], "issues": ["job_achieved"],
+            }]}
+            with patch.object(pipeline, "_validate_stage", return_value=[]), \
+                    patch.object(automation, "generate", return_value=failure), \
+                    patch.object(automation, "_opening_size_findings", return_value=[]), \
+                    patch.object(automation, "_prepare_subclip_parent_repair", return_value=False), \
+                    patch.object(automation, "_prepare_subclip_visual_repair", return_value=False), \
+                    patch.object(automation, "_prepare_subclip_handoff_repair", return_value=False), \
+                    patch.object(automation, "_prepare_subclip_part1_i2v_fallback", return_value=False), \
+                    patch.object(automation, "_prepare_subclip_still_redraw", return_value=False), \
+                    patch.object(automation, "_prepare_vo_repair", return_value=83), \
+                    patch.object(automation, "_prepare_visible_outcome_repair", return_value=True) as swap, \
+                    patch.object(automation.subclip_plan, "shot_binding", side_effect=ValueError("stop")):
+                result = automation.autorun(film, resume_after=4, provider="codex")
+            self.assertEqual(result["verdict"], "FAIL")
+            swap.assert_not_called()
+
+    def test_illegal_base_prompt_rollback_removes_forbidden_text(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            state = pipeline.blank_state(film.name)
+            state["closeness"] = "other"
+            for stage in pipeline.STAGE_ORDER[:4]:
+                state["stages"][stage]["status"] = "pass"
+            pipeline.save(film, state)
+            banned = "正品"
+            illegal = "加字幕"
+            write_json(film / "qa/BRIEF-RULES.json", {"banned_terms": [banned], "allowed_claims": ["包型"]})
+            write_json(film / "qa/SIZE-LOCK.json", {})
+            write_json(film / automation.PLAN_NAME, {"shots": [{
+                "id": "S01", "sec": 4, "generation_mode": {"mode": "first_frame"},
+                "job": f"Hold the {banned} bag steady and {illegal} across the frame.",
+            }]})
+            failure = {"ok": False, "shot": "S01", "shot_stopped": True, "attempts": [{
+                "issues": [f"S01: forbidden claim/term matched: '{banned}'"],
+                "failure_categories": ["prompt_lint"], "shot_stopped": True,
+            }]}
+            calls = []
+
+            def generate(film, **_kwargs):
+                calls.append(1)
+                row = automation.read_strict_json(film / automation.PLAN_NAME)["shots"][0]
+                if len(calls) == 1:
+                    self.assertIn(banned, row["job"])
+                    return failure
+                prompt = h3_submit.shot_prompt(film, row, "first_frame", 1)
+                self.assertNotIn(banned, row["job"])
+                self.assertNotIn(illegal, row["job"])
+                self.assertNotIn("Rewrite the action so the prompt stays legal", row["job"])
+                self.assertNotIn(banned, prompt)
+                self.assertNotIn(illegal, prompt)
+                lint = lint_prompt(prompt, shot_id="S01", shot_sec=4, mode="first_frame", silent=True,
+                                   rules={"banned_terms": [banned]}, expect_audio_tag=False)
+                self.assertTrue(lint["ok"], lint["errors"])
+                return {"ok": True, "complete": True}
+
+            with patch.object(pipeline, "_validate_stage", return_value=[]), \
+                    patch.object(automation, "generate", side_effect=generate), \
+                    patch.object(automation, "invoke_vlm", side_effect=AssertionError("model rewrite was not required")):
+                result = automation.autorun(film, resume_after=4, provider="codex")
+            self.assertEqual(calls, [1, 1])
+            self.assertEqual(result["verdict"], "PASS")
+            saved = automation.read_strict_json(film / automation.PLAN_NAME)["shots"][0]
+            self.assertTrue(saved["prompt_action_rollback"])
+            self.assertNotIn(banned, saved["job"])
+            self.assertNotIn(illegal, saved["job"])
+
+    def test_failed_shot_does_not_stop_the_next_shot_or_assemble(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            state = pipeline.blank_state(film.name)
+            state["closeness"] = "other"
+            for stage in pipeline.STAGE_ORDER[:4]:
+                state["stages"][stage]["status"] = "pass"
+            pipeline.save(film, state)
+            write_json(film / automation.PLAN_NAME, {"shots": [{"id": "S01"}, {"id": "S02"}]})
+            calls = []
+
+            def generate(*_args, **_kwargs):
+                shot = "S01" if not calls else "S02"
+                calls.append(shot)
+                return _failure(shot)
+
+            with patch.object(pipeline, "_validate_stage", return_value=[]), \
+                    patch.object(automation, "generate", side_effect=generate), \
+                    patch.object(automation.superres, "run_superres") as upscale, \
+                    patch.dict("os.environ", {"SUPERRES_BASE_URL": "https://superres.example"}):
+                result = automation.autorun(film, resume_after=4, assemble=True)
+            self.assertEqual(calls, ["S01", "S02"])
+            self.assertEqual(result["verdict"], "FAIL")
+            upscale.assert_not_called()
+            self.assertFalse((film / "qa/superres-allow.json").exists())
+            report = automation.read_strict_json(film / automation.REPORT_NAME)
+            self.assertEqual(set(report["shots"]), {"S01", "S02"})
+            for shot_id in ("S01", "S02"):
+                record = report["shots"][shot_id]
+                self.assertEqual(record["status"], "failed")
+                self.assertEqual(record["last_failure_category"], "infra")
+                self.assertEqual(record["used_rollbacks"], [])
+                self.assertTrue(record["stop_reason"])
+            args = argparse.Namespace(
+                cmd="autorun", film=str(film), source=None, product_kit=None, provider="codex",
+                seed=83, assemble=False, closeness="other", through_stage=5, allow_action_swap=False,
+            )
+            with patch.object(pipeline, "_validate_stage", return_value=[]), \
+                    patch.object(automation, "generate", return_value=_failure("S01")), \
+                    patch("builtins.print"):
+                self.assertEqual(pipeline.cmd_automation(args), 2)
+
+    def test_removed_cards_block_short_cut_merges(self):
+        for kind in ("title_card", "platform_endcard"):
+            with self.subTest(kind=kind):
+                segments = [
+                    {"t0": 0, "t1": 1.2, "kind": "product_demo"},
+                    {"t0": 1.2, "t1": 3.2, "kind": kind},
+                    {"t0": 3.2, "t1": 4.4, "kind": "product_demo"},
+                ]
+                with self.assertRaises(automation.StageFailure) as caught:
+                    automation.cut_plan(segments)
+                self.assertIn("source_cut", caught.exception.categories)
+                self.assertIn("0–1.2", str(caught.exception))
+                merged = automation.merge_short_intervals(
+                    [segment for segment in segments if segment["kind"] != kind], 2,
+                    barriers=[segment for segment in segments if segment["kind"] == kind])
+                self.assertEqual([(row["t0"], row["t1"]) for row in merged], [(0, 1.2), (3.2, 4.4)])
+                self.assertTrue(all(row["t1"] - row["t0"] < 2 for row in merged))
+
+        shots = automation.cut_plan([
+            {"t0": 0, "t1": 1, "kind": "product_demo"},
+            {"t0": 1, "t1": 4, "kind": "product_demo"},
+            {"t0": 4, "t1": 5, "kind": "product_demo"},
+        ])["shots"]
+        self.assertEqual([(shot["t0"], shot["t1"]) for shot in shots], [(0, 5)])
+
+
+if __name__ == "__main__":
+    unittest.main()

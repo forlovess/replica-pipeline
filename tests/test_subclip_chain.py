@@ -53,6 +53,8 @@ class SubclipChainTests(unittest.TestCase):
         self.still = self.film / "first-frames/h3/S01-first.jpg"
         self.still.parent.mkdir(parents=True)
         self.still.write_bytes(b"opening")
+        self.enterContext(patch.object(automation, "_kit_presenter",
+                                       return_value=({"outfit": "Plain linen shirt", "gender": "female", "apparent_age": "adult", "hair": "Brown curls"}, "Daylit studio")))
         vlm_review.write_json(self.plan, {"shots": [self.row]})
         self.failure = {"ok": False, "shot": "S01", "attempts": []}
         self.state = pipeline.blank_state(self.film.name)
@@ -247,6 +249,9 @@ class SubclipChainTests(unittest.TestCase):
                     args = (self.film, self.row, self.parts[1], take, [self.still], state, 4, "codex")
                     if issue is None:
                         h3_submit._review_subclip(*args)
+                    elif issue == "invalid structured response":
+                        with self.assertRaisesRegex(h3_submit.ReviewSchemaError, "invalid structured subclip review"):
+                            h3_submit._review_subclip(*args)
                     else:
                         with self.assertRaises(h3_submit.AttemptFailed) as caught:
                             h3_submit._review_subclip(*args)
@@ -303,7 +308,7 @@ class SubclipChainTests(unittest.TestCase):
             vlm_review.write_json(task, inputs)
             return {"attempt": 0, "task_sha256": file_sha256(task)}, []
 
-        def stitch(videos, output, _sec, _size):
+        def stitch(videos, output, _sec, _size, *, planned_parts, asr_passed=None, retryable=None):
             output.write_bytes(b"\n".join(video.read_bytes() for video in videos))
 
         def check(_film, _shot, _video, task, _role, _provider, **_kwargs):
@@ -389,17 +394,57 @@ class SubclipChainTests(unittest.TestCase):
                 pending = {**entry, "visual_repairs": entry["visual_repairs"] + [{"part": 1, "mode": "i2v"}] * count}
                 self.assertEqual(h3_submit._stitched_subclip_failure_part(pending, {}, issue), expected_part)
 
+    def test_stitch_retimes_only_the_outlier_and_preserves_duration_gates(self):
+        videos = [self.film / name for name in ("first.mp4", "second.mp4")]
+        out = self.film / "stitched.mp4"
+        size = {"width": 64, "height": 96}
+        for durations, valid in (([4, 4.4, 8], True), ([4, 4.8], False), ([4, 4.4, 8.2], False)):
+            with (self.subTest(durations=durations),
+                  patch.object(h3_submit, "ffprobe_duration", side_effect=durations),
+                  patch.object(h3_submit.subprocess, "run") as encode):
+                if valid:
+                    self.assertEqual(h3_submit._stitch_subclips(videos, out, 8, size, planned_parts=[4, 4]), [4, 4])
+                else:
+                    with self.assertRaises(h3_submit.StitchDurationError) as caught:
+                        h3_submit._stitch_subclips(videos, out, 8, size, planned_parts=[4, 4])
+                    self.assertEqual(caught.exception.part, 2)
+                    self.assertEqual(caught.exception.categories, ["duration"])
+                if len(durations) == 2:
+                    encode.assert_not_called()
+                else:
+                    args = encode.call_args.args[0]
+                    graph = args[args.index("-filter_complex") + 1]
+                    self.assertEqual(graph.count("atempo="), 1)
+                    self.assertNotIn("atempo=", next(stage for stage in graph.split(";") if stage.startswith("[0:a:0]")))
+                    self.assertIn("atempo=", next(stage for stage in graph.split(";") if stage.startswith("[1:a:0]")))
+
     def test_stitched_asr_failure_keeps_non_visual_record(self):
-        error = h3_submit.AttemptFailed("S35: ASR meaning failed at 2.016 seconds.", "asr_meaning")
+        error = h3_submit.AttemptFailed("S35: ASR meaning failed at 5.016 seconds.", "asr_meaning")
         with self.stitched_chain_fixture(error) as acceptance:
-            for replay in (False, True):
-                with self.subTest(replay=replay):
-                    self.assertEqual(self.generate_stitched_chain(), [{
-                        "candidate": "shots/S35.mp4",
-                        "task_id": read_strict_json(self.film / "tasks/S35.task.json")["task_id"],
-                        "issues": [str(error)],
-                        "failure_categories": ["asr_meaning"],
-                    }])
+            self.assertEqual(self.generate_stitched_chain(), [{
+                "candidate": "shots/S35.mp4",
+                "task_id": read_strict_json(self.film / "tasks/S35.task.json")["task_id"],
+                "issues": [str(error)],
+                "failure_categories": ["asr_meaning"],
+                "part": 2,
+                "part_retry_pending": True,
+            }])
+            root = self.film / "shots/candidates/S35/subclips"
+            self.assertEqual(list((root / "part-1").glob("*/take-*/stitch-rejection.json")), [])
+            marker, = (root / "part-2").glob("*/take-*/stitch-rejection.json")
+            self.assertEqual(read_strict_json(marker)["task_sha256"], file_sha256(marker.with_name("take.task.json")))
+            acceptance.assert_called_once()
+
+    def test_stitched_asr_failure_without_timestamp_does_not_guess_a_part(self):
+        error = h3_submit.AttemptFailed("S35: ASR meaning failed.", "asr_meaning")
+        with self.stitched_chain_fixture(error) as acceptance:
+            for _ in range(2):
+                self.assertEqual(self.generate_stitched_chain(), [{
+                    "candidate": "shots/S35.mp4",
+                    "task_id": read_strict_json(self.film / "tasks/S35.task.json")["task_id"],
+                    "issues": [str(error)],
+                    "failure_categories": ["asr_meaning"],
+                }])
             acceptance.assert_called_once()
 
     def test_cached_stitched_visual_failure_repairs_part_one_and_regenerates(self):
@@ -851,7 +896,7 @@ class SubclipChainTests(unittest.TestCase):
                 patch.object(automation, "invoke_vlm", side_effect=[
                     (response, "codex:test"), ({"parts": new_parts}, "codex:test"),
                 ]) as model:
-            result = automation.autorun(self.film, resume_after=4, provider="codex")
+            result = automation.autorun(self.film, resume_after=4, provider="codex", allow_action_swap=True)
         self.assertEqual(result["verdict"], "PASS", result)
         self.assertEqual(result["stages"]["2_vo_adapt"]["attempts"], 1)
         self.assertEqual(result["stages"]["3_beat_plan"]["attempts"], 1)
@@ -1900,14 +1945,16 @@ class SubclipChainTests(unittest.TestCase):
                 self.assertLessEqual(normal_sec, sec)
                 with patch.object(h3_submit, "lint_prompt", wraps=lint_prompt) as lint, \
                         patch.object(h3_submit, "_submit_and_download",
-                                     side_effect=h3_submit.AttemptFailed("rejected")):
+                                     side_effect=h3_submit.AttemptFailed("rejected")) as submit:
                     receipt, attempts = h3_submit._generate_subclip_part(
                         self.film, row, part, index, "a" * 64, [self.still], None, meta, 83, "codex")
                 self.assertIsNone(receipt)
-                self.assertEqual(lint.call_count, h3_submit.MAX_ATTEMPTS)
+                self.assertEqual(submit.call_count, h3_submit.MAX_ATTEMPTS)
+                self.assertEqual(lint.call_count, 2 * h3_submit.MAX_ATTEMPTS - 1)
                 self.assertEqual([call.kwargs["pace"] for call in lint.call_args_list],
-                                 ["fast"] * h3_submit.MAX_ATTEMPTS)
-                prompts = [call.args[0] for call in lint.call_args_list]
+                                 ["fast"] * lint.call_count)
+                prompts = [call.args[-1]["prompt"] for call in submit.call_args_list]
+                self.assertEqual([call.args[0] for call in lint.call_args_list[::2]], prompts)
                 self.assertEqual(len(set(prompts)), h3_submit.MAX_ATTEMPTS)
                 self.assertIn("Speak briskly and naturally.", prompts[0])
                 for previous, current in zip(prompts, prompts[1:]):
@@ -2091,6 +2138,12 @@ class SubclipChainTests(unittest.TestCase):
         self.exercise_subclip_generation(visual_repair=False)
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
+    def test_stitched_asr_retry_reuses_passed_part_one(self):
+        self.row["job"] = "Hold the lamp, press the switch on the back panel, then turn its dial."
+        vlm_review.write_json(self.plan, {"shots": [self.row]})
+        self.exercise_subclip_generation(visual_repair=False, stitched_retry=True)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
     def test_autorun_repairs_each_part_three_times_and_reuses_passed_part_one(self):
         self.exercise_subclip_generation(visual_repair=True)
 
@@ -2143,16 +2196,16 @@ class SubclipChainTests(unittest.TestCase):
         self.exercise_subclip_generation(visual_repair=False, asr_fallback=True, pronunciation_spent=False)
 
     def exercise_subclip_generation(self, *, visual_repair, opening_fallback=False,
-                                    asr_fallback=False, pronunciation_spent=True):
+                                    asr_fallback=False, pronunciation_spent=True, stitched_retry=False):
         # The first take changes from red to green on its last decoded frame.
         clips = []
         for index, color in enumerate(("red", "blue")):
             clip = self.film / f"take-{index}.mp4"
             tail = "lime" if index == 0 else "yellow"
-            vf = ["-vf", f"drawbox=color={tail}:t=fill:enable='eq(n,98)'"]
+            vf = ["-vf", f"drawbox=color={tail}:t=fill:enable='eq(n,95)'"]
             subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color={color}:s=48x64:r=24",
                             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
-                            *vf, "-t", "4.125", "-c:v", "libx264", "-c:a", "aac", str(clip)], check=True)
+                            *vf, "-t", "4", "-c:v", "libx264", "-c:a", "aac", str(clip)], check=True)
             clips.append(clip)
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(clips[0]), "-frames:v", "1", str(self.still)],
                        check=True)
@@ -2242,6 +2295,23 @@ class SubclipChainTests(unittest.TestCase):
             if visual_repair:
                 self.assert_repaired_chain_passes(jobs, rejected_jobs, payloads)
                 return
+            if stitched_retry:
+                with patch.object(h3_submit, "_check_downloaded_shot", side_effect=[
+                        h3_submit.AttemptFailed("ASR meaning failed at 5 seconds.", "asr_meaning")]):
+                    pending = h3_submit.generate(self.film, provider="codex")
+                self.assertTrue(pending["pending"])
+                self.assertEqual(pending["attempts"][0]["part"], 2)
+                self.assertEqual(len(payloads), 3)
+                task_path = self.film / "tasks/S01.task.json"
+                before = read_strict_json(task_path)["subclip_chain"]["parts"]
+                result = h3_submit.generate(self.film, provider="codex")
+                self.assertTrue(result["complete"], result)
+                self.assertEqual(len(payloads), 4)
+                after = read_strict_json(task_path)["subclip_chain"]["parts"]
+                self.assertEqual(after[0], before[0])
+                self.assertEqual(after[1]["attempt"], before[1]["attempt"] + 1)
+                self.assertEqual(pipeline.validate_h3(self.film), [])
+                return
             result = h3_submit.generate(self.film, provider="codex")
             self.assertTrue(result.get("complete"), result)
             self.assertEqual(pipeline.validate_h3(self.film), [])
@@ -2271,8 +2341,8 @@ class SubclipChainTests(unittest.TestCase):
                 self.assertIn("integrated_multimodal_description: [Shot 1] Live-action, cinematic,", prompt)
                 self.assertIn(self.parts[1]["job"], prompt)
                 self.assertNotIn("<Picture 2>", prompt)
-            self.assertEqual([call.kwargs["expect_audio_tag"] for call in lint.call_args_list], [True, False, False])
-            self.assertEqual([call.kwargs["is_first_shot"] for call in lint.call_args_list], [False, True, True])
+            self.assertEqual([call.kwargs["expect_audio_tag"] for call in lint.call_args_list], [True, False, False, False])
+            self.assertEqual([call.kwargs["is_first_shot"] for call in lint.call_args_list], [False, True, True, True])
             self.assertLess(events.index("visual-part-1"), events.index("submit-2"))
             self.assertIn("visual-full", events)
             self.assertIn("asr-S01", events)
@@ -2283,7 +2353,8 @@ class SubclipChainTests(unittest.TestCase):
             legacy_task = {**task, "prompt_sha256": legacy_meta["prompt_sha256"]}
             task_path = self.film / "tasks/S01.task.json"
             vlm_review.write_json(task_path, legacy_task)
-            self.assertEqual(pipeline.validate_h3(self.film), [])
+            self.assertTrue(task["generic_carry"])
+            self.assertTrue(pipeline.validate_h3(self.film))
             with self.assertRaisesRegex(ValueError, "subclip shot generation inputs changed"):
                 h3_submit._validate_task_inputs(self.film, "S01", legacy_task, candidate=True)
             vlm_review.write_json(task_path, task)

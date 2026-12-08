@@ -307,6 +307,7 @@ class StillResumeTests(unittest.TestCase):
                 ("S12", 4, "Show side slip pocket", self.adaptation, "背包侧网袋")
             )
         ]
+        self.write("qa/PRODUCT-KIT.json", {"presenter": {"traits": {"outfit": "Plain linen shirt", "gender": "female", "apparent_age": "adult", "hair": "Brown curls"}, "place": "Daylit studio"}})
         self.write(automation.PLAN_NAME, {"shots": self.rows})
         self.ref = self.film / "product.jpg"
         _make_jpg(self.ref)
@@ -469,8 +470,10 @@ class StillResumeTests(unittest.TestCase):
         images, prompt, _ = edit.call_args.args
         self.assertEqual(images[0], self.still("S12"))
         self.assertEqual(result["history"][-1]["parent_sha256"], hashlib.sha256(original).hexdigest())
-        self.assertEqual(prompt, "Edit image 1. Keep the presenter, product, pose, framing, and setting. "
-                                 "Change only these findings: " + json.dumps([finding], ensure_ascii=False))
+        self.assertTrue(prompt.startswith(
+            "Edit image 1. Keep the presenter, product, pose, framing, and setting. "
+            "Change only these findings: " + json.dumps([finding], ensure_ascii=False)))
+        self.assertIn(self.read("qa/SIZE-LOCK.json")["worn_rule"], prompt)
 
     def test_placement_repair_redraws_only_the_changed_job_even_for_the_canon(self):
         self.seed_reviews(None)
@@ -601,6 +604,22 @@ class StillResumeTests(unittest.TestCase):
         self.assertEqual(drawn, ["S01", "S02", "S12"])
         self.assertEqual(locked, drawn)
         self.assertEqual(reviewed, drawn)
+
+    def test_canon_change_rechecks_only_stills_that_used_it_in_generation(self):
+        history = self.seed_reviews("S01")
+        saved = next(item["generation"] for item in history if item["shot"] == "S02" and item["kind"] == "first")
+        saved["raw"] = vlm_review.save_raw(self.film, "S02", "1" * 32, "image-first", {}, "codex:test",
+                                          {"film_images": ["product.jpg"]})
+        run = self.read(automation.STILL_RUN)
+        self.write(automation.STILL_RUN, {**run, "history": history})
+        _, drawn, locked, reviewed, _ = self.resume()
+        self.assertEqual(drawn, ["S01"])
+        self.assertEqual(locked, ["S01", "S12"])
+        self.assertEqual(reviewed, locked)
+        entry = self.read(vlm_review.VLM_STILL_LOCK_NAME)["shots"]["S02"]
+        self.assertEqual(entry["historical_canon_generation"], saved)
+        _, drawn, locked, reviewed, _ = self.resume()
+        self.assertEqual((drawn, locked, reviewed), ([], [], []))
 
     def test_resume_reuses_passing_stills_when_canon_failed(self):
         self.seed_reviews("S01")

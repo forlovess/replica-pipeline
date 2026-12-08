@@ -75,7 +75,8 @@ def shot_roles(film: Path, *, prompt_overrides: dict[str, str] | None = None) ->
     return roles
 
 
-def voice_requirements(film: Path, shot: str, *, strict: bool = True, prompt: str | None = None) -> tuple[str, str, Path | None]:
+def voice_requirements(film: Path, shot: str, *, strict: bool = True, prompt: str | None = None,
+                       verify_bank: bool = True) -> tuple[str, str, Path | None]:
     roles = shot_roles(film, prompt_overrides={shot: prompt} if prompt is not None else None)
     if shot not in roles:
         raise ValueError(f"{shot}: not in REBEAT-PLAN")
@@ -95,9 +96,11 @@ def voice_requirements(film: Path, shot: str, *, strict: bool = True, prompt: st
             raise ValueError(f"{shot}: missing {role} voice bank; accept {bootstrap} first")
         return role, bootstrap, None
     wav = film / (entry.get("wav") or "qa/voice-lock/S01-voice.wav")
+    if not verify_bank:
+        return role, bootstrap, wav
     source = film / "shots" / f"{bootstrap}.mp4"
     if (not wav.is_file() or not source.is_file() or entry.get("source_shot", bootstrap) != bootstrap
-            or entry.get("source_sha256") != _file_sha256(source)
+            or _file_sha256(source) not in (entry.get("source_sha256"), entry.get("preserved_for_source_sha256"))
             or (entry.get("wav_sha256") or strict) and entry.get("wav_sha256") != _file_sha256(wav)):
         if shot == bootstrap:
             return role, bootstrap, None
@@ -136,8 +139,24 @@ def extract_voice_from_shot(
     if not banks and existing.get("source_shot") and existing.get("wav") and voice_lock_path(film).is_file():
         banks["HOST"] = {**existing, "wav_sha256": _file_sha256(voice_lock_path(film))}
     bank = banks.get(role, {})
-    if wav.is_file() and not force and bank.get("source_sha256") == src_sha and bank.get("wav_sha256") == _file_sha256(wav):
-        return {**bank, "roles": banks}
+    if wav.is_file() and not force and bank.get("wav_sha256") == _file_sha256(wav):
+        if bank.get("source_sha256") == src_sha:
+            return {**bank, "roles": banks}
+        later = list(roles)[list(roles).index(shot) + 1:]
+        index = film / "qa/CANDIDATES.json"
+        candidates = read_strict_json(index).get("shots", {}) if index.is_file() else {}
+        for sid in later:
+            if roles[sid] != role:
+                continue
+            folder = film / "shots/candidates" / sid
+            if ((film / "shots" / f"{sid}.mp4").is_file()
+                    or (film / "tasks" / f"{sid}.task.json").is_file()
+                    or candidates.get(sid, {}).get("items")
+                    or any(folder.rglob("*.mp4")) or any(folder.rglob("*.task.json"))):
+                bank = {**bank, "preserved_for_source_sha256": src_sha}
+                banks[role] = bank
+                _write_voice_banks(meta_p, banks)
+                return {**bank, "roles": banks}
 
     # Skip leading silence or isolated glitch burst so S01-voice.wav holds clean speech.
     trim_start = 0.0
@@ -206,10 +225,14 @@ def extract_voice_from_shot(
         "extracted_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     banks[role] = meta
+    _write_voice_banks(meta_p, banks)
+    return {**meta, "roles": banks}
+
+
+def _write_voice_banks(meta_p: Path, banks: dict) -> None:
     temporary_meta = meta_p.with_suffix(".tmp")
     temporary_meta.write_text(json.dumps({**banks.get("HOST", {}), "roles": banks}, ensure_ascii=False, indent=2) + "\n")
     temporary_meta.replace(meta_p)
-    return {**meta, "roles": banks}
 
 
 def ensure_voice_lock(film: Path, *, force: bool = False, role: str | None = None, shot: str | None = None) -> dict:
@@ -274,7 +297,8 @@ def _read_voice_pcm(data: bytes) -> bytes:
         return pcm
 
 
-def _speech_window(words: list, target: set[str], pcm: bytes) -> tuple[int, int] | None:
+def _speech_window(words: list, target: set[str], pcm: bytes, *,
+                   exclude_phrase: str | None = None) -> tuple[int, int] | None:
     samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
     # Use the same 50 ms RMS threshold as the existing audio activity check,
     # restricted to ASR word spans so silence between words cannot qualify.
@@ -299,15 +323,19 @@ def _speech_window(words: list, target: set[str], pcm: bytes) -> tuple[int, int]
             continue
         end = start
         has_voice = False
+        phrase = ""
         for last in range(index, len(words)):
             chars, _, word_end = words[last]
             end = max(end, word_end)
             right = math.ceil(end)
-            if not target.isdisjoint(chars) or right > len(samples) or right - left > 4 * _SAMPLE_RATE:
+            phrase += chars
+            repeats_line = exclude_phrase and exclude_phrase in phrase
+            if (not target.isdisjoint(chars) or repeats_line
+                    or right > len(samples) or right - left > 4 * _SAMPLE_RATE):
                 break
             has_voice |= voiced[last]
             if (not has_voice or end - start < 2 * _SAMPLE_RATE
-                    or (index == 0 and last == len(words) - 1)
+                    or (exclude_phrase is None and index == 0 and last == len(words) - 1)
                     or (last + 1 < len(words) and right > words[last + 1][1])):
                 continue
             if best is None or right > best[1]:
@@ -331,49 +359,65 @@ def _crop_wav(pcm: bytes, start: int, end: int) -> bytes:
     return output.getvalue()
 
 
+def voice_bank_source_sha(film: Path, role: str, bootstrap: str, wav_sha: str) -> str:
+    source_sha = _file_sha256(film / "shots" / f"{bootstrap}.mp4")
+    meta = read_strict_json(voice_meta_path(film)) if voice_meta_path(film).is_file() else {}
+    bank = (meta.get("roles") or {}).get(role, meta)
+    if bank.get("preserved_for_source_sha256") == source_sha and bank.get("wav_sha256") == wav_sha:
+        source_sha = bank["source_sha256"]
+    return source_sha
+
+
 def _speech_reference_binding(film: Path, role: str, bootstrap: str, wav_sha: str) -> dict:
+    source_sha = voice_bank_source_sha(film, role, bootstrap, wav_sha)
     return {"version": _SPEECH_REFERENCE_VERSION, "source_role": role, "source_shot": bootstrap,
-            "source_video_sha256": _file_sha256(film / "shots" / f"{bootstrap}.mp4"),
+            "source_video_sha256": source_sha,
             "source_wav_sha256": wav_sha, "sample_range": None}
 
 
-def crop_speech_reference(film: Path, role: str, bootstrap: str, wav: Path, spoken: str) -> tuple[Path | None, dict]:
-    """Select a disjoint, continuous sample from a verified role voice bank."""
-    data = wav.read_bytes()
-    binding = _speech_reference_binding(film, role, bootstrap, hashlib.sha256(data).hexdigest())
+def crop_speech_reference(film: Path, role: str, bootstrap: str, wav: Path, spoken: str) -> tuple[Path | None, dict | None]:
+    """Select a voiced sample or fall back to the verified role voice bank."""
     try:
+        data = wav.read_bytes()
+        binding = _speech_reference_binding(film, role, bootstrap, hashlib.sha256(data).hexdigest())
         meta = read_strict_json(voice_meta_path(film))
         bank = meta["roles"][role] if meta.get("roles") else meta
-        if (bank["wav_sha256"] != binding["source_wav_sha256"]
+        if (bank.get("source_shot", bootstrap) != bootstrap
+                or bank["wav_sha256"] != binding["source_wav_sha256"]
                 or bank["source_sha256"] != binding["source_video_sha256"]):
-            return None, binding
-        trim_start = float(bank["trim_start_sec"])
-        if not 0 <= trim_start < math.inf:
-            return None, binding
+            return None, None
+        trim_start = bank["trim_start_sec"]
+        if type(trim_start) not in (int, float) or not 0 <= trim_start < math.inf:
+            return None, None
         trim = Decimal(f"{trim_start:.3f}") if trim_start > 0.05 else Decimal(0)
-        words = _accepted_word_times(film, bootstrap, binding["source_video_sha256"], trim)
         pcm = _read_voice_pcm(data)
-        interval = _speech_window(words, set(speech_chars(compile_shot_text(spoken)["spoken"])), pcm)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, EOFError, wave.Error):
-        return None, binding
-    if interval is None:
-        return None, binding
-
-    start, end = interval
-    clip = _crop_wav(pcm, start, end)
-    if len(_read_voice_pcm(clip)) // 2 != end - start:
-        return None, binding
-    path = _crop_path(film, binding["source_wav_sha256"], start, end)
-    if not path.is_file() or path.read_bytes() != clip:
-        temporary = tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False)
-        pending = Path(temporary.name)
         try:
-            with temporary:
-                temporary.write(clip)
-            pending.replace(path)
-        finally:
-            pending.unlink(missing_ok=True)
-    return path, {**binding, "sample_range": [start, end]}
+            words = _accepted_word_times(film, bootstrap, binding["source_video_sha256"], trim)
+        except (OSError, ValueError, KeyError, TypeError):
+            words = []
+        target = speech_chars(compile_shot_text(spoken)["spoken"])
+        interval = (_speech_window(words, set(target), pcm)
+                    or _speech_window(words, set(), pcm, exclude_phrase=target))
+        if interval is None:
+            return wav, binding
+
+        start, end = interval
+        clip = _crop_wav(pcm, start, end)
+        if len(_read_voice_pcm(clip)) // 2 != end - start:
+            return None, None
+        path = _crop_path(film, binding["source_wav_sha256"], start, end)
+        if not path.is_file() or path.read_bytes() != clip:
+            temporary = tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False)
+            pending = Path(temporary.name)
+            try:
+                with temporary:
+                    temporary.write(clip)
+                pending.replace(path)
+            finally:
+                pending.unlink(missing_ok=True)
+        return path, {**binding, "sample_range": [start, end]}
+    except Exception:
+        return None, None
 
 
 def bound_speech_reference(film: Path, role: str, bootstrap: str, wav: Path, binding: dict) -> Path | None:

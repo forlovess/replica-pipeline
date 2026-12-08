@@ -224,7 +224,8 @@ class ScriptReplicationTests(unittest.TestCase):
 
         adapt, review = prompts["vo-adapt"], prompts["vo-review"]
         for rule in ("Keep spoken product-handling claims consistent", "action_category, subject, opening_composition",
-                     "copy_visual_sync", "背上了", "背在肩上", "提包", "手持", "开包",
+                     "copy_visual_sync", "Make wearing or use claims only when the beat shows",
+                     "Describe worn actions as worn and hand-held actions as hand-held",
                      "unambiguous Chinese wording for TTS/ASR", "这只", "这款", "这个",
                      "Use visual_conflicts", "worn_rule", 'set both spoken and role to ""',
                      "multiple sentence or clause pauses", "leave comfortable tail headroom", "the final 0.5 seconds"):
@@ -320,8 +321,8 @@ class ScriptReplicationTests(unittest.TestCase):
             def edit(images, prompt, destination, **kwargs):
                 self.assertNotIn("source shot frame", prompt)
                 self.assertIn("target setting and wardrobe above are mandatory", prompt)
-                self.assertIn("both straps over the shoulders", prompt)
-                self.assertIn("keep it in the hands", prompt)
+                self.assertNotIn("both straps over the shoulders", prompt)
+                self.assertIn("keep it held as directed", prompt)
                 self.assertEqual(images[0], ref.resolve())
                 shutil.copyfile(ref, destination)
                 return {"request_id": "fake-image"}, "openai:test"
@@ -334,8 +335,8 @@ class ScriptReplicationTests(unittest.TestCase):
                     self.assertNotIn("<d>", body["prompt"])
                     self.assertNotIn("<Video 1>", body["prompt"])
                     self.assertIn("No dialogue, no voice, no speech", body["prompt"])
-                    self.assertIn("both straps over the shoulders", body["prompt"])
-                    self.assertIn("keep it in the hands", body["prompt"])
+                    self.assertNotIn("both straps over the shoulders", body["prompt"])
+                    self.assertIn("keep it held as directed", body["prompt"])
                     return b'{"taskId":"fake"}'
                 return take.read_bytes() if path.endswith("/file") else b'{"status":"SUCCEEDED"}'
 
@@ -349,7 +350,9 @@ class ScriptReplicationTests(unittest.TestCase):
             stack.enter_context(patch.object(h3_submit, "req", side_effect=fake_h3))
             stack.enter_context(patch.dict(os.environ))
             os.environ.pop("REPLICA_H3_SIZE", None)
-            result = automation.autorun(film, source=source, product_kit=kit, closeness="own", assemble=True)
+            spec = root / "kit.json"
+            vlm_review.write_json(spec, {"root": kit.name, **{"presenter": {"traits": {"outfit": "Plain linen shirt", "gender": "female", "apparent_age": "adult", "hair": "Brown curls"}, "place": "Daylit studio"}}})
+            result = automation.autorun(film, source=source, product_kit=spec, closeness="own", assemble=True)
             self.assertEqual(result["verdict"], "PASS", result)
             self.assertFalse((film / "qa/source-regions.json").exists())
             state = pipeline.load(film)
@@ -578,6 +581,24 @@ class ScriptReplicationTests(unittest.TestCase):
 
             prompt, _, _, new = h3_submit._generation_inputs(film, row)
             self.assertIn("Keep the bag held in the hands", prompt)
+            self.assertNotIn("generic_carry", new)
+            self.assertEqual(new["prompt_sha256"], "1fa7521f9c2184062e7617abdeeeffd177dccab04f37681c2b332c73dabc082a")
+            self.assertEqual(h3_submit._validate_task_inputs(
+                film, "S01", {**new, "duration_requested": 4, "acceptance": "PASS"}), {})
+
+            size = {"worn_rule": "Fit high against the body.", "phrase": "Compact profile",
+                    "user_spec_text": "Show the two-tone trim."}
+            vlm_review.write_json(film / "qa/SIZE-LOCK.json", size)
+            fresh, _, _, submitted = h3_submit._generation_inputs(film, row, new_request=True)
+            self.assertIs(submitted["generic_carry"], True)
+            self.assertIn("Keep it held as directed", fresh)
+            for spec in size.values():
+                self.assertIn(spec, fresh)
+            self.assertNotRegex(fresh, r"both straps|above the waist|near-square|backpack on the back|bag small")
+            self.assertEqual(h3_submit._validate_task_inputs(
+                film, "S01", {**submitted, "duration_requested": 4, "acceptance": "PASS"}), {})
+            self.assertEqual(h3_submit._generation_inputs(film, row)[3]["prompt_sha256"], new["prompt_sha256"])
+
             legacy_prompt, _, _, old = h3_submit._generation_inputs(film, row, legacy_back_noun=True)
             self.assertIn("Place both straps over the shoulders", legacy_prompt)
             self.assertEqual(old.keys(), new.keys())
@@ -596,6 +617,31 @@ class ScriptReplicationTests(unittest.TestCase):
             frame.write_bytes(b"different opening")
             with self.assertRaises(h3_submit.BeatPromptOrFrameChanged):
                 h3_submit._validate_task_inputs(film, "S01", saved)
+
+    def test_target_casting_requires_kit_or_preserves_existing_presenter_lock(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from replica_pipeline import automation, vlm_review
+
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            with self.assertRaisesRegex(automation.StageFailure, "Missing presenter traits and place"):
+                automation.target_casting(film)
+
+            traits = {"gender": "male", "apparent_age": "adult", "hair": "Grey curls", "outfit": "Olive shirt"}
+            lock = film / "qa/PERSON-LOCK.json"
+            vlm_review.write_json(lock, {"traits": traits, "place": "Workshop", "shots": {"S01": {"status": "PASS"}}})
+            before = lock.read_bytes()
+            self.assertEqual(automation.target_casting(film), (traits, "Workshop"))
+            (film / beats.SHEET).touch()
+            automation._init_person(film, "auto")
+            self.assertEqual(lock.read_bytes(), before)
+
+            kit_traits = {**traits, "outfit": "Denim jacket"}
+            vlm_review.write_json(film / automation.KIT_RECEIPT,
+                                  {"presenter": {"traits": kit_traits, "place": "Daylit studio"}})
+            self.assertEqual(automation.target_casting(film), (kit_traits, "Daylit studio"))
 
     def test_product_kit_controls_carry_and_opening_prompt_wording(self):
         from pathlib import Path
@@ -723,7 +769,12 @@ class ScriptReplicationTests(unittest.TestCase):
                 }
                 for path, prompt in prompts.items():
                     with self.subTest(action=action, path=path):
-                        self.assertIn(expected, prompt)
+                        if path == "still":
+                            self.assertIn("Follow the described action and opening pose", prompt)
+                            self.assertIn(job, prompt)
+                            self.assertNotIn("both straps over the shoulders", prompt)
+                        else:
+                            self.assertIn(expected, prompt)
                         for phrase in forbidden:
                             self.assertNotIn(phrase, prompt)
 
@@ -1349,7 +1400,7 @@ class ScriptReplicationTests(unittest.TestCase):
 
                 self.assertEqual(result["verdict"], "FAIL" if second_failure else "PASS", result)
                 self.assertEqual(automation.read_strict_json(ref), result)
-                self.assertEqual(prepare.call_count, 2)
+                self.assertEqual(prepare.call_count, 1)
                 state = pipeline.load(film)
                 repair = state["vo_pronunciation_repair"]
                 self.assertEqual(h3_seeds, [original_seed, repair["seed"]])

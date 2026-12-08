@@ -700,5 +700,7 @@ class RoleVoiceTests(unittest.TestCase):
                 self.assertEqual(h3_submit._validate_task_inputs(film, "S02", {**old, "duration_requested": 4}), {})
                 payload, new = h3_submit.build_payload(film, "S02", 4)
                 self.assertNotIn("referenceAudiosBase64", payload)
-                self.assertNotEqual(new["prompt_sha256"], old["prompt_sha256"])
+                self.assertNotIn("speech_reference", new)
+                self.assertEqual(new["beat_input_binding"]["input_mode"], "no_voice")
+                self.assertEqual(h3_submit._validate_task_inputs(film, "S02", {**new, "duration_requested": 4}), {})
                 self.assertEqual(h3_submit._validate_task_inputs(film, "S02", {**old, "duration_requested": 4}), {})

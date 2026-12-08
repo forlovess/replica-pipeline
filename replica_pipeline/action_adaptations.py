@@ -68,11 +68,20 @@ def propose_adaptations(film: Path, *, shots: list[str] | None = None, provider:
         raise ValueError("Unknown shots: " + ", ".join(sorted(unknown)))
     source, duration, refs, shared = _context(film, plan)
     updates = {}
+    changed = False
     for row in rows:
         sid = row["id"]
         if shots and sid not in shots:
             continue
         inputs = _shot_inputs(shared, row, duration)
+        if isinstance(row.get(PROPOSAL), dict) and "action_adaptations" in row:
+            try:
+                _validate_proposal(film, row, inputs)
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            else:
+                updates[sid] = {key: row[key] for key in ("action_adaptations", PROPOSAL)}
+                continue
         start, end = inputs["source_span"]
         with tempfile.TemporaryDirectory(prefix="replica-adaptations-") as directory:
             work = Path(directory)
@@ -112,12 +121,12 @@ def propose_adaptations(film: Path, *, shots: list[str] | None = None, provider:
                 raise ValueError(f"{sid}: invalid replacement_action: " + "; ".join(errors))
         updates[sid] = {"action_adaptations": adaptations,
                         PROPOSAL: {"proposed_by": provider_id, "raw": raw}}
-    if read_strict_json(path) != plan or _context(film, plan) != (source, duration, refs, shared):
-        raise ValueError("Action adaptation inputs changed during review")
-    updated = {**plan, "shots": [{**row, **updates.get(row["id"], {})} for row in rows]}
-    if updated != plan:
-        write_json(path, updated)
-    return {"shots": updates, "changed": updated != plan}
+        if read_strict_json(path) != plan or _context(film, plan) != (source, duration, refs, shared):
+            raise ValueError("Action adaptation inputs changed during review")
+        row.update(updates[sid])
+        write_json(path, plan)
+        changed = True
+    return {"shots": updates, "changed": changed}
 
 
 def validate_proposals(film: Path, plan: dict) -> None:
@@ -127,17 +136,21 @@ def validate_proposals(film: Path, plan: dict) -> None:
     _, duration, _, shared = _context(film, plan)
     for row in rows:
         sid = row["id"]
-        evidence = row[PROPOSAL]
-        provider = evidence.get("proposed_by")
-        require_provider(provider)
-        expected = {"action_adaptations": validate_action_adaptations(row)}
-        inputs = _shot_inputs(shared, row, duration)
         try:
-            actual = read_raw(film, evidence.get("raw"), sid, _raw_key(expected, provider, inputs), RAW_KIND, provider, inputs)
-            if actual != expected:
-                raise ValueError("action_adaptations differ from the raw response")
+            _validate_proposal(film, row, _shot_inputs(shared, row, duration))
         except (OSError, ValueError) as exc:
             raise ValueError(f"{sid}: {exc}; rerun propose-adaptations for the current plan") from exc
+
+
+def _validate_proposal(film: Path, row: dict, inputs: dict) -> None:
+    evidence = row[PROPOSAL]
+    provider = evidence.get("proposed_by")
+    require_provider(provider)
+    expected = {"action_adaptations": validate_action_adaptations(row)}
+    actual = read_raw(film, evidence.get("raw"), row["id"], _raw_key(expected, provider, inputs),
+                      RAW_KIND, provider, inputs)
+    if actual != expected:
+        raise ValueError("action_adaptations differ from the raw response")
 
 
 def adaptation_report(shots: list[dict]) -> dict:
