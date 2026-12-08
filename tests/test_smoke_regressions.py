@@ -1179,6 +1179,91 @@ class SmokeRegressionTests(unittest.TestCase):
                 self.assertEqual(feedback["editable_shot_ids"], editable)
                 self.assertEqual(feedback["locked_shot_ids"], [sid for sid in shot_ids if sid not in editable])
 
+    def test_vo_retry_scope_unlocks_from_reviewer_details_and_avoids_deadlock(self):
+        shot_ids = [f"S{i:02d}" for i in range(1, 6)]
+        generic = {"check": "beat_structure", "severity": "blocking", "evidence": "structure_match=false",
+                   "fix": "Correct beat_structure."}
+        detail = {"check": "structure", "severity": "minor",
+                  "evidence": "S05 将「通勤逛街短途出行」映射为空。",
+                  "fix": "在 S05 补回上学、出去玩都能背。"}
+        draft = [{"id": sid} for sid in shot_ids]
+
+        with self.subTest("reviewer_details_names_S05"):
+            feedback = {"previous_draft": draft, "blocking_issues": [generic],
+                        "deterministic_gate_failures": [], "reviewer_details": [detail]}
+            automation._vo_retry_scope(feedback, shot_ids, {"structure_match"})
+            self.assertEqual(feedback["editable_shot_ids"], ["S05"])
+            self.assertEqual(feedback["locked_shot_ids"], ["S01", "S02", "S03", "S04"])
+
+        with self.subTest("blocking_without_named_shots_unlocks_all"):
+            feedback = {"previous_draft": draft, "blocking_issues": [generic],
+                        "deterministic_gate_failures": [], "reviewer_details": []}
+            automation._vo_retry_scope(feedback, shot_ids, {"structure_match"})
+            self.assertEqual(feedback["editable_shot_ids"], shot_ids)
+            self.assertEqual(feedback["locked_shot_ids"], [])
+
+    def test_vo_content_recovery_empty_editable_list_falls_back_to_named_shots(self):
+        shot_ids = [f"S{i:02d}" for i in range(1, 6)]
+        feedback_data = {
+            "editable_shot_ids": [],
+            "blocking_issues": [{"check": "beat_structure", "severity": "blocking",
+                                 "evidence": "structure_match=false", "fix": "Correct beat_structure."}],
+            "reviewer_details": [{"check": "structure", "severity": "minor",
+                                  "evidence": "S05 omits the outing beat",
+                                  "fix": "Restore a school or outing cue in S05."}],
+        }
+        findings = feedback_data["blocking_issues"]
+        details = feedback_data.get("reviewer_details") or []
+        named = "\n".join([
+            "structure_match=false",
+            *(f"{issue['evidence']} {issue['fix']}" for issue in findings),
+            *(f"{issue.get('evidence', '')} {issue.get('fix', '')}" for issue in details),
+        ])
+        recovery_ids = set(feedback_data.get("editable_shot_ids") or automation._vo_retry_shot_ids(named, shot_ids))
+        if not recovery_ids and findings:
+            recovery_ids = set(shot_ids)
+        self.assertEqual(recovery_ids, {"S05"})
+
+        feedback_data["reviewer_details"] = []
+        named = "\n".join([
+            "structure_match=false",
+            *(f"{issue['evidence']} {issue['fix']}" for issue in findings),
+        ])
+        recovery_ids = set(feedback_data.get("editable_shot_ids") or automation._vo_retry_shot_ids(named, shot_ids))
+        if not recovery_ids and findings:
+            recovery_ids = set(shot_ids)
+        self.assertEqual(recovery_ids, set(shot_ids))
+
+    def test_vo_adapt_retries_unlock_s05_from_structure_reviewer_details(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            source, base, draft, passed = self.script_vo_retry_fixture(
+                film, ("看这款粉格包", "先看前袋", "小物分开放", "东西也好找", "花边也挺好看"))
+            detail = {"check": "structure", "severity": "blocking",
+                      "evidence": "S05 将「通勤逛街短途出行」映射为空。",
+                      "fix": "在 S05 补回上学、出去玩都能背。"}
+            failed = {**passed, "structure_match": False, "issues": [detail]}
+            fixed = json.loads(json.dumps(draft))
+            fixed["shots"][4]["spoken"] = "上学出去玩都能背。"
+            fixed["shots"][4]["clause_mapping"] = [{
+                "source_clause": "花边也挺好看", "remake_clause": "上学出去玩都能背",
+                "status": "substituted", "reason": "context_not_applicable"}]
+            responses = [draft, failed, fixed, passed]
+            with patch.object(automation.beats, "film_plan_base", return_value=base), \
+                    patch.object(automation, "extract_review_frame", return_value=source), \
+                    patch.object(automation, "invoke_vlm", side_effect=[
+                        (response, "codex:test") for response in responses]) as invoke:
+                automation.vo_adapt(film)
+                pipeline._generated_evidence(film, "2_vo_adapt")
+            retry = invoke.call_args_list[2].args[1].split("Fix these issues from the previous attempt: ", 1)[1]
+            feedback, _ = json.JSONDecoder().raw_decode(retry)
+            self.assertEqual(feedback["editable_shot_ids"], ["S05"])
+            self.assertEqual(feedback["locked_shot_ids"], ["S01", "S02", "S03", "S04"])
+            self.assertEqual(feedback["reviewer_details"][0]["evidence"], detail["evidence"])
+            self.assertIn("use-case or occasion clauses", invoke.call_args_list[0].args[1])
+            attempts = json.loads((film / automation.VO_RUN).read_text())["attempts"]
+            self.assertEqual([item["status"] for item in attempts], ["fail", "pass"])
+
     def test_vo_mapping_prefix_error_retries_without_using_content_budget(self):
         for repeat in (False, True):
             with self.subTest(repeat=repeat), TemporaryDirectory() as directory:
@@ -1237,7 +1322,8 @@ class SmokeRegressionTests(unittest.TestCase):
                 self.assertEqual(feedback["blocking_issues"], latest["blocking_issues"])
                 self.assertEqual(feedback["reviewer_details"], [detail])
                 self.assertEqual(feedback["deterministic_gate_failures"], [])
-                self.assertEqual(feedback["editable_shot_ids"], ["S03"])
+                # Blocking names S03; cadence reviewer_details also unlocks the S03→S05 range ends.
+                self.assertEqual(feedback["editable_shot_ids"], ["S03", "S05"])
                 self.assertRegex(latest["context_sha256"], r"^[0-9a-f]{64}$")
                 self.assertTrue(first_retry_feedback().startswith(". "))
 

@@ -1643,14 +1643,23 @@ def _vo_retry_scope(feedback: dict, shot_ids: list[str], failed_flags: set[str])
     if not _vo_shots_match(feedback.get("previous_draft"), shot_ids):
         return
     blocking = feedback["blocking_issues"]
+    detail_bits = [
+        f"{item.get('check', '')} {item.get('evidence', '')} {item.get('fix', '')}"
+        for item in feedback.get("reviewer_details") or ()
+        if isinstance(item, dict)
+    ]
     evidence = "\n".join([*feedback["deterministic_gate_failures"],
-                          *(f"{issue['check']} {issue['evidence']} {issue['fix']}" for issue in blocking)])
+                          *(f"{issue['check']} {issue['evidence']} {issue['fix']}" for issue in blocking),
+                          *detail_bits])
     editable = _vo_retry_shot_ids(evidence, shot_ids)
     if not editable:
         if "hook_kept" in failed_flags:
             editable.add(shot_ids[0])
         if "cta_kept" in failed_flags:
             editable.add(shot_ids[-1])
+    # Never deadlock: blocking findings with no named editable shots unlock the whole draft.
+    if not editable and blocking:
+        editable = set(shot_ids)
     feedback.update(editable_shot_ids=[sid for sid in shot_ids if sid in editable],
                     locked_shot_ids=[sid for sid in shot_ids if sid not in editable])
 
@@ -1727,6 +1736,11 @@ def _vo_retry_feedback(record: dict, response: dict | None, rows: list[dict], pr
         editable -= excluded
         feedback.update(editable_shot_ids=[sid for sid in shot_ids if sid in editable],
                         locked_shot_ids=[sid for sid in shot_ids if sid not in editable])
+    if feedback.get("blocking_issues") and not feedback.get("editable_shot_ids") and _vo_shots_match(
+            feedback.get("previous_draft"), shot_ids):
+        keep = [sid for sid in shot_ids if sid not in excluded]
+        feedback.update(editable_shot_ids=keep or list(shot_ids),
+                        locked_shot_ids=[sid for sid in shot_ids if sid not in (keep or shot_ids)])
     return feedback, pending, repaired
 
 
@@ -1833,7 +1847,11 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                     "Keep transferable meanings (kept, empty reason); minor modifiers may be dropped. "
                     "Substitute banned terms (banned_term), unsupported claims (unverifiable_claim), or "
                     "inapplicable source context (context_not_applicable) with allowed facts or neutral conversational "
-                    "cues that serve the same purpose. If a source clause can be omitted while preserving its beat, "
+                    "cues that serve the same purpose. For use-case or occasion clauses marked "
+                    "context_not_applicable (commute, school, outing, travel, shopping, and similar scene beats), "
+                    "remake_clause must be a non-empty brief-supported substitute that keeps that beat; "
+                    "do not emit remake_clause=\"\" when that would drop the use-case beat from the script. "
+                    "If a source clause can be omitted while preserving its beat, "
                     "use an empty remake_clause with status substituted and the applicable reason. "
                     'Keep the omitted text in source_clause. If all source clauses in a script-mode shot are '
                     'validly omitted this way, set both spoken and role to "". '
@@ -2078,8 +2096,18 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
         if not any(item.get("content_recovery") and item.get("context_sha256") == context_sha256
                    for item in history):
             findings = feedback_data["blocking_issues"]
-            named = "\n".join([str(exc), *(f"{issue['evidence']} {issue['fix']}" for issue in findings)])
-            recovery_ids = set(feedback_data.get("editable_shot_ids", _vo_retry_shot_ids(named, shot_ids))) - protected_ids
+            details = feedback_data.get("reviewer_details") or []
+            named = "\n".join([
+                str(exc),
+                *(f"{issue['evidence']} {issue['fix']}" for issue in findings),
+                *(f"{issue.get('evidence', '')} {issue.get('fix', '')}" for issue in details
+                  if isinstance(issue, dict)),
+            ])
+            # Empty list must not swallow the named-shot fallback (`[] or fallback`).
+            recovery_ids = set(feedback_data.get("editable_shot_ids") or _vo_retry_shot_ids(named, shot_ids))
+            if not recovery_ids and findings:
+                recovery_ids = set(shot_ids)
+            recovery_ids -= protected_ids
             # Lock rows from the draft that produced the last failure.
             recovery_draft = response["shots"] if isinstance(response, dict) and isinstance(
                 response.get("shots"), list) else []
