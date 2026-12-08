@@ -1725,6 +1725,11 @@ def _finish_acceptance(film: Path, shot: str, state: dict, role: str, bootstrap:
     state.pop("review_schema_failures", None)
     state.update(state="DOWNLOADED", acceptance="PASS", file=str(film / "shots" / f"{shot}.mp4"))
     _save_task(film / "tasks" / f"{shot}.task.json", state)
+    try:
+        from .automation import mark_shot_passed
+    except ImportError:
+        from automation import mark_shot_passed
+    mark_shot_passed(film, shot, stage="h3_video")
     return voice
 
 
@@ -2951,6 +2956,11 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
             if not accepted_shot_errors(film, row):
                 skipped.append(sid)
                 _clear_shot_failure(path, report, sid)
+                try:
+                    from .automation import mark_shot_passed
+                except ImportError:
+                    from automation import mark_shot_passed
+                mark_shot_passed(film, sid, stage="h3_video")
             else:
                 if sid in placement_protected and beat_review_presenter(film) != placement["presenter"]:
                     raise ValueError(f"{sid}: presenter contract changed during placement repair")
@@ -2970,6 +2980,11 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                         else:
                             skipped.append(sid)
                             _clear_shot_failure(path, report, sid)
+                            try:
+                                from .automation import mark_shot_passed
+                            except ImportError:
+                                from automation import mark_shot_passed
+                            mark_shot_passed(film, sid, stage="h3_video")
                             continue
                 if sid in outcome_locked:
                     raise ValueError(f"{sid}: protected accepted take is unavailable during visible outcome repair")

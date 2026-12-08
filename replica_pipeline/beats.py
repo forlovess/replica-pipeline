@@ -128,9 +128,26 @@ def carry_direction(row: dict, *, film: Path | None = None, is_backpack: bool | 
     return BACKPACK_CARRY_DIRECTION
 
 
+def _strip_size_dimensions(text: str) -> str:
+    """Remove explicit cm / 厘米 measurements that prompt lint forbids."""
+    dimension = r"\d+(?:\.\d+)?\s*(?:cm|厘米)?"
+    cleaned = re.sub(rf"(?:约\s*|\babout\s+)?{dimension}(?:\s*[×x*]\s*{dimension})*",
+                     "", text, flags=re.IGNORECASE)
+    cleaned = cleaned.replace("厘米", "").replace("cm", "").replace("CM", "")
+    cleaned = re.sub(r"\s+([，,;；。|])", r"\1", cleaned)
+    cleaned = re.sub(r"([，,;；|])(?:\s*[，,;；|])+", r"\1", cleaned).strip(" ，,;；|")
+    return cleaned
+
+
 def kit_carry_direction(row: dict, size: dict) -> str:
-    specs = [size[key].strip() for key in ("worn_rule", "phrase", "user_spec_text")
-             if isinstance(size.get(key), str) and size[key].strip()]
+    specs = []
+    for key in ("worn_rule", "phrase", "user_spec_text"):
+        value = size.get(key)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        cleaned = _strip_size_dimensions(value.strip())
+        if cleaned:
+            specs.append(cleaned)
     beat = row.get("beat") or {}
     action = "\n".join(str(value or "") for value in (
         beat.get("action_category"), beat.get("subject"), beat.get("copy_visual_sync"),

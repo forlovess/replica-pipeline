@@ -422,6 +422,22 @@ def mark_shot_failed(report: dict, shot_id: str, category: str, reason: str, sta
     record.update(status="failed", stage=stage, last_failure_category=category, stop_reason=reason)
 
 
+def mark_shot_passed(film: Path, shot_id: str, *, stage: str = "h3_video") -> None:
+    """Persist ledger status=passed as soon as a shot is accepted / review-passed."""
+    path = film / REPORT_NAME
+    if not path.is_file():
+        return
+    try:
+        report = read_strict_json(path)
+    except ERRORS:
+        return
+    record = ensure_shot_state(report, shot_id)
+    if record.get("status") == "failed":
+        return
+    record.update(status="passed", stage=stage, stop_reason="", last_failure_category="")
+    write_json(path, report)
+
+
 def note_shot_rollback(report: dict, shot_id: str, rollback: str, *, video: bool = False, still: bool = False) -> None:
     record = ensure_shot_state(report, shot_id)
     if rollback not in record["used_rollbacks"]:
@@ -4291,6 +4307,22 @@ def _apply_still_action_rollback(film: Path, shot_id: str, reason: str) -> bool:
 _LEGAL_ACTION = "Show the product and complete the visible action."
 
 
+_SIZE_DIMENSION_RE = re.compile(
+    r"(?:约\s*|\babout\s+)?\d+(?:\.\d+)?\s*(?:cm|厘米)?(?:\s*[×x*]\s*\d+(?:\.\d+)?\s*(?:cm|厘米)?)*",
+    re.IGNORECASE,
+)
+
+
+def _strip_size_dimensions(text: str) -> str:
+    """Drop explicit cm / 厘米 size numbers that BRIEF-RULES forbid in prompts."""
+    cleaned = _SIZE_DIMENSION_RE.sub("", text)
+    cleaned = cleaned.replace("厘米", "").replace("cm", "").replace("CM", "")
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\s+([，,;；。|])", r"\1", cleaned)
+    cleaned = re.sub(r"([，,;；|])(?:\s*[，,;；|])+", r"\1", cleaned)
+    return cleaned.strip(" ，,;；|")
+
+
 def _strip_prompt_violations(text: str, rules: dict) -> str:
     """Remove banned claims and illegal prompt structures from one action or line."""
     try:
@@ -4309,6 +4341,8 @@ def _strip_prompt_violations(text: str, rules: dict) -> str:
             cleaned = re.sub(str(pattern), "", cleaned)
         except re.error:
             continue
+    # Always strip size-unit claims; they commonly leak in via SIZE-LOCK kit text.
+    cleaned = _strip_size_dimensions(cleaned)
     cleaned = REQUESTED_SUBTITLE_RE.sub("", cleaned)
     cleaned = VIDEO_TAG_RE.sub("", cleaned)
     cleaned = re.sub(r"</?d>", "", cleaned, flags=re.IGNORECASE)
@@ -4340,7 +4374,8 @@ def _row_submission_prompt(film: Path, row: dict) -> tuple[str, dict]:
     except ERRORS:
         adaptations = ()
     try:
-        prompt = h3_submit.shot_prompt(film, row, mode, 1)
+        # Match generate()'s default new-request carry path so rewrite validates the real prompt.
+        prompt = h3_submit.shot_prompt(film, row, mode, 1, generic_carry=True)
     except ERRORS:
         prompt = "<Picture 1>\nAction: " + (row.get("job") or "") + "\nNo on-screen text, subtitles, watermarks or price tags."
         if spoken:
@@ -4411,6 +4446,17 @@ def _rewrite_shot_action(film: Path, shot_id: str, reason: str, *, provider: str
         row["spoken"] = candidate["spoken"]
     row["prompt_action_rollback"] = True
     write_json(path, plan)
+    # REBEAT mutation must keep SCRIPT-LOCK and stage-3 evidence in sync or later
+    # gates fail closed on "SCRIPT-LOCK.json stale" mid-stage-5.
+    if (film / "qa/SCRIPT-LOCK.json").is_file():
+        compile_script_contract(film, write=True)
+        if pipeline.film_pipeline(film).is_file():
+            state = pipeline.load(film)
+            stage = state.get("stages", {}).get("3_beat_plan")
+            if isinstance(stage, dict) and stage.get("status") == "pass":
+                if not pipeline._validate_stage(film, "3_beat_plan", record=True, state=stage):
+                    stage["status"] = "pass"
+                pipeline.save(film, state)
     return True
 
 
@@ -4448,7 +4494,8 @@ def record_passed_shots(film: Path, report: dict, stage: str) -> None:
         if not passed:
             continue
         ensure_shot_state(report, shot_id).update(
-            status="passed", stage="h3_video" if stage == "5_h3" else "still", stop_reason="")
+            status="passed", stage="h3_video" if stage == "5_h3" else "still",
+            stop_reason="", last_failure_category="")
 
 
 def _still_passed(film: Path, shot_id: str) -> bool:

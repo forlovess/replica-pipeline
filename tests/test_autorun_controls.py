@@ -219,6 +219,82 @@ class AutorunControlTests(unittest.TestCase):
                     patch("builtins.print"):
                 self.assertEqual(pipeline.cmd_automation(args), 2)
 
+    def test_accept_marks_autorun_ledger_passed_immediately(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            (film / "qa").mkdir(parents=True)
+            (film / "tasks").mkdir()
+            (film / "shots").mkdir()
+            write_json(film / automation.REPORT_NAME, {"shots": {"S01": {
+                "status": "running", "stage": "h3_video", "still_attempts": 0, "still_rollback_used": False,
+                "video_attempts": 2, "video_rollback_used": False, "used_rollbacks": [],
+                "last_failure_category": "visual", "stop_reason": "retrying",
+            }}})
+            write_json(film / "tasks/S01.task.json", {
+                "state": "DOWNLOADED", "acceptance": "PASS", "sha256": "abc", "role": "HOST",
+            })
+            (film / "shots/S01.mp4").write_bytes(b"fake")
+            automation.mark_shot_passed(film, "S01")
+            report = automation.read_strict_json(film / automation.REPORT_NAME)
+            self.assertEqual(report["shots"]["S01"]["status"], "passed")
+            self.assertEqual(report["shots"]["S01"]["stage"], "h3_video")
+            self.assertEqual(report["shots"]["S01"]["stop_reason"], "")
+            self.assertEqual(report["shots"]["S01"]["last_failure_category"], "")
+            self.assertEqual(report["shots"]["S01"]["video_attempts"], 2)
+
+            # Failed ledger rows stay failed — do not resurrect them as passed.
+            write_json(film / automation.REPORT_NAME, {"shots": {"S02": {
+                **automation.blank_shot_state(), "status": "failed", "stop_reason": "cap",
+            }}})
+            automation.mark_shot_passed(film, "S02")
+            self.assertEqual(
+                automation.read_strict_json(film / automation.REPORT_NAME)["shots"]["S02"]["status"], "failed")
+
+            # Acceptance finish path must persist passed into AUTORUN.
+            write_json(film / automation.REPORT_NAME, {"shots": {"S03": automation.blank_shot_state()}})
+            state = {"state": "NEEDS_ACCEPTANCE", "shot": "S03"}
+            with patch.object(h3_submit, "ensure_voice_lock", return_value=None), \
+                    patch.object(h3_submit, "_save_task"):
+                h3_submit._finish_acceptance(film, "S03", state, "", "")
+            self.assertEqual(state["acceptance"], "PASS")
+            self.assertEqual(
+                automation.read_strict_json(film / automation.REPORT_NAME)["shots"]["S03"]["status"], "passed")
+
+    def test_rewrite_shot_action_strips_cm_size_claims(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            (film / "qa").mkdir(parents=True)
+            (film / "prompts").mkdir()
+            write_json(film / "qa/BRIEF-RULES.json", {
+                "banned_terms": ["cm", "厘米"],
+                "banned_patterns": [r"\d+\s*cm", r"\d+\s*厘米"],
+                "allowed_claims": ["包型"],
+            })
+            write_json(film / "qa/SIZE-LOCK.json", {
+                "phrase": "迷你款，正面近正方形，约 26×27×13 cm",
+                "worn_rule": "手持展示，包底在腰以上。",
+                "user_spec_text": "实物约 26×27×13 cm（宽×高×厚）",
+            })
+            write_json(film / "qa/PERSON-LOCK.json", {"traits": {"hair": "black"}, "place": "studio"})
+            row = {
+                "id": "S01", "sec": 4, "beat": {"shot_size": "medium", "t0": 0, "t1": 4},
+                "job": "Hold the 26cm mini backpack beside the chest and show the front bow.",
+                "spoken": "看看这款包。", "silent": False,
+            }
+            write_json(film / automation.PLAN_NAME, {"shots": [row]})
+            (film / "prompts/S01.txt").write_text("HOST: 看看这款包。\n", encoding="utf-8")
+            # Kit carry must not reintroduce cm into the generate prompt.
+            carry = __import__("replica_pipeline.beats", fromlist=["kit_carry_direction"]).kit_carry_direction(
+                row, automation.read_strict_json(film / "qa/SIZE-LOCK.json"))
+            self.assertNotRegex(carry, r"(?i)\bcm\b|厘米|\d+\s*[×x]")
+            self.assertTrue(automation._rewrite_shot_action(film, "S01", "cm lint", provider="codex"))
+            saved = automation.read_strict_json(film / automation.PLAN_NAME)["shots"][0]
+            self.assertTrue(saved["prompt_action_rollback"])
+            self.assertNotRegex(saved["job"], r"(?i)\bcm\b|厘米")
+            prompt, lint = automation._row_submission_prompt(film, saved)
+            self.assertTrue(lint["ok"], lint.get("errors"))
+            self.assertNotRegex(prompt, r"(?i)\bcm\b|厘米")
+
     def test_removed_cards_block_short_cut_merges(self):
         for kind in ("title_card", "platform_endcard"):
             with self.subTest(kind=kind):
