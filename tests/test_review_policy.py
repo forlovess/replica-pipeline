@@ -40,7 +40,7 @@ class ReviewPolicyTests(unittest.TestCase):
             ("editable fix", {**locked_finding, "fix": "恢复 S02 的介绍。"}, "", ["beat_structure"]),
             ("editable reason", locked_finding, "S02 漏掉前袋", ["beat_structure"]),
             ("unlisted reference", locked_finding, "S99 漏掉前袋", ["beat_structure"]),
-            ("no references", {**locked_finding, "evidence": "侧袋展示顺序变化"}, "整体结构有变化", ["beat_structure"]),
+            ("no references", {**locked_finding, "evidence": "侧袋展示顺序变化"}, "整体结构有变化", []),
             ("reason only", {**locked_finding, "evidence": "侧袋展示顺序变化"}, "S04 展示顺序变化", []),
         )
         for name, finding, reason, expected in cases:
@@ -59,25 +59,32 @@ class ReviewPolicyTests(unittest.TestCase):
                 self.assertIs(response["structure_match"], False)
                 self.assertEqual(response["issues"], [finding])
 
-    def test_vo_locked_structure_findings_are_minor_and_other_gates_still_apply(self):
-        finding = review_policy.issue("beat_structure", "S01 开头结构不同", "恢复 S01 的介绍。", "blocking")
+    def test_vo_named_findings_use_policy_severity_on_locked_shots(self):
+        structure = review_policy.issue("beat_structure", "S01 开头结构不同", "恢复 S01 的介绍。", "blocking")
+        minor = [review_policy.issue(check, "S01 有差异", "调整 S01。", "blocking")
+                 for check in ("cadence", "ai_taste", "oral_language", "mapping_label", "outfit")]
         response = dict(facts_supported=True, structure_match=False, rhythm_match=True,
-                        hook_kept=True, cta_kept=True, own_changes_necessary=True, issues=[finding], reason="")
+                        hook_kept=True, cta_kept=True, own_changes_necessary=True, issues=[structure, *minor])
         result = review_policy.vo_review(response, locked_shot_ids=["S01"])
-        self.assertEqual(result["blocking_issues"], [])
-        self.assertEqual(result["minor_issues"], [{**finding, "severity": "minor"}])
-        for flag, check in (("hook_kept", "hook_strength"), ("cta_kept", "cta_type"),
-                            ("facts_supported", "unsupported_claim"), ("rhythm_match", "cadence")):
+        self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual(result["minor_issues"], [{**item, "severity": "minor"} for item in response["issues"]])
+
+        claim = review_policy.issue("unsupported_claim", "S01 含未证实承诺", "删除承诺。", "blocking")
+        response["issues"].append(claim)
+        result = review_policy.vo_review(response, locked_shot_ids=["S01"])
+        self.assertEqual(result["blocking_issues"], [claim])
+
+    def test_vo_bare_flags_preserve_independent_gates(self):
+        response = dict(facts_supported=True, structure_match=False, rhythm_match=True,
+                        hook_kept=False, cta_kept=False, own_changes_necessary=True, issues=[])
+        for flag, check in (("facts_supported", "unsupported_claim"), ("rhythm_match", "cadence"),
+                            ("own_changes_necessary", "own_verbatim")):
             with self.subTest(flag=flag):
-                failed = {**response, flag: False}
-                whole = review_policy.vo_review(failed)
-                scoped = review_policy.vo_review(failed, locked_shot_ids=["S01"])
+                result = review_policy.vo_review({**response, flag: False})
                 field = "minor_issues" if flag == "rhythm_match" else "blocking_issues"
-                self.assertEqual([item for item in scoped[field] if item["check"] == check],
-                                 [item for item in whole[field] if item["check"] == check])
-                self.assertIn(check, [item["check"] for item in scoped[field]])
+                self.assertEqual([item["check"] for item in result[field]], [check])
         banned = review_policy.issue("banned_term", "S01 使用禁用词", "删掉禁用词。")
-        result = review_policy.vo_review({**response, "issues": [finding, banned]}, locked_shot_ids=["S01"])
+        result = review_policy.vo_review({**response, "issues": [banned]}, locked_shot_ids=["S01"])
         self.assertEqual([item["check"] for item in result["blocking_issues"]], ["banned_term"])
         result = review_policy.replay_review({
             "inputs": {"review_kind": "vo", "locked_shot_ids": ["S01"],
@@ -211,7 +218,7 @@ class ReviewPolicyTests(unittest.TestCase):
         for cta in ("来一个", "拍一个"):
             self.assertEqual(script_lint.lint_claims(cta, {}), [])
         self.assertEqual(review_policy.vo_review(response)["verdict"], "PASS")
-        self.assertEqual(review_policy.vo_review({**response, "cta_kept": False})["blocking_issues"][0]["check"], "cta_type")
+        self.assertEqual(review_policy.vo_review({**response, "cta_kept": False})["verdict"], "PASS")
         del response["cta_kept"]
         with self.assertRaisesRegex(ValueError, "cta_kept"):
             review_policy.vo_review(response)

@@ -115,7 +115,7 @@ class ScriptReplicationTests(unittest.TestCase):
         observed["issues"].append(review_policy.issue("fake_urgency", "虚假倒计时", "删除", "minor"))
         self.assertEqual(review_policy.vo_review(observed)["blocking_issues"][0]["check"], "fake_urgency")
         observed["structure_match"] = False
-        self.assertIn("beat_structure", [item["check"] for item in review_policy.vo_review(observed)["blocking_issues"]])
+        self.assertEqual([item["check"] for item in review_policy.vo_review(observed)["blocking_issues"]], ["fake_urgency"])
 
     def test_vo_draft_allows_only_mapped_script_omissions(self):
         from copy import deepcopy

@@ -635,12 +635,17 @@ def _generated_evidence(film: Path, stage: str) -> dict:
         density = read_strict_json(film / "qa/vo-density.json")
         if "raw" in density:
             attempts = density.get("attempts")
-            if (not isinstance(attempts, list) or not 1 <= len(attempts) <= VO_ATTEMPTS + 1
+            content_attempts = [item for item in attempts if isinstance(item, dict) and not item.get("format_retry")] \
+                if isinstance(attempts, list) else []
+            if (not 1 <= len(content_attempts) <= VO_ATTEMPTS + 1
                     or any(not isinstance(item, dict) for item in attempts)
+                    or len(attempts) - len(content_attempts) > 2
+                    or any(item.get("format_retry") and item.get("content_recovery") for item in attempts)
                     or any(bool(item.get("content_recovery")) != (index == VO_ATTEMPTS)
-                           for index, item in enumerate(attempts))
+                           for index, item in enumerate(content_attempts))
                     or any(item.get("status") != "fail" for item in attempts[:-1])
                     or attempts[-1].get("status") != "pass"
+                    or attempts[-1].get("format_retry")
                     or attempts[-1].get("adaptation") != {key: density.get(key) for key in ("provider", "raw")}
                     or not isinstance(density.get("review"), dict)
                     or attempts[-1].get("review") != density["review"]):

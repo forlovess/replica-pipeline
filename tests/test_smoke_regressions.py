@@ -1143,72 +1143,83 @@ class SmokeRegressionTests(unittest.TestCase):
             archived = json.loads((film / repair["archive"] / "AUTORUN.json").read_text())
             self.assertEqual(archived["verdict"], "FAIL")
 
-    def test_script_vo_retry_includes_reviewer_details_for_failed_flags(self):
-        with TemporaryDirectory() as directory:
-            film = Path(directory)
-            source, base, draft, passed = self.script_vo_retry_fixture(film)
-            details = [
-                {"check": "mapping_label", "severity": "minor", "evidence": "S02 把购买招呼改成了细节预告",
-                 "fix": "改回购买招呼，例如‘喜欢的拍一个’。"},
-                {"check": "cadence", "severity": "minor", "evidence": "两端之间停顿丢失",
-                 "fix": "还原 S03–S05 的停顿。"},
-            ]
-            for flag, category, editable in (
-                    ("structure_match", "beat_structure", ["S02", "S03", "S04", "S05"]),
-                    ("cta_kept", "cta_type", ["S02", "S03", "S04", "S05", "S06"]),
-                    ("hook_kept", "hook_strength", ["S01", "S02", "S03", "S04", "S05"])):
-                with self.subTest(flag=flag):
-                    failed = {**passed, flag: False, "issues": details}
-                    responses = [(response, "codex:test") for response in (draft, failed, draft, passed)]
-                    with patch.object(automation.beats, "film_plan_base", return_value=base), \
-                            patch.object(automation, "extract_review_frame", return_value=source), \
-                            patch.object(automation, "invoke_vlm", side_effect=responses) as invoke:
+    def test_script_vo_minor_only_flags_pass_on_first_review(self):
+        for flag in ("structure_match", "cta_kept", "hook_kept"):
+            with self.subTest(flag=flag), TemporaryDirectory() as directory:
+                film = Path(directory)
+                source, base, draft, passed = self.script_vo_retry_fixture(film)
+                details = [{"check": "cadence", "severity": "minor",
+                            "evidence": "S03–S05 停顿变化", "fix": "还原停顿。"}]
+                reviewed = {**passed, flag: False, "issues": details}
+                with patch.object(automation.beats, "film_plan_base", return_value=base), \
+                        patch.object(automation, "extract_review_frame", return_value=source), \
+                        patch.object(automation, "invoke_vlm", side_effect=[
+                            (draft, "codex:test"), (reviewed, "codex:test")]) as invoke:
+                    automation.vo_adapt(film)
+                    pipeline._generated_evidence(film, "2_vo_adapt")
+                self.assertEqual(invoke.call_count, 2)
+                attempt, = json.loads((film / automation.VO_RUN).read_text())["attempts"]
+                self.assertEqual(attempt["verdict"], "PASS")
+                self.assertEqual(attempt["minor_issues"], details)
+
+    def test_vo_retry_scope_uses_inclusive_ranges_and_only_falls_back_to_endpoints(self):
+        shot_ids = [f"S{i:02d}" for i in range(1, 41)]
+        for separator in ("-", "–", "→", " 至 ", " 到 "):
+            with self.subTest(separator=separator):
+                self.assertEqual(automation._vo_retry_shot_ids(f"S29{separator}S34", shot_ids),
+                                 set(shot_ids[28:34]))
+        for text, flags, editable in (
+                ("S16 和 S39", {"structure_match", "hook_kept", "cta_kept"}, ["S16", "S39"]),
+                ("整体有变化", {"structure_match", "hook_kept", "cta_kept"}, ["S01", "S40"]),
+                ("整体有变化", {"structure_match"}, [])):
+            with self.subTest(text=text, flags=flags):
+                feedback = {"previous_draft": [{"id": sid} for sid in shot_ids],
+                            "blocking_issues": [], "deterministic_gate_failures": [text]}
+                automation._vo_retry_scope(feedback, shot_ids, flags)
+                self.assertEqual(feedback["editable_shot_ids"], editable)
+                self.assertEqual(feedback["locked_shot_ids"], [sid for sid in shot_ids if sid not in editable])
+
+    def test_vo_mapping_prefix_error_retries_without_using_content_budget(self):
+        for repeat in (False, True):
+            with self.subTest(repeat=repeat), TemporaryDirectory() as directory:
+                film = Path(directory)
+                source, base, draft, passed = self.script_vo_retry_fixture(film)
+                bad = json.loads(json.dumps(draft))
+                bad["shots"][1]["clause_mapping"][0]["source_clause"] = "不匹配"
+                responses = [bad] * 3 if repeat else [bad, draft, passed]
+                with patch.object(automation.beats, "film_plan_base", return_value=base), \
+                        patch.object(automation, "extract_review_frame", return_value=source), \
+                        patch.object(automation, "invoke_vlm", side_effect=[
+                            (response, "codex:test") for response in responses]) as invoke:
+                    if repeat:
+                        with self.assertRaisesRegex(automation.StageFailure, "S02: clause_mapping.*expected prefix"):
+                            automation.vo_adapt(film)
+                    else:
                         automation.vo_adapt(film)
-
-                    first, second = json.loads((film / automation.VO_RUN).read_text())["attempts"][-2:]
-                    self.assertEqual(first["verdict"], "FAIL")
-                    self.assertEqual(first["failure_categories"], [category])
-                    self.assertEqual(second["verdict"], "PASS")
-                    prompt = invoke.call_args_list[2].args[1]
-                    feedback, _ = json.JSONDecoder().raw_decode(prompt.split("Fix these issues from the previous attempt: ", 1)[1])
-                    self.assertEqual(feedback.get("reviewer_details"), details)
-                    self.assertEqual(feedback.get("previous_draft"), draft["shots"])
-                    self.assertEqual(feedback.get("editable_shot_ids"), editable)
-                    self.assertEqual(feedback.get("locked_shot_ids"),
-                                     [row["id"] for row in base["shots"] if row["id"] not in editable])
-                    self.assertIn("copy shots in locked_shot_ids verbatim, field for field", prompt)
-
-    def test_script_vo_retry_leaves_unlocalized_structure_failure_open(self):
-        with TemporaryDirectory() as directory:
-            film = Path(directory)
-            source, base, draft, passed = self.script_vo_retry_fixture(film)
-            failed = {**passed, "structure_match": False, "hook_kept": False, "issues": [
-                {"check": "cadence", "severity": "minor", "evidence": "整体节奏有变化", "fix": "按原节奏重写。"},
-            ]}
-            with patch.object(automation.beats, "film_plan_base", return_value=base), \
-                    patch.object(automation, "extract_review_frame", return_value=source), \
-                    patch.object(automation, "invoke_vlm", side_effect=[
-                        (response, "codex:test") for response in (draft, failed, draft, passed)]) as invoke:
-                automation.vo_adapt(film)
-            prompt = invoke.call_args_list[2].args[1]
-            feedback, _ = json.JSONDecoder().raw_decode(prompt.split("Fix these issues from the previous attempt: ", 1)[1])
-            self.assertEqual(feedback["previous_draft"], draft["shots"])
-            self.assertNotIn("editable_shot_ids", feedback)
-            self.assertNotIn("locked_shot_ids", feedback)
+                        pipeline._generated_evidence(film, "2_vo_adapt")
+                attempts = json.loads((film / automation.VO_RUN).read_text())["attempts"]
+                self.assertEqual([item.get("format_retry", False) for item in attempts],
+                                 [True, True, True] if repeat else [True, False])
+                retry = invoke.call_args_list[1].args[1].split("Fix these issues from the previous attempt: ", 1)[1]
+                feedback, _ = json.JSONDecoder().raw_decode(retry)
+                self.assertRegex(feedback["deterministic_gate_failures"][0], "S02: clause_mapping.*expected prefix")
+                self.assertEqual(feedback["editable_shot_ids"], ["S02"])
 
     def test_vo_resume_reuses_latest_compatible_failure_until_a_pass(self):
         with TemporaryDirectory() as directory:
             film = Path(directory)
             source, base, draft, passed = self.script_vo_retry_fixture(film)
             detail = {"check": "cadence", "severity": "minor", "evidence": "节奏变化", "fix": "还原 S03→S05 的停顿。"}
-            failed = {**passed, "structure_match": False, "issues": [detail]}
+            claim = {"check": "unsupported_claim", "severity": "blocking", "evidence": "S03 needs evidence",
+                     "fix": "Replace the unsupported claim."}
+            failed = {**passed, "structure_match": False, "issues": [claim, detail]}
             marker = "Fix these issues from the previous attempt: "
             run_path = film / automation.VO_RUN
             with patch.object(automation.beats, "film_plan_base", return_value=base), \
                     patch.object(automation, "extract_review_frame", return_value=source):
                 with patch.object(automation, "invoke_vlm", side_effect=[
                         (response, "codex:test") for response in (draft, failed) * (automation.VO_ATTEMPTS + 1)]):
-                    with self.assertRaisesRegex(automation.StageFailure, "structure_match=false"):
+                    with self.assertRaisesRegex(automation.StageFailure, "S03 needs evidence"):
                         automation.vo_adapt(film)
                 history = json.loads(run_path.read_text())["attempts"]
                 latest = history[-1]
@@ -1226,7 +1237,7 @@ class SmokeRegressionTests(unittest.TestCase):
                 self.assertEqual(feedback["blocking_issues"], latest["blocking_issues"])
                 self.assertEqual(feedback["reviewer_details"], [detail])
                 self.assertEqual(feedback["deterministic_gate_failures"], [])
-                self.assertEqual(feedback["editable_shot_ids"], ["S03", "S04", "S05"])
+                self.assertEqual(feedback["editable_shot_ids"], ["S03"])
                 self.assertRegex(latest["context_sha256"], r"^[0-9a-f]{64}$")
                 self.assertTrue(first_retry_feedback().startswith(". "))
 
@@ -1251,24 +1262,34 @@ class SmokeRegressionTests(unittest.TestCase):
     def test_vo_extra_adaptation_locks_unnamed_rows_and_replays_pass(self):
         with TemporaryDirectory() as directory:
             film = Path(directory)
-            source, base, draft, passed = self.script_vo_retry_fixture(film)
-            detail = {"check": "cadence", "severity": "minor", "evidence": "S03 pacing",
-                      "fix": "Adjust S03."}
-            failed = {**passed, "structure_match": False, "issues": [detail]}
-            responses = [*([draft, failed] * automation.VO_ATTEMPTS), draft, passed]
+            lines = ("你看这款粉格包", *("走线也挺细",) * 38, "喜欢就下单")
+            source, base, draft, passed = self.script_vo_retry_fixture(film, lines)
+            claim = {"check": "unsupported_claim", "severity": "blocking", "evidence": "S16 和 S39 含未证实承诺",
+                     "fix": "改成有依据的描述。"}
+            failed = {**passed, "structure_match": False, "issues": [claim]}
+            recovered = {**passed, "structure_match": False, "hook_kept": False, "cta_kept": False}
+            bad_mapping = json.loads(json.dumps(draft))
+            bad_mapping["shots"][15]["clause_mapping"][0]["remake_clause"] = "不匹配"
+            responses = [*([draft, failed] * automation.VO_ATTEMPTS), bad_mapping, draft, recovered]
             with patch.object(automation.beats, "film_plan_base", return_value=base), \
                     patch.object(automation, "extract_review_frame", return_value=source), \
                     patch.object(automation, "invoke_vlm", side_effect=[
                         (response, "codex:test") for response in responses]) as invoke:
                 automation.vo_adapt(film)
                 pipeline._generated_evidence(film, "2_vo_adapt")
-            extra = invoke.call_args_list[-2].args[1].split("Fix these issues from the previous attempt: ", 1)[1]
-            feedback, _ = json.JSONDecoder().raw_decode(extra)
-            self.assertEqual(feedback["editable_shot_ids"], ["S03"])
-            self.assertEqual(feedback["locked_shot_ids"], [row["id"] for row in draft["shots"] if row["id"] != "S03"])
+            for call in [*invoke.call_args_list[2:2 * automation.VO_ATTEMPTS:2], *invoke.call_args_list[-3:-1]]:
+                retry = call.args[1].split("Fix these issues from the previous attempt: ", 1)[1]
+                feedback, _ = json.JSONDecoder().raw_decode(retry)
+                self.assertEqual(feedback["editable_shot_ids"], ["S16", "S39"])
+                self.assertEqual(feedback["locked_shot_ids"],
+                                 [row["id"] for row in draft["shots"] if row["id"] not in {"S16", "S39"}])
+                self.assertEqual(feedback["previous_draft"], draft["shots"])
             attempts = json.loads((film / "qa/vo-density.json").read_text())["attempts"]
-            self.assertEqual(len(attempts), automation.VO_ATTEMPTS + 1)
-            self.assertTrue(attempts[-1]["content_recovery"])
+            self.assertEqual(len(attempts), automation.VO_ATTEMPTS + 2)
+            self.assertTrue(attempts[-2]["format_retry"])
+            self.assertEqual([item["attempt"] for item in attempts if item.get("content_recovery")],
+                             [automation.VO_ATTEMPTS + 2])
+            self.assertTrue(all(claim in item["blocking_issues"] for item in attempts[:-2]))
 
     def test_vo_resume_recovers_targeted_h3_repair_from_passing_draft(self):
         with TemporaryDirectory() as directory:
@@ -1373,7 +1394,7 @@ class SmokeRegressionTests(unittest.TestCase):
             passed = dict(structure_match=True, cta_kept=True, rhythm_match=True, facts_supported=True,
                           hook_kept=True, own_changes_necessary=True, reason="", issues=[])
             failed = {**passed, "cta_kept": False, "issues": [
-                {"check": "structure", "severity": "minor", "evidence": "S02 购买招呼被改成预告",
+                {"check": "structure", "severity": "blocking", "evidence": "S02 购买招呼被改成预告",
                  "fix": "恢复 S02 的购买招呼。"},
             ]}
             responses = [(response, "codex:test") for response in (first_draft, failed, regressed, corrected, passed)]
@@ -1386,7 +1407,7 @@ class SmokeRegressionTests(unittest.TestCase):
             marker = "Fix these issues from the previous attempt: "
             feedback, _ = json.JSONDecoder().raw_decode(retry.split(marker, 1)[1])
             self.assertEqual(feedback["previous_draft"], first_draft["shots"])
-            self.assertEqual(feedback["reviewer_details"], failed["issues"])
+            self.assertEqual(feedback["reviewer_details"], [{**failed["issues"][0], "severity": "minor"}])
             self.assertEqual(feedback.get("editable_shot_ids"), ["S02"])
             self.assertEqual(feedback.get("locked_shot_ids"), ["S01"])
             rewrite_instruction = "H3 repeatedly misread these fragments"

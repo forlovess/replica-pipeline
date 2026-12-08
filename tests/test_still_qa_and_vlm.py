@@ -1,6 +1,7 @@
 """Unit tests for pre-H3 still geometry, comparison board, structured locks, and VLM review."""
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -454,6 +455,23 @@ class StillResumeTests(unittest.TestCase):
         _, drawn, locked, reviewed, inspections = self.resume()
         self.assertEqual((drawn, locked, reviewed, inspections), ([], [], [], 1))
 
+    def test_failed_still_keeps_its_parent_after_two_worse_edits(self):
+        self.seed_reviews("S12")
+        run = self.read(automation.STILL_RUN)
+        record = run["history"][-1]
+        finding = automation.review_policy.issue("identity_match", "The trim is missing.", "Restore the trim.")
+        record.update(worse_edits=2, blocking_issues=[finding], failure_categories=["identity_match"])
+        self.write(automation.STILL_RUN, run)
+        original = self.still("S12").read_bytes()
+        with mock.patch.object(self, "edit", wraps=self.edit) as edit:
+            result, drawn, _, _, _ = self.resume()
+        self.assertEqual(drawn, ["S12"])
+        images, prompt, _ = edit.call_args.args
+        self.assertEqual(images[0], self.still("S12"))
+        self.assertEqual(result["history"][-1]["parent_sha256"], hashlib.sha256(original).hexdigest())
+        self.assertEqual(prompt, "Edit image 1. Keep the presenter, product, pose, framing, and setting. "
+                                 "Change only these findings: " + json.dumps([finding], ensure_ascii=False))
+
     def test_placement_repair_redraws_only_the_changed_job_even_for_the_canon(self):
         self.seed_reviews(None)
         plan = self.read(automation.PLAN_NAME)
@@ -545,16 +563,16 @@ class StillResumeTests(unittest.TestCase):
         self.assertEqual((drawn, locked, reviewed), ([], [], []))
         self.assertEqual(result["history"], [*history, running])
 
-    def test_resume_redraws_all_shots_when_interrupted_canon_archive_is_missing(self):
+    def test_resume_reuses_passing_stills_when_interrupted_canon_archive_is_missing(self):
         passing_canon, *_ = self.seed_reviews("S12")
         self.interrupt_canon_redraw()
         (self.film / passing_canon["generation"]["archive_path"]).unlink()
         _, drawn, locked, reviewed, _ = self.resume()
-        self.assertEqual(drawn, ["S01", "S02", "S12"])
-        self.assertEqual(locked, drawn)
-        self.assertEqual(reviewed, drawn)
+        self.assertEqual(drawn, ["S01", "S12"])
+        self.assertEqual(locked, ["S01", "S02", "S12"])
+        self.assertEqual(reviewed, locked)
 
-    def test_resume_redraws_all_shots_when_archived_canon_locks_fail_policy(self):
+    def test_resume_reuses_passing_stills_when_archived_canon_locks_fail_policy(self):
         self.seed_reviews("S12")
         self.interrupt_canon_redraw()
         run = self.read(automation.STILL_RUN)
@@ -566,9 +584,9 @@ class StillResumeTests(unittest.TestCase):
                                               raw["response"], raw["provider"], raw["inputs"])
         self.write(automation.STILL_RUN, run)
         _, drawn, locked, reviewed, _ = self.resume()
-        self.assertEqual(drawn, ["S01", "S02", "S12"])
-        self.assertEqual(locked, drawn)
-        self.assertEqual(reviewed, drawn)
+        self.assertEqual(drawn, ["S01", "S12"])
+        self.assertEqual(locked, ["S01", "S02", "S12"])
+        self.assertEqual(reviewed, locked)
 
     def test_resume_redraws_all_shots_when_size_context_changes(self):
         self.seed_reviews("S12")
@@ -584,23 +602,23 @@ class StillResumeTests(unittest.TestCase):
         self.assertEqual(locked, drawn)
         self.assertEqual(reviewed, drawn)
 
-    def test_resume_redraws_all_shots_when_canon_failed(self):
+    def test_resume_reuses_passing_stills_when_canon_failed(self):
         self.seed_reviews("S01")
         _, drawn, locked, reviewed, _ = self.resume()
-        self.assertEqual(drawn, ["S01", "S02", "S12"])
-        self.assertEqual(locked, drawn)
-        self.assertEqual(reviewed, drawn)
+        self.assertEqual(drawn, ["S01"])
+        self.assertEqual(locked, ["S01", "S02", "S12"])
+        self.assertEqual(reviewed, locked)
 
-    def test_resume_redraws_all_shots_when_canon_review_is_stale(self):
+    def test_resume_reuses_passing_stills_when_canon_review_is_stale(self):
         self.seed_reviews("S12")
         path = vlm_review.VLM_STILL_LOCK_NAME
         reviews = self.read(path)
         reviews["shots"]["S01"]["review_version"] = -1
         self.write(path, reviews)
         _, drawn, locked, reviewed, _ = self.resume()
-        self.assertEqual(drawn, ["S01", "S02", "S12"])
-        self.assertEqual(locked, drawn)
-        self.assertEqual(reviewed, drawn)
+        self.assertEqual(drawn, ["S01", "S12"])
+        self.assertEqual(locked, ["S01", "S02", "S12"])
+        self.assertEqual(reviewed, locked)
 
     def test_resume_redraws_shot_with_mismatched_lock_evidence(self):
         self.seed_reviews(None)

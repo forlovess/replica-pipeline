@@ -784,8 +784,6 @@ class SubclipChainTests(unittest.TestCase):
         reviewed = {**dict.fromkeys(("structure_match", "rhythm_match", "facts_supported",
                                     "hook_kept", "cta_kept", "own_changes_necessary"), True),
                     "reason": "", "issues": []}
-        jobs = [{k: row[k] for k in ("id", "job", "adaptation_reason")} for row in
-                automation.visible_outcome_prior_rows(self.film, saved)]
         with patch.object(pipeline, "_validate_stage", return_value=[]), \
                 patch.object(beats, "film_plan_base", side_effect=lambda _: copy.deepcopy(base)), \
                 patch.object(automation, "extract_review_frame", return_value=source), \
@@ -794,11 +792,11 @@ class SubclipChainTests(unittest.TestCase):
                 patch.object(automation, "make_stills", return_value={"total_attempts": {}}), \
                 patch.object(automation, "generate", side_effect=[failure, {"ok": True, "complete": True}]), \
                 patch.object(automation, "invoke_vlm", side_effect=[
-                    (draft, "codex:test"), (reviewed, "codex:test"), ({"shots": jobs}, "codex:test"),
+                    (draft, "codex:test"), (reviewed, "codex:test"),
                 ]) as model:
             result = automation.autorun(self.film, resume_after=4, provider="codex", seed=seed)
         self.assertEqual(result["verdict"], "PASS", result)
-        self.assertEqual(model.call_count, 3)
+        self.assertEqual(model.call_count, 2)
         repaired = read_strict_json(self.plan)
         row = repaired["shots"][1]
         self.assertEqual(row["spoken"], revised)
@@ -1754,8 +1752,6 @@ class SubclipChainTests(unittest.TestCase):
                 return {**draft, "shots": [vo_rows[0], edited_vo]}, "codex:test"
             if kind == "vo-review":
                 return passed_review, "codex:test"
-            if kind == "beat-jobs":
-                return {"shots": jobs}, "codex:test"
             self.assertEqual(kind, "subclip-split")
             self.assertEqual(images[0].read_bytes(), b"refreshed opening")
             self.assertIn(new_line, prompt)
@@ -1772,7 +1768,7 @@ class SubclipChainTests(unittest.TestCase):
                 patch.object(h3_submit, "_recheck_shot", side_effect=AssertionError("single-shot generation")):
             result = automation.autorun(self.film, resume_after=1, provider="codex", seed=seed)
             self.assertEqual(result["verdict"], "PASS", result)
-            self.assertEqual(events, ["5_h3", "vo-adapt", "vo-review", "beat-jobs", "4_stills", "subclip-split", "5_h3"])
+            self.assertEqual(events, ["5_h3", "vo-adapt", "vo-review", "4_stills", "subclip-split", "5_h3"])
             self.assertEqual(result["stages"]["5_h3"]["attempts"], 2)
             repair = pipeline.load(self.film)["vo_pronunciation_repair"]
             self.assertEqual(repair["subclip_repaired_shot_ids"], ["S02"])
@@ -1896,8 +1892,6 @@ class SubclipChainTests(unittest.TestCase):
                 "h3_size": {"width": 64, "height": 96}}
         spoken = "先把灯打开，再慢慢转动旋钮调整亮度。"
         normal_sec = estimate_zh_speech(spoken)["estimated_sec"]
-        versions = [h3_submit.BEAT_PROMPT_VERSION, h3_submit.BEAT_BRISK_RETRY_VERSION,
-                    h3_submit.BEAT_EXACT_DIALOGUE_VERSION, h3_submit.BEAT_COMPLETION_VERSION]
         # Cover both prompt formats and the inclusive 80% threshold.
         for index, sec in ((1, 4), (2, 4.55)):
             with self.subTest(index=index, sec=sec):
@@ -1916,23 +1910,21 @@ class SubclipChainTests(unittest.TestCase):
                 prompts = [call.args[0] for call in lint.call_args_list]
                 self.assertEqual(len(set(prompts)), h3_submit.MAX_ATTEMPTS)
                 self.assertIn("Speak briskly and naturally.", prompts[0])
-                self.assertIn("minimal pauses between phrases", prompts[1])
-                self.assertNotIn("Use the punctuation as phrase breaks", prompts[1])
-                self.assertIn("Say only the exact tagged words once", prompts[2])
-                direction = ("Finish the described action before the shot ends" if index == 1
-                             else self.I2V_COMPLETION_DIRECTION)
-                self.assertIn(direction, prompts[3])
+                for previous, current in zip(prompts, prompts[1:]):
+                    self.assertEqual(current, previous + '\nChange only the defect identified by this failed check: "rejected".')
                 takes = [read_strict_json(self.film / attempt["candidate"] / "take.task.json")
                          for attempt in attempts]
                 self.assertEqual([take.get("speech_pace") for take in takes], ["fast"] * h3_submit.MAX_ATTEMPTS)
-                self.assertEqual([take["generation_version"] for take in takes], versions)
+                self.assertEqual([take["generation_version"] for take in takes],
+                                 [h3_submit.BEAT_PROMPT_VERSION] * h3_submit.MAX_ATTEMPTS)
 
-    def test_sparse_subclip_keeps_normal_pace_and_phrase_break_retry(self):
+    def test_sparse_subclip_replays_saved_normal_pace_and_phrase_break_prompt(self):
         row = {**self.row, "speech_pace": "normal"}
         part = self.parts[0]
         self.assertLess(estimate_zh_speech(part["spoken"])["estimated_sec"], part["sec"] * 0.80)
         prompt, inputs = h3_submit._subclip_take_inputs(
-            self.film, row, part, 1, 1, "a" * 64, [self.still], None, {"mode": "ref2v", "role": "HOST"}, 83)
+            self.film, row, part, 1, 1, "a" * 64, [self.still], None, {"mode": "ref2v", "role": "HOST"}, 83,
+            saved_version=h3_submit.BEAT_RETRY_VERSION)
         self.assertEqual(inputs.get("speech_pace"), "normal")
         self.assertEqual(inputs["generation_version"], h3_submit.BEAT_RETRY_VERSION)
         self.assertIn("Use the punctuation as phrase breaks", prompt)
@@ -2011,16 +2003,19 @@ class SubclipChainTests(unittest.TestCase):
         self.assertEqual(meta["voice_ref"], str(voice))
         self.assertEqual(meta["voice_sha256"], file_sha256(voice))
 
-    def test_continuation_prompt_preserves_dialogue_directions_on_retries(self):
+    def test_saved_continuation_prompt_versions_preserve_dialogue_directions(self):
         part = self.parts[1]
         row = {**self.row, "speech_pace": "fast"}
         meta = {"mode": "ref2v", "role": "HOST"}
         directions = ("Start speaking promptly", "Begin speaking immediately",
                       "Say only the exact tagged words once", "Start speaking promptly")
-        for attempt, direction in enumerate(directions):
+        versions = (h3_submit.BEAT_PROMPT_VERSION, h3_submit.BEAT_BRISK_RETRY_VERSION,
+                    h3_submit.BEAT_EXACT_DIALOGUE_VERSION, h3_submit.BEAT_COMPLETION_VERSION)
+        for attempt, (direction, version) in enumerate(zip(directions, versions)):
             with self.subTest(attempt=attempt):
                 prompt, _ = h3_submit._subclip_take_inputs(
-                    self.film, row, part, 2, attempt, "a" * 64, [self.still], None, meta, 83)
+                    self.film, row, part, 2, attempt, "a" * 64, [self.still], None, meta, 83,
+                    saved_version=version)
                 self.assertIn(direction, prompt)
                 self.assertIn("Speak briskly and naturally.", prompt)
                 self.assertIn("exactly once in Mandarin Chinese", prompt)
@@ -2045,24 +2040,22 @@ class SubclipChainTests(unittest.TestCase):
         part = self.parts[1]
         meta = {"mode": "ref2v", "role": "HOST", "h3_size": {"width": 64, "height": 96}}
         args = (self.film, row, part, 2, "a" * 64, [self.still], None, meta, 83, "codex")
-        i2v_prompt = h3_submit._i2v_subclip_prompt
-
-        def legacy_prompt(*args, **kwargs):
-            prompt = i2v_prompt(*args, **kwargs)
-            if kwargs["version"] == h3_submit.BEAT_COMPLETION_VERSION:
-                self.assertIn(self.I2V_COMPLETION_DIRECTION, prompt)
-                return prompt.replace(self.I2V_COMPLETION_DIRECTION,
-                                      "Finish the described action before the shot ends and hold the completed state in view.")
-            return prompt
-
-        with patch.object(h3_submit, "_i2v_subclip_prompt", side_effect=legacy_prompt), \
-                patch.object(h3_submit, "_submit_and_download", side_effect=h3_submit.AttemptFailed("rejected")):
+        with patch.object(h3_submit, "_submit_and_download", side_effect=h3_submit.AttemptFailed("rejected")):
             receipt, attempts = h3_submit._generate_subclip_part(*args)
         self.assertIsNone(receipt)
+        task = self.film / attempts[-1]["candidate"] / "take.task.json"
+        state = read_strict_json(task)
+        version = h3_submit.BEAT_COMPLETION_VERSION
+        legacy_prompt = h3_submit._i2v_subclip_prompt(
+            self.film, {**row, **part}, version=version, legacy_completion=True)
+        state.pop("retry_corrections")
+        state.update(generation_version=version, prompt_sha256=hashlib.sha256(legacy_prompt.encode()).hexdigest())
+        vlm_review.write_json(task, state)
+        original = task.read_bytes()
         with patch.object(h3_submit, "_submit_and_download") as submit:
             self.assertEqual(h3_submit._generate_subclip_part(*args), (None, attempts))
             submit.assert_not_called()
-        task = self.film / attempts[-1]["candidate"] / "take.task.json"
+        self.assertEqual(task.read_bytes(), original)
         vlm_review.write_json(task, {**read_strict_json(task), "prompt_sha256": "0" * 64})
         with self.assertRaisesRegex(ValueError, "saved subclip submission inputs changed"):
             h3_submit._generate_subclip_part(*args)

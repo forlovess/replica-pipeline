@@ -648,11 +648,37 @@ def shot_prompt(film: Path, row: dict, mode: str, image_count: int, *, beat_vers
     return "\n".join(lines)
 
 
+VISUAL_RETRY_CATEGORIES = {
+    "beat_action", "beat_intent", "beat_duration", "gross_framing", "framing", "size_out_of_tolerance", "worn_rule",
+}
+
+
+def _visual_only_failure(item: dict) -> bool:
+    categories = set(item.get("failure_categories", []))
+    return bool(categories & VISUAL_RETRY_CATEGORIES) and not categories.intersection({"asr_meaning", "audio"})
+
+
+def _corrected_prompt(prompt: str, corrections: list[str]) -> str:
+    if not isinstance(corrections, list) or not corrections or not all(
+            isinstance(error, str) and error for error in corrections):
+        raise ValueError("Invalid H3 retry corrections")
+    for error in corrections:
+        quoted = json.dumps(error, ensure_ascii=False).replace("<", r"\u003c").replace(">", r"\u003e")
+        prompt += f"\nChange only the defect identified by this failed check: {quoted}."
+    return prompt
+
+
+def _with_corrections(prompt: str, meta: dict, corrections: list[str]) -> tuple[str, dict]:
+    prompt = _corrected_prompt(prompt, corrections)
+    return prompt, {**meta, "retry_corrections": corrections, "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()}
+
+
 def _generation_inputs(film: Path, row: dict, *, beat_version: int = BEAT_PROMPT_VERSION,
                        provider: str | None = "auto",
                        legacy_back_noun: bool = False, new_request: bool = False,
                        speech_reference: dict | None = None,
-                       speech_i2v: dict | None = None, replay_binding: bool = False) -> tuple[str, list[Path], Path | None, dict]:
+                       speech_i2v: dict | None = None, replay_binding: bool = False,
+                       retry_corrections: list[str] | None = None) -> tuple[str, list[Path], Path | None, dict]:
     sid = row["id"]
     mode = row.get("generation_mode", {}).get("mode")
     if mode not in {"motion", "first_frame", "beat"}:
@@ -749,6 +775,8 @@ def _generation_inputs(film: Path, row: dict, *, beat_version: int = BEAT_PROMPT
                 "voice_ref": inputs["voice_ref"], "voice_sha256": inputs["voice_sha256"], "source": source,
             }),
         }
+    if retry_corrections is not None:
+        prompt, inputs = _with_corrections(prompt, inputs, retry_corrections)
     return prompt, images, voice, inputs
 
 
@@ -758,7 +786,7 @@ def _alternate_audio_prompt_sha(film: Path, row: dict, version: int, meta: dict)
     # Adding or dropping the audio tag changes the digest without replenishing retry slots.
     no_sample = {**meta["speech_reference"], "sample_range": None} if meta["voice_ref"] else None
     return _generation_inputs(film, row, beat_version=version, provider=None,
-                              speech_reference=no_sample)[3]["prompt_sha256"]
+                              speech_reference=no_sample, retry_corrections=meta.get("retry_corrections"))[3]["prompt_sha256"]
 
 
 def _speech_line(row: dict) -> str:
@@ -975,7 +1003,48 @@ def _short_speech_retry(film: Path, row: dict, items: list[dict], provider: str,
     raise SpeechRetryStopped("\n".join(current["issues"]), [*failures, current], failed["prompt_sha256"])
 
 
-def _submission_inputs(film: Path, row: dict, items: list[dict], provider: str) -> tuple[int, str, dict]:
+def _attempt_base_seed(item: dict) -> int | None:
+    return (item.get("generation") or {}).get("base_seed", item.get("seed"))
+
+
+def _visual_retry_prompt(film: Path, row: dict, items: list[dict], base_seed: int,
+                         version: int, prompt: str, meta: dict) -> tuple[int, str, dict]:
+    for item in reversed(items):
+        if (not item.get("task") or not item.get("task_id") or _attempt_base_seed(item) != base_seed
+                or item.get("h3_size", IMPLICIT_TASK_H3_SIZE) != meta["h3_size"]
+                or item.get("frame_sha256") != meta["frame_sha256"]):
+            continue
+        try:
+            task = read_strict_json(film / item["task"])
+        except (OSError, ValueError):
+            continue
+        failure = task if task.get("acceptance") == "FAIL" and task.get("acceptance_error") else item
+        if not _visual_only_failure(failure):
+            continue
+        saved_version = task.get("generation_version") if "beat" in row else version
+        if saved_version != version and (version != BEAT_PROMPT_VERSION or saved_version not in BEAT_PROMPT_VERSIONS):
+            continue
+        if task.get("speech_i2v"):
+            continue
+        try:
+            old_prompt, _, _, old_meta = _generation_inputs(
+                film, row, beat_version=saved_version, provider=None, speech_reference=task.get("speech_reference"),
+                replay_binding=True, retry_corrections=task.get("retry_corrections"))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if (task.get("task_id") != item["task_id"] or task.get("prompt_sha256") != item["prompt_sha256"]
+                or any(task.get(key) != old_meta[key] for key in ("prompt_sha256", "image_sha256", "voice_sha256"))):
+            continue
+        error = task.get("acceptance_error") or "\n".join(item.get("issues", []))
+        if error:
+            revised, renewed = _with_corrections(old_prompt, old_meta, [error])
+            renewed["retry_corrections"] = [*old_meta.get("retry_corrections", []), error]
+            return saved_version, revised, renewed
+    return version, prompt, meta
+
+
+def _submission_inputs(film: Path, row: dict, items: list[dict], provider: str, *,
+                       base_seed: int | None = None) -> tuple[int, str, dict]:
     version = BEAT_PROMPT_VERSION
     while True:
         prompt, _, _, meta = _generation_inputs(film, row, beat_version=version, provider=provider, new_request=True)
@@ -993,8 +1062,21 @@ def _submission_inputs(film: Path, row: dict, items: list[dict], provider: str) 
             short_retry = _short_speech_retry(film, row, items, provider, meta["voice_sha256"] or "")
             if short_retry is not None:
                 return short_retry
+        ladder_items = [item for item in items if not _visual_only_failure(item)] if base_seed is not None else items
         alternate_sha = _alternate_audio_prompt_sha(film, row, version, meta)
-        retry = _beat_retry_version(row, items, meta["prompt_sha256"], version=version, alternate_prompt_sha256=alternate_sha)
+        retry = _beat_retry_version(row, ladder_items, meta["prompt_sha256"], version=version,
+                                    alternate_prompt_sha256=alternate_sha)
+        if retry != version:
+            version = retry
+            continue
+        if base_seed is None:
+            return version, prompt, meta
+        version, prompt, meta = _visual_retry_prompt(film, row, items, base_seed, version, prompt, meta)
+        if "retry_corrections" not in meta:
+            return version, prompt, meta
+        alternate_sha = _alternate_audio_prompt_sha(film, row, version, meta)
+        retry = _beat_retry_version(row, ladder_items, meta["prompt_sha256"], version=version,
+                                    alternate_prompt_sha256=alternate_sha)
         if retry == version:
             return version, prompt, meta
         version = retry
@@ -1104,7 +1186,7 @@ def _validate_task_inputs(film: Path, shot: str, state: dict, *, candidate: bool
         raise ValueError(f"{shot}: invalid speech reference binding")
     meta = _generation_inputs(film, row, beat_version=version, provider=provider,
                               speech_reference=speech_reference, speech_i2v=speech_i2v,
-                              replay_binding=bound)[3]
+                              replay_binding=bound, retry_corrections=state.get("retry_corrections"))[3]
     if speech_i2v is not None:
         role, bootstrap, _ = voice_requirements(film, shot)
         if role and bootstrap != shot and accepted_shot_errors(film, shot_row(film, bootstrap)):
@@ -1519,8 +1601,8 @@ def _run(
     active_task_guard(taskf.parent, taskf)
     if state.get("state") in {"SUBMITTING", "UNCERTAIN_SUBMIT"}:
         raise ValueError(f"{shot}: recover uncertain submission before reposting")
+    prior = load_candidates(film)["shots"].get(shot, {}).get("items", [])
     if "beat" in row:
-        prior = load_candidates(film)["shots"].get(shot, {}).get("items", [])
         used, _ = _speech_i2v_used(film, row, prior, state)
         if used and not _pending_task(film, shot, state) and (
                 used is not state or used.get("acceptance") == "FAIL" or used.get("state") in FAILURE_STATES or reroll):
@@ -1529,13 +1611,12 @@ def _run(
                                 *used.get("failure_categories", []))
         if used is state:
             reroll = False
-    else:
-        prior = []
     if reroll and (video.is_file() or state):
         if state.get("task_id") and state.get("state") not in SUCCESS_STATES | FAILURE_STATES | {"NEEDS_ACCEPTANCE", "DOWNLOADED"}:
             raise ValueError(f"{shot}: finish polling the active task before rerolling")
-        archived = archive_current_shot(film, shot, note="archived before reroll", clear_active=True)
-        if "beat" in row and archived and archived not in prior:
+        issues = [state["acceptance_error"]] if _visual_only_failure(state) and state.get("acceptance_error") else None
+        archived = archive_current_shot(film, shot, note="archived before reroll", issues=issues, clear_active=True)
+        if archived and archived not in prior:
             prior.append(archived)
         state = {}
 
@@ -1559,8 +1640,14 @@ def _run(
     payload = None
     if not state.get("task_id"):
         if submission is None:
-            submission = _submission_inputs(film, row, prior, provider)
+            submission = _submission_inputs(film, row, prior, provider, base_seed=seed)
         beat_version, prompt, meta = submission
+        if generation is None and "retry_corrections" in meta:
+            used = {item["task_id"] for item in prior if item.get("task_id") and _attempt_base_seed(item) == seed
+                    and item.get("frame_sha256") == meta["frame_sha256"]
+                    and item.get("h3_size", IMPLICIT_TASK_H3_SIZE) == meta["h3_size"]}
+            if len(used) >= MAX_ATTEMPTS:
+                raise ValueError(f"{shot}: visual generation attempts exhausted for seed {seed}")
         role, bootstrap, _ = voice_requirements(film, shot)
         lint = lint_prompt(prompt, shot_id=shot, shot_sec=duration, is_first_shot=shot == bootstrap,
                            rules=load_brief_rules(film), silent=not role, mode=meta["generation_mode"]["mode"],
@@ -1574,7 +1661,8 @@ def _run(
             raise ValueError("PROMPT LINT FAIL:\n  - " + "\n  - ".join(lint["errors"]))
         inputs = _generation_inputs(film, row, beat_version=beat_version, provider=provider,
                                     speech_reference=meta.get("speech_reference"), speech_i2v=meta.get("speech_i2v"),
-                                    replay_binding="beat_input_binding" in meta)
+                                    replay_binding="beat_input_binding" in meta,
+                                    retry_corrections=meta.get("retry_corrections"))
         payload, submitted_meta = _payload_from_inputs(film, row, inputs, duration, seed)
         if submitted_meta != meta:
             raise ValueError(f"{shot}: generation inputs changed during payload construction")
@@ -1725,7 +1813,8 @@ def _recheck_shot(film: Path, row: dict, provider: str, *, h3_size: dict | None 
             if "placement_repair" in row and state.get("generation_version") in BEAT_PROMPT_VERSIONS:
                 _, _, _, inputs = _generation_inputs(film, row, beat_version=state["generation_version"],
                                                      provider=provider, speech_reference=state.get("speech_reference"),
-                                                     speech_i2v=state.get("speech_i2v"))
+                                                     speech_i2v=state.get("speech_i2v"),
+                                                     retry_corrections=state.get("retry_corrections"))
                 if state["prompt_sha256"] != inputs["prompt_sha256"]:
                     continue
             _reset_acceptance(state, shot)
@@ -1858,7 +1947,9 @@ def _subclip_speech_pace(row: dict, part: dict) -> str:
 
 def _subclip_take_inputs(film: Path, row: dict, part: dict, index: int, attempt: int, plan_sha: str,
                          images: list[Path], voice: Path | None, meta: dict, base_seed: int,
-                         part_mode: str | None = None, *, saved_prompt_sha256: str | None = None) -> tuple[str, dict]:
+                         part_mode: str | None = None, *, saved_prompt_sha256: str | None = None,
+                         saved_version: int | None = None,
+                         corrections: list[str] | None = None) -> tuple[str, dict]:
     pace = _subclip_speech_pace(row, part)
     part_row = {**row, **part, "speech_pace": pace}
     if pace == "fast" and index == 1 and part_mode == "i2v":
@@ -1867,7 +1958,9 @@ def _subclip_take_inputs(film: Path, row: dict, part: dict, index: int, attempt:
         versions = (BEAT_PROMPT_VERSION, BEAT_BRISK_RETRY_VERSION, BEAT_EXACT_DIALOGUE_VERSION, BEAT_COMPLETION_VERSION)
     else:
         versions = (BEAT_PROMPT_VERSION, BEAT_RETRY_VERSION, BEAT_EXACT_DIALOGUE_VERSION, BEAT_BRISK_RETRY_VERSION)
-    version = versions[min(attempt, len(versions) - 1)]
+    version = versions[0] if saved_version is None else saved_version
+    if version not in versions:
+        raise ValueError(f"{row['id']}: invalid saved subclip prompt version")
     if index > 1 or (part_mode or meta["mode"]) == "i2v":
         part_meta = {**meta, "mode": "i2v", "voice_ref": None, "voice_sha256": None}
         prompt = _i2v_subclip_prompt(film, part_row, version=version)
@@ -1893,6 +1986,8 @@ def _subclip_take_inputs(film: Path, row: dict, part: dict, index: int, attempt:
               "seed": base_seed + (index - 1) * MAX_ATTEMPTS * 1000 + attempt * 1000,
               "duration_requested": part["sec"], "prompt_sha256": prompt_sha256,
               "image_sha256": image_hashes, "frame_sha256": image_hashes[0]}
+    if corrections is not None:
+        prompt, inputs = _with_corrections(prompt, inputs, corrections)
     return prompt, inputs
 
 
@@ -1993,12 +2088,19 @@ def _generate_subclip_part(film: Path, row: dict, part: dict, index: int, plan_s
     folder = _subclip_folder(film, row["id"], index, first)
     pace = _subclip_speech_pace(row, part)
     attempts = []
+    previous = {}
     for attempt in range(MAX_ATTEMPTS):
         take = folder / f"take-{attempt + 1:02d}"
         taskf, video, asr = take / "take.task.json", take / "video.mp4", take / "asr.json"
         state = read_strict_json(taskf) if taskf.is_file() else {}
+        corrections = state.get("retry_corrections")
+        version = state.get("generation_version")
+        if not state and previous:
+            version = previous["generation_version"]
+            corrections = [*previous.get("retry_corrections", []), previous["acceptance_error"]]
         prompt, inputs = _subclip_take_inputs(film, row, part, index, attempt, plan_sha, images, voice, meta, base_seed,
-                                              part_mode=part_mode, saved_prompt_sha256=state.get("prompt_sha256"))
+                                              part_mode=part_mode, saved_prompt_sha256=state.get("prompt_sha256"),
+                                              saved_version=version, corrections=corrections)
         if state and any(state.get(key) != value for key, value in inputs.items()):
             raise ValueError(f"{row['id']}: saved subclip submission inputs changed")
         if state.get("acceptance") == "PASS":
@@ -2044,6 +2146,7 @@ def _generate_subclip_part(film: Path, row: dict, part: dict, index: int, plan_s
 
         if state["acceptance"] == "PASS":
             return {"attempt": attempt, "task_sha256": file_sha256(taskf)}, attempts
+        previous = state
         attempts.append({"part": index, "seed": inputs["seed"], "task_id": state.get("task_id"),
                          "candidate": str(take.relative_to(film)), "issues": [state["acceptance_error"]],
                          "failure_categories": state["failure_categories"]})
@@ -2065,7 +2168,9 @@ def _part_artifacts(film: Path, row: dict, part: dict, index: int, plan_sha: str
         raise ValueError(f"{row['id']}: subclip task hash changed")
     state = read_strict_json(task)
     _, inputs = _subclip_take_inputs(film, row, part, index, receipt["attempt"], plan_sha, images, voice, meta,
-                                    base_seed, part_mode=part_mode, saved_prompt_sha256=state.get("prompt_sha256"))
+                                    base_seed, part_mode=part_mode, saved_prompt_sha256=state.get("prompt_sha256"),
+                                    saved_version=state.get("generation_version"),
+                                    corrections=state.get("retry_corrections"))
     last = _checked_subclip_take(film, row, part, take, state, inputs)
     return take / "video.mp4", last
 
@@ -2350,14 +2455,15 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                         retry_take = "beat_input_binding" in active and (
                             active.get("speech_failure") or active.get("generation_version") in SHORT_SPEECH_RETRY_VERSIONS
                         )
-                        if retry_take and (active.get("acceptance") == "FAIL" or active.get("state") in FAILURE_STATES):
+                        if (retry_take or _visual_only_failure(active)) and (
+                                active.get("acceptance") == "FAIL" or active.get("state") in FAILURE_STATES):
                             # Recover a failure saved just before interruption.
                             error = active.get("acceptance_error") or active.get("error") or "H3 task failed"
                             archived = archive_current_shot(film, sid, note="failed H3 attempt", issues=[error])
                             if archived and not any(item["candidate_id"] == archived["candidate_id"] for item in items):
                                 items.append(archived)
                         try:
-                            submission = _submission_inputs(film, row, items, provider)
+                            submission = _submission_inputs(film, row, items, provider, base_seed=base_seed)
                         except SpeechRetryStopped as stop:
                             return _write_speech_retry_report(film, sid, stop)
                         version, _, meta = submission
@@ -2365,12 +2471,20 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                         alternate_sha = _alternate_audio_prompt_sha(film, row, version, meta)
                         if alternate_sha is not None:
                             prompt_hashes.add(alternate_sha)
+                        visual_retry = "retry_corrections" in meta
                         failed = [item for item in items if item.get("issues")
-                                  and item.get("prompt_sha256") in prompt_hashes
+                                  and (item.get("prompt_sha256") in prompt_hashes or
+                                       visual_retry and item.get("frame_sha256") == meta["frame_sha256"])
                                   and item.get("h3_size", IMPLICIT_TASK_H3_SIZE) == meta["h3_size"]
-                                  and (item.get("generation") or {}).get("base_seed") == base_seed]
-                        attempt = 1 + max((item["generation"]["attempt"] for item in failed), default=-1)
+                                  and (_attempt_base_seed(item) == base_seed if visual_retry else
+                                       (item.get("generation") or {}).get("base_seed") == base_seed)]
+                        attempt = 1 + max(((item.get("generation") or {}).get("attempt", 0) for item in failed),
+                                          default=-1)
+                        if visual_retry:
+                            attempt = max(attempt, len({(item["prompt_sha256"], item.get("task_id"), item["seed"])
+                                                        for item in failed}))
                         if attempt >= MAX_ATTEMPTS:
+                            exhausted_sha = failed[-1]["prompt_sha256"] if visual_retry else meta["prompt_sha256"]
                             attempts = [
                                 {"seed": item["seed"], "candidate": item["video"] or item["task"], "issues": item["issues"],
                                  "task_id": item.get("task_id"),
@@ -2382,7 +2496,7 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                             report.pop("speech_i2v_shot", None)
                             write_json(path, report)
                             return {"ok": False, "shot": sid, "failures": str(path), "attempts": attempts,
-                                    "prompt_sha256": meta["prompt_sha256"]}
+                                    "prompt_sha256": exhausted_sha}
                         seed = base_seed + 1000 * attempt
                         generation = {"base_seed": base_seed, "attempt": attempt}
                         if active:

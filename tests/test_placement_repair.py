@@ -765,6 +765,9 @@ class PlacementRepairTests(unittest.TestCase):
     def test_planning_instructs_one_continuous_placement_for_short_shots(self):
         jobs = [{k: row[k] for k in ("id", "job", "adaptation_reason")} for row in self.original["shots"]]
         jobs[-1].update(self.response)
+        plan = self.read_plan()
+        del plan["beat_plan_evidence"]
+        vlm_review.write_json(self.plan_path, plan)
         with patch.object(beats, "film_plan_base", return_value=self.base), \
                 patch.object(automation, "invoke_vlm", return_value=({"shots": jobs}, "codex:test")) as model:
             automation._script_beat_plan(self.film, "codex")
@@ -772,6 +775,53 @@ class PlacementRepairTests(unittest.TestCase):
         self.assertIn("under 2 seconds", prompt)
         self.assertIn("one continuous placement with no cut", prompt)
         self.assertIn("Omit any second placement", prompt)
+
+    def test_script_planning_repairs_only_missing_or_invalid_jobs(self):
+        source = self.film / "source.mp4"
+        source.write_bytes(b"source")
+        vlm_review.write_json(self.film / "qa/source.json", {"path": source.name, "duration": 4})
+        original = self.read_plan()
+        del original["beat_plan_evidence"]
+        jobs = [{key: row[key] for key in ("id", "job", "adaptation_reason")} for row in original["shots"]]
+        repaired = {"job": self.response["job"], "product_conflict_note": "", "source_internal_cut": False,
+                    "source_internal_cut_times": []}
+        for response in ({"shots": [jobs[0], {**jobs[1], "job": "<d>"}]}, {"shots": jobs[:1]}):
+            with self.subTest(response=response):
+                vlm_review.write_json(self.plan_path, original)
+                with patch.object(beats, "film_plan_base", return_value=self.base), \
+                        patch.object(automation, "invoke_vlm", side_effect=[
+                            (response, "codex:test"), (repaired, "codex:test")]) as model:
+                    evidence = automation._script_beat_plan(self.film, "codex")
+                    self.assertEqual(automation._script_beat_plan(self.film, "codex"), evidence)
+                    automation.validate_beat_jobs(self.film, self.read_plan())
+                self.assertEqual([call.kwargs["kind"] for call in model.call_args_list], ["beat-jobs", "beat-plan"])
+                self.assertIn("Change only the named shot S08", model.call_args.args[1])
+                self.assertEqual(self.read_plan()["shots"][0], original["shots"][0])
+                self.assertEqual(self.read_plan()["shots"][1]["job"], repaired["job"])
+
+    def test_script_planning_resumes_partial_jobs_from_disk(self):
+        source = self.film / "source.mp4"
+        source.write_bytes(b"source")
+        vlm_review.write_json(self.film / "qa/source.json", {"path": source.name, "duration": 4})
+        plan = self.read_plan()
+        original = plan["shots"][0]
+        job = {key: original[key] for key in ("id", "job", "adaptation_reason")}
+        del plan["beat_plan_evidence"]
+        vlm_review.write_json(self.plan_path, plan)
+        repaired = {"job": self.response["job"], "product_conflict_note": "",
+                    "source_internal_cut": False, "source_internal_cut_times": []}
+        with patch.object(beats, "film_plan_base", return_value=self.base):
+            with patch.object(automation, "invoke_vlm", side_effect=[
+                ({"shots": [job]}, "codex:test"), ValueError("repair interrupted"),
+            ]):
+                with self.assertRaisesRegex(automation.StageFailure, "repair interrupted"):
+                    automation._script_beat_plan(self.film, "codex")
+            with patch.object(automation, "invoke_vlm", return_value=(repaired, "codex:test")) as model:
+                automation._script_beat_plan(self.film, "codex")
+                model.assert_called_once()
+                self.assertEqual(model.call_args.kwargs["kind"], "beat-plan")
+            self.assertEqual(self.read_plan()["shots"][0], original)
+            automation.validate_beat_jobs(self.film, self.read_plan())
 
     def test_requires_an_object_inside_and_skips_accepted_shots(self):
         with patch.object(automation, "invoke_vlm") as model:

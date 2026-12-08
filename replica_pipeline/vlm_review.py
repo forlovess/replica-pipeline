@@ -257,14 +257,14 @@ def presenter_canon_ref(film: Path, person: dict) -> Path:
     return path
 
 
-def _gather_still_refs(film: Path, shot: str) -> tuple[list[tuple[str, Path]], dict]:
+def _gather_still_refs(film: Path, shot: str, *, omit_canon: bool = False) -> tuple[list[tuple[str, Path]], dict]:
     size = read_strict_json(film / "qa/SIZE-LOCK.json")
     clean, diagram = product_refs(film, size)
     refs = [(f"clean-{i}", path) for i, path in enumerate(clean, 1)]
     if diagram:
         refs.append(("size_diagram", diagram))
     for key in ("worn_scale_ref", "canon_still"):
-        if size.get(key):
+        if size.get(key) and not (omit_canon and key == "canon_still"):
             if key != "canon_still" or Path(size[key]).name != f"{shot}-first.jpg":
                 try:
                     path = _resolve_ref(film, size[key])
@@ -275,7 +275,7 @@ def _gather_still_refs(film: Path, shot: str) -> tuple[list[tuple[str, Path]], d
                     # Script reviews use the explicit target presenter reference, with stable references during redraw.
                     if key != "canon_still" or not beats.script_film(film):
                         refs.append((key, path))
-    if beats.script_film(film):
+    if not omit_canon and beats.script_film(film):
         person = _load_person_lock(film)
         canon = person.get("canon_still")
         if canon and (Path(canon).name != f"{shot}-first.jpg" or person.get("placement_canon")):
@@ -483,14 +483,26 @@ def review_still_with_vlm(film: Path, shot: str, *, provider: str = "auto", reus
     return {**entry, "generation_mode": mode}
 
 
-def _current_still_review_inputs(film: Path, sid: str, entry: dict, kind: str) -> dict:
+def _current_still_review_inputs(film: Path, sid: str, entry: dict, kind: str, *,
+                                 historical_canon: bool = False) -> dict:
     if not isinstance(entry, dict) or type(entry.get("review_version")) is not int or entry["review_version"] != STILL_REVIEW_VERSION:
         raise ValueError(f"{kind} still review_version is stale or missing")
     require_provider(entry.get("provider"))
     still = film / "first-frames/h3" / f"{sid}-{kind}.jpg"
-    refs, _ = _gather_still_refs(film, sid)
-    return _still_inputs(film, sid, still, refs, end=kind == "end",
-                         legacy=review_policy.legacy_visual_review(entry))
+    refs, _ = _gather_still_refs(film, sid, omit_canon=historical_canon)
+    inputs = _still_inputs(film, sid, still, refs, end=kind == "end",
+                           legacy=review_policy.legacy_visual_review(entry))
+    if historical_canon:
+        inputs["refs_sha256"].update(historical_canon_hashes(entry["refs_sha256"]))
+    return inputs
+
+
+def historical_canon_hashes(refs: dict) -> dict:
+    # The old review can establish which pixels passed before the canon was lost.
+    hashes = {label: refs[label] for label in ("canon_still", "presenter_canon", "presenter canon") if label in refs}
+    if any(not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest) for digest in hashes.values()):
+        raise ValueError("Invalid historical canon digest")
+    return hashes
 
 
 def _checked_still_response(film: Path, sid: str, entry: dict, kind: str, inputs: dict) -> dict:
@@ -522,9 +534,10 @@ _STILL_LOCK_DIGESTS = frozenset({"size_lock_sha256", "person_lock_sha256"})
 
 
 def rebind_still_review(film: Path, sid: str, entry: dict, kind: str, *,
-                        lock_digests: frozenset[str] | set[str] = _STILL_LOCK_DIGESTS) -> tuple[dict, dict]:
+                        lock_digests: frozenset[str] | set[str] = _STILL_LOCK_DIGESTS,
+                        historical_canon: bool = False) -> tuple[dict, dict]:
     """Bind a verified PASS to new whole-file lock hashes when its other inputs match."""
-    inputs = _current_still_review_inputs(film, sid, entry, kind)
+    inputs = _current_still_review_inputs(film, sid, entry, kind, historical_canon=historical_canon)
     old_hashes = {key: entry[key] for key in _STILL_LOCK_DIGESTS & lock_digests & inputs.keys() & entry.keys()
                   if entry[key] != inputs[key]}
     if any(not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
@@ -533,7 +546,7 @@ def rebind_still_review(film: Path, sid: str, entry: dict, kind: str, *,
 
     # Verify the original receipt, keeping the current values for every other input.
     response = _checked_still_response(film, sid, entry, kind, {**inputs, **old_hashes})
-    if not old_hashes:
+    if historical_canon or not old_hashes:
         return entry, response
     review_id = uuid4().hex
     raw = save_raw(film, sid, review_id, f"still-{kind}", response, entry["provider"], inputs)

@@ -314,6 +314,12 @@ def _vo_structure_references_only_locked_shots(response: dict, locked_shot_ids: 
     return bool(references)
 
 
+def _named_vo_blocker(issue: dict) -> bool:
+    return (isinstance(issue, dict) and issue.get("severity") == "blocking"
+            and any(isinstance(issue.get(field), str) and SHOT_REFERENCE_RE.search(issue[field])
+                    for field in ("evidence", "fix")))
+
+
 def vo_review(response: dict, *, computed: list[dict] = (), locked_shot_ids: list[str] | tuple[str, ...] = (),
               policy: dict | None = None) -> dict:
     flags = {"facts_supported": "unsupported_claim"}
@@ -322,11 +328,15 @@ def vo_review(response: dict, *, computed: list[dict] = (), locked_shot_ids: lis
         flags.update({"structure_match": "beat_structure", "hook_kept": "hook_strength",
                       "cta_kept": "cta_type", "own_changes_necessary": "own_verbatim"})
     findings = flag_issues(response, flags)
+    reported = response.get("issues")
+    if isinstance(reported, list) and not any(_named_vo_blocker(item) for item in reported):
+        findings = [item for item in findings if item["check"] not in
+                    {*VO_STRUCTURE_CHECKS, "hook_strength", "cta_type"}]
     advisory = ()
     if locked_shot_ids and _vo_structure_references_only_locked_shots(response, locked_shot_ids):
         findings = [item for item in findings if item["check"] != flags["structure_match"]]
         advisory = VO_STRUCTURE_CHECKS
-    return evaluate(response.get("issues"), [*computed, *findings], policy=policy, advisory_reported=advisory)
+    return evaluate(reported, [*computed, *findings], policy=policy, advisory_reported=advisory)
 
 
 def silent_speech(text: str, language: str, speech: float, confidence: float | None,
