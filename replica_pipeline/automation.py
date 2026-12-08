@@ -225,6 +225,8 @@ VISUAL_CATEGORIES = {
 def blank_shot_state() -> dict:
     return {
         "status": "running",
+        "still_status": "running",
+        "video_status": "running",
         "stage": "",
         "still_attempts": 0,
         "still_rollback_used": False,
@@ -236,6 +238,24 @@ def blank_shot_state() -> dict:
     }
 
 
+def _coerce_shot_stage_fields(record: dict) -> None:
+    """Split legacy still-only `status=passed` away from H3 video completion."""
+    if "still_status" in record and "video_status" in record:
+        return
+    status = record.get("status")
+    stage = record.get("stage") or ""
+    if status == "passed" and stage == "still":
+        record["still_status"] = "passed"
+        record["video_status"] = "running"
+        record["status"] = "running"
+    elif status == "passed":
+        record.setdefault("still_status", "passed")
+        record["video_status"] = "passed"
+    else:
+        record.setdefault("still_status", "running")
+        record.setdefault("video_status", "failed" if status == "failed" else "running")
+
+
 def ensure_shot_state(report: dict, shot_id: str) -> dict:
     shots = report.setdefault("shots", {})
     current = shots.get(shot_id)
@@ -243,6 +263,7 @@ def ensure_shot_state(report: dict, shot_id: str) -> dict:
         current = blank_shot_state()
         shots[shot_id] = current
     else:
+        _coerce_shot_stage_fields(current)
         for key, value in blank_shot_state().items():
             current.setdefault(key, value)
         if not isinstance(current.get("used_rollbacks"), list):
@@ -402,11 +423,17 @@ def _shot_accepted(film: Path, shot_id: str) -> bool:
 
 
 def open_shot_ids(film: Path, report: dict) -> list[str]:
+    """Shots still needing H3 work. Still-only passes must not look closed."""
     shots = report.get("shots") or {}
     open_ids = []
     for shot_id in _plan_shot_ids(film):
-        status = (shots.get(shot_id) or {}).get("status")
-        if status in {"failed", "passed"} or _shot_accepted(film, shot_id):
+        record = shots.get(shot_id) or {}
+        if isinstance(record, dict):
+            _coerce_shot_stage_fields(record)
+        if record.get("status") == "failed":
+            continue
+        # Only skip when stage-5 video is done — not when stills alone passed.
+        if record.get("video_status") == "passed" or _shot_accepted(film, shot_id):
             continue
         open_ids.append(shot_id)
     return open_ids
@@ -419,11 +446,16 @@ def failed_shot_ids(report: dict) -> list[str]:
 
 def mark_shot_failed(report: dict, shot_id: str, category: str, reason: str, stage: str) -> None:
     record = ensure_shot_state(report, shot_id)
-    record.update(status="failed", stage=stage, last_failure_category=category, stop_reason=reason)
+    updates = {"status": "failed", "stage": stage, "last_failure_category": category, "stop_reason": reason}
+    if stage == "still":
+        updates["still_status"] = "failed"
+    elif stage == "h3_video":
+        updates["video_status"] = "failed"
+    record.update(updates)
 
 
 def mark_shot_passed(film: Path, shot_id: str, *, stage: str = "h3_video") -> None:
-    """Persist ledger status=passed as soon as a shot is accepted / review-passed."""
+    """Persist H3 acceptance: top-level status and video_status become passed together."""
     path = film / REPORT_NAME
     if not path.is_file():
         return
@@ -434,7 +466,8 @@ def mark_shot_passed(film: Path, shot_id: str, *, stage: str = "h3_video") -> No
     record = ensure_shot_state(report, shot_id)
     if record.get("status") == "failed":
         return
-    record.update(status="passed", stage=stage, stop_reason="", last_failure_category="")
+    record.update(status="passed", video_status="passed", stage="h3_video",
+                  stop_reason="", last_failure_category="")
     write_json(path, report)
 
 
@@ -444,8 +477,10 @@ def note_shot_rollback(report: dict, shot_id: str, rollback: str, *, video: bool
         record["used_rollbacks"].append(rollback)
     if video:
         record["video_rollback_used"] = True
+        record["video_status"] = "running"
     if still:
         record["still_rollback_used"] = True
+        record["still_status"] = "running"
     record["status"] = "running"
 
 
@@ -4487,15 +4522,19 @@ def record_passed_shots(film: Path, report: dict, stage: str) -> None:
     if stage not in {"4_stills", "5_h3"}:
         return
     for shot_id in _plan_shot_ids(film):
-        record = (report.get("shots") or {}).get(shot_id) or {}
+        record = ensure_shot_state(report, shot_id)
         if record.get("status") == "failed":
             continue
-        passed = _shot_accepted(film, shot_id) if stage == "5_h3" else _still_passed(film, shot_id)
-        if not passed:
+        if stage == "4_stills":
+            if not _still_passed(film, shot_id):
+                continue
+            # Stills pass must not advertise overall / video completion.
+            record.update(still_status="passed", stage="still")
             continue
-        ensure_shot_state(report, shot_id).update(
-            status="passed", stage="h3_video" if stage == "5_h3" else "still",
-            stop_reason="", last_failure_category="")
+        if not _shot_accepted(film, shot_id):
+            continue
+        record.update(status="passed", video_status="passed", stage="h3_video",
+                      stop_reason="", last_failure_category="")
 
 
 def _still_passed(film: Path, shot_id: str) -> bool:

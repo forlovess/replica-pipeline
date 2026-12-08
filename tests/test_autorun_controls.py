@@ -237,6 +237,7 @@ class AutorunControlTests(unittest.TestCase):
             automation.mark_shot_passed(film, "S01")
             report = automation.read_strict_json(film / automation.REPORT_NAME)
             self.assertEqual(report["shots"]["S01"]["status"], "passed")
+            self.assertEqual(report["shots"]["S01"]["video_status"], "passed")
             self.assertEqual(report["shots"]["S01"]["stage"], "h3_video")
             self.assertEqual(report["shots"]["S01"]["stop_reason"], "")
             self.assertEqual(report["shots"]["S01"]["last_failure_category"], "")
@@ -259,6 +260,66 @@ class AutorunControlTests(unittest.TestCase):
             self.assertEqual(state["acceptance"], "PASS")
             self.assertEqual(
                 automation.read_strict_json(film / automation.REPORT_NAME)["shots"]["S03"]["status"], "passed")
+            self.assertEqual(
+                automation.read_strict_json(film / automation.REPORT_NAME)["shots"]["S03"]["video_status"],
+                "passed")
+
+    def test_still_pass_does_not_mark_video_or_overall_passed(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            (film / "qa").mkdir(parents=True)
+            (film / "tasks").mkdir()
+            (film / "shots").mkdir()
+            (film / "first-frames/h3").mkdir(parents=True)
+            write_json(film / automation.PLAN_NAME, {"shots": [
+                {"id": "S01", "sec": 4},
+                {"id": "S02", "sec": 4},
+            ]})
+            write_json(film / automation.REPORT_NAME, {"shots": {
+                "S01": automation.blank_shot_state(),
+                "S02": {**automation.blank_shot_state(), "video_attempts": 0},
+            }})
+            # S01 still passed in MAKE-STILLS history; S02 also still-passed with zero video attempts.
+            write_json(film / automation.STILL_RUN, {"history": [
+                {"shot": "S01", "kind": "first", "status": "pass", "attempt": 1},
+                {"shot": "S02", "kind": "first", "status": "pass", "attempt": 1},
+            ]})
+            report = automation.read_strict_json(film / automation.REPORT_NAME)
+            automation.record_passed_shots(film, report, "4_stills")
+            write_json(film / automation.REPORT_NAME, report)
+
+            for sid in ("S01", "S02"):
+                row = report["shots"][sid]
+                self.assertEqual(row["still_status"], "passed")
+                self.assertEqual(row["stage"], "still")
+                self.assertNotEqual(row["status"], "passed")
+                self.assertNotEqual(row["video_status"], "passed")
+                self.assertEqual(row["status"], "running")
+                self.assertEqual(row["video_status"], "running")
+
+            # Stage-5 resume must still treat still-only passes as open for H3.
+            self.assertEqual(automation.open_shot_ids(film, report), ["S01", "S02"])
+
+            # Only true H3 acceptance flips overall + video status.
+            write_json(film / "tasks/S01.task.json", {"acceptance": "PASS"})
+            (film / "shots/S01.mp4").write_bytes(b"fake")
+            automation.mark_shot_passed(film, "S01")
+            report = automation.read_strict_json(film / automation.REPORT_NAME)
+            after = report["shots"]
+            self.assertEqual(after["S01"]["status"], "passed")
+            self.assertEqual(after["S01"]["video_status"], "passed")
+            self.assertEqual(after["S01"]["stage"], "h3_video")
+            self.assertEqual(after["S02"]["status"], "running")
+            self.assertEqual(after["S02"]["video_status"], "running")
+            self.assertEqual(after["S02"]["still_status"], "passed")
+            self.assertEqual(automation.open_shot_ids(film, report), ["S02"])
+
+            # record_passed_shots on 5_h3 also requires acceptance.
+            automation.record_passed_shots(film, report, "5_h3")
+            self.assertEqual(report["shots"]["S01"]["status"], "passed")
+            self.assertEqual(report["shots"]["S01"]["video_status"], "passed")
+            self.assertEqual(report["shots"]["S02"]["status"], "running")
+            self.assertNotEqual(report["shots"]["S02"]["video_status"], "passed")
 
     def test_rewrite_shot_action_strips_cm_size_claims(self):
         with TemporaryDirectory() as directory:
