@@ -918,6 +918,9 @@ def _generation_inputs(film: Path, row: dict, *, beat_version: int = BEAT_PROMPT
             and compile_shot_text(row.get("spoken") or "")["spoken"]):
         if speech_reference is not None:
             voice = bound_speech_reference(film, role, bootstrap, voice, speech_reference)
+        elif new_request and seeded_bootstrap:
+            # Whole seeded master/template bank is the timbre lock; do not crop or mark unverified.
+            speech_reference = None
         elif new_request:
             voice, speech_reference = crop_speech_reference(film, role, bootstrap, voice, row["spoken"])
             if voice is None and speech_reference is None:
@@ -1562,7 +1565,9 @@ def accepted_shot_errors(film: Path, row: dict) -> list[str]:
             raise ValueError("missing or stale acceptance; run accept-shot")
         needs_voice_ref = sid != bootstrap and task.get("generation_version") != BEAT_SYLLABLE_NOVOICE_VERSION
         no_sample = "speech_reference" in task and task["speech_reference"]["sample_range"] is None
-        if role and (no_sample or task.get("unverified_voice")) and accepted_shot_errors(film, shot_row(film, bootstrap)):
+        # Only non-bootstrap shots may recurse into the bootstrap acceptance check.
+        if (role and sid != bootstrap and (no_sample or task.get("unverified_voice"))
+                and accepted_shot_errors(film, shot_row(film, bootstrap))):
             raise ValueError(f"{bootstrap}: accept {role} bootstrap shot first")
         if role and (bank is None or (
                 needs_voice_ref and not task.get("voice_ref") and not (no_sample or task.get("speech_i2v") or task.get("unverified_voice")))):
