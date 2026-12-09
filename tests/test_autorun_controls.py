@@ -46,6 +46,9 @@ class AutorunControlTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             film = Path(directory)
             write_json(film / "qa/source.json", {"path": "source.mp4", "duration": 8, "beat_sheet_required": True})
+            canon = film / "first-frames/h3/S01-first.jpg"
+            canon.parent.mkdir(parents=True, exist_ok=True)
+            canon.write_bytes(b"canon")
             write_json(film / "qa/PERSON-LOCK.json", {
                 "traits": {"gender": "女", "apparent_age": "青年", "hair": "黑短发", "outfit": "素色上衣"},
                 "place": "浅灰工作室",
@@ -71,6 +74,39 @@ class AutorunControlTests(unittest.TestCase):
             self.assertEqual(report["verdict"], "FAIL")
             self.assertEqual(report["stage"], "preflight")
             self.assertIn("presenter-place.md", report["stop_reason"])
+
+    def test_person_lock_missing_canon_still_fails_preflight_with_exit_code_2(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            write_json(film / "qa/source.json", {"path": "source.mp4", "duration": 8, "beat_sheet_required": True})
+            place = film / "qa/presenter-place.md"
+            place.parent.mkdir(parents=True, exist_ok=True)
+            place.write_text("presenter place\n", encoding="utf-8")
+            write_json(film / "qa/PERSON-LOCK.json", {
+                "traits": {"gender": "女", "apparent_age": "青年", "hair": "黑短发", "outfit": "素色上衣"},
+                "place": "浅灰工作室",
+                "presenter_place_md": "qa/presenter-place.md",
+                "canon_still": "first-frames/h3/S01-first.jpg",
+            })
+            with patch.object(automation.shutil, "which", return_value="/usr/bin/ffmpeg"):
+                with self.assertRaises(automation.StageFailure) as caught:
+                    automation.preflight_check(film, script=True)
+            self.assertEqual(caught.exception.categories, ["missing_presenter"])
+            self.assertEqual(caught.exception.evidence["stage"], "preflight")
+            self.assertIn("first-frames/h3/S01-first.jpg", caught.exception.evidence["stop_reason"])
+
+            args = argparse.Namespace(
+                cmd="autorun", film=str(film), source=None, product_kit=None, provider="codex",
+                seed=83, assemble=False, closeness="other", through_stage=1, allow_action_swap=False,
+            )
+            with patch.object(automation.shutil, "which", return_value="/usr/bin/ffmpeg"), \
+                    patch("builtins.print"):
+                code = pipeline.cmd_automation(args)
+            report = automation.read_strict_json(film / automation.REPORT_NAME)
+            self.assertEqual(code, 2)
+            self.assertEqual(report["verdict"], "FAIL")
+            self.assertEqual(report["stage"], "preflight")
+            self.assertIn("first-frames/h3/S01-first.jpg", report["stop_reason"])
 
     def test_seed_and_frame_changes_do_not_reset_attempt_or_rollback_quota(self):
         with TemporaryDirectory() as directory:

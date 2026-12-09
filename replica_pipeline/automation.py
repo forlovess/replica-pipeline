@@ -509,8 +509,11 @@ def _script_replication(film: Path, product_kit: Path | None) -> bool:
 def _person_lock_missing_refs(film: Path, person: dict) -> list[str]:
     """External path fields PERSON-LOCK.json names must exist and be non-empty before autorun."""
     missing = []
-    explicit = person.get("presenter_place_md")
-    refs = [explicit.strip()] if isinstance(explicit, str) and explicit.strip() else []
+    refs = []
+    for key in ("presenter_place_md", "canon_still"):
+        value = person.get(key)
+        if isinstance(value, str) and value.strip():
+            refs.append(value.strip())
     for rel in refs:
         target = film / rel
         if not target.is_file() or target.stat().st_size == 0:
