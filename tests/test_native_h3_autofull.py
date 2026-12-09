@@ -1,14 +1,16 @@
 """Unit tests for native H3 zero-touch: ASR near-homophone, presenter bootstrap, assemble QC, night batch."""
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
 
-from replica_pipeline import asr_verify, assemble_tools, night_batch, presenter_bootstrap
+from replica_pipeline import asr_verify, assemble_tools, h3_submit, night_batch, presenter_bootstrap
 
 
 def _write_json(path: Path, data: dict) -> None:
@@ -87,6 +89,71 @@ class AcousticNearHomophoneTests(unittest.TestCase):
         self.assertEqual(neg["verdict"], "FAIL", neg)
 
 
+
+class QueueFullRetryTests(unittest.TestCase):
+    def _film(self, root: Path) -> Path:
+        film = root / "film"
+        for folder in ("shots", "tasks", "qa"):
+            (film / folder).mkdir(parents=True)
+        return film
+
+    def _queue_full(self) -> HTTPError:
+        return HTTPError("/v1/videos", 429, "Too Many Requests", {}, io.BytesIO(b'{"error":"QUEUE_FULL"}'))
+
+    def test_queue_full_retries_then_submits_without_rejected_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = self._film(Path(directory))
+            taskf = film / "tasks/S01.task.json"
+            video = film / "shots/S01.mp4"
+            row = {"id": "S01", "sec": 4, "spoken": "分开放。", "generation_mode": {"mode": "beat"}}
+            state = {"state": "SUBMITTING", "shot": "S01", "generation_mode": {"mode": "beat"}}
+            responses = [
+                self._queue_full(),
+                self._queue_full(),
+                b'{"taskId":"queue-ok-1"}',
+                b'{"status":"SUCCEEDED"}',
+                b"fake-h3-bytes",
+            ]
+            with mock.patch.object(h3_submit, "api_key", return_value="fake"), \
+                    mock.patch.object(h3_submit, "poll_timeout_sec", return_value=600), \
+                    mock.patch.object(h3_submit, "req", side_effect=responses) as req, \
+                    mock.patch.object(h3_submit.time, "sleep") as sleep, \
+                    mock.patch.object(h3_submit, "_normalize_beat_download", return_value={}):
+                out = h3_submit._submit_and_download(film, row, taskf, video, state, {"prompt": "x"},
+                                                     normalize=False)
+            self.assertEqual(out["task_id"], "queue-ok-1")
+            self.assertEqual(out["state"], "NEEDS_ACCEPTANCE")
+            self.assertTrue(video.is_file())
+            self.assertGreaterEqual(sleep.call_count, 2)
+            self.assertTrue(any(call.args == (30,) for call in sleep.call_args_list))
+            saved = json.loads(taskf.read_text())
+            self.assertNotEqual(saved.get("state"), "REJECTED")
+            self.assertEqual(req.call_count, 5)
+
+    def test_queue_full_deadline_raises_poll_timeout_not_attempt_failed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = self._film(Path(directory))
+            taskf = film / "tasks/S01.task.json"
+            video = film / "shots/S01.mp4"
+            row = {"id": "S01", "sec": 4, "spoken": "分开放。", "generation_mode": {"mode": "beat"}}
+            state = {"state": "SUBMITTING", "shot": "S01", "generation_mode": {"mode": "beat"}}
+            # First QUEUE_FULL starts the wait clock; second call is already past a 0s budget.
+            with mock.patch.object(h3_submit, "api_key", return_value="fake"), \
+                    mock.patch.object(h3_submit, "poll_timeout_sec", return_value=0), \
+                    mock.patch.object(h3_submit, "req", side_effect=[self._queue_full()]), \
+                    mock.patch.object(h3_submit.time, "sleep"):
+                with self.assertRaises(h3_submit.PollTimeout) as raised:
+                    h3_submit._submit_and_download(film, row, taskf, video, state, {"prompt": "x"},
+                                                   normalize=False)
+            self.assertIsInstance(raised.exception, h3_submit.PollTimeout)
+            self.assertEqual(raised.exception.categories, ["infra_poll_timeout"])
+            saved = json.loads(taskf.read_text())
+            self.assertEqual(saved["state"], "ERROR")
+            self.assertEqual(saved.get("failure_categories"), ["infra_poll_timeout"])
+            self.assertNotEqual(saved.get("state"), "REJECTED")
+            self.assertFalse(video.is_file())
+            # Capacity timeout does not archive a burned shot attempt.
+            self.assertFalse((film / "qa/CANDIDATES.json").is_file())
 
 
 class PresenterBootstrapTests(unittest.TestCase):

@@ -1884,27 +1884,50 @@ def _submit_and_download(film: Path, row: dict, taskf: Path, video: Path, state:
     if not state.get("task_id"):
         state.setdefault("request_id", uuid4().hex)
         _save_task(taskf, state)
-        try:
-            response = json.loads(req(key, "/v1/videos", "POST", payload, timeout=180))
-            obj = response.get("data") or response
-            tid = obj.get("taskId") or obj.get("task_id") or obj.get("id")
-            if tid is None or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", str(tid)):
-                raise ValueError("Submission response missing a valid task ID")
-        except urllib.error.HTTPError as exc:
-            err = exc.read(2000).decode("utf-8", "replace")
-            state.update(state="REJECTED" if 400 <= exc.code < 500 else "UNCERTAIN_SUBMIT",
-                         error=f"HTTP {exc.code}: {err[:500]}")
-            _save_task(taskf, state)
-            if state["state"] == "REJECTED":
-                raise AttemptFailed(state["error"]) from exc
-            raise
-        except Exception as exc:
-            state.update(state="UNCERTAIN_SUBMIT", error=f"{type(exc).__name__}: {exc}")
-            found = _lookup_recent_task(key, state)
-            _save_task(taskf, state)
-            if not found:
-                raise SubmitMissingTaskId(f"{shot}: submission has no task_id") from exc
-            state.update(state="SUBMITTED", task_id=found)
+        # QUEUE_FULL is capacity pressure, not a bad payload — wait and retry without
+        # burning a shot attempt (REJECTED 429 previously exhausted the ladder).
+        # Start the wait clock only after the first QUEUE_FULL so normal submits keep
+        # the same time.time() call pattern as the poll wall-clock.
+        queue_wait_started = None
+        tid = None
+        while True:
+            try:
+                response = json.loads(req(key, "/v1/videos", "POST", payload, timeout=180))
+                obj = response.get("data") or response
+                tid = obj.get("taskId") or obj.get("task_id") or obj.get("id")
+                if tid is None or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", str(tid)):
+                    raise ValueError("Submission response missing a valid task ID")
+                break
+            except urllib.error.HTTPError as exc:
+                err = exc.read(2000).decode("utf-8", "replace")
+                if exc.code == 429 and "QUEUE_FULL" in err:
+                    if queue_wait_started is None:
+                        queue_wait_started = time.time()
+                    if time.time() - queue_wait_started >= poll_timeout_sec():
+                        message = f"{shot}: H3 queue stayed full for {poll_timeout_sec():g}s"
+                        state.update(state="ERROR", error=message, failure_categories=["infra_poll_timeout"])
+                        _save_task(taskf, state)
+                        raise PollTimeout(message) from exc
+                    log(shot, "QUEUE_FULL", "waiting for H3 capacity")
+                    state.update(state="SUBMITTING", error=f"HTTP {exc.code}: {err[:500]}")
+                    _save_task(taskf, state)
+                    time.sleep(30)
+                    continue
+                state.update(state="REJECTED" if 400 <= exc.code < 500 else "UNCERTAIN_SUBMIT",
+                             error=f"HTTP {exc.code}: {err[:500]}")
+                _save_task(taskf, state)
+                if state["state"] == "REJECTED":
+                    raise AttemptFailed(state["error"]) from exc
+                raise
+            except Exception as exc:
+                state.update(state="UNCERTAIN_SUBMIT", error=f"{type(exc).__name__}: {exc}")
+                found = _lookup_recent_task(key, state)
+                _save_task(taskf, state)
+                if not found:
+                    raise SubmitMissingTaskId(f"{shot}: submission has no task_id") from exc
+                state.update(state="SUBMITTED", task_id=found)
+                tid = found
+                break
         state.update(state="SUBMITTED", task_id=str(state.get("task_id") or tid))
         _save_task(taskf, state)
         log(shot, "SUBMITTED", state["task_id"], state["generation_mode"]["mode"])
