@@ -27,7 +27,7 @@ from uuid import uuid4
 
 try:
     from .action_adaptations import adaptation_report
-    from .asr_verify import _transcribe, align_tokens, timed_tokens
+    from .asr_verify import _acoustic_near_pair, _transcribe, align_tokens, timed_tokens
     from .gate import require as pipeline_require
     from .recovery import failure_signature, load_ledger, plan_identity, record_use, save_ledger
     from .script_lint import DIALOGUE_RE, SHOT_RE, audio_windows, compile_shot_text, plan_visual_durations, project_dual_text, read_strict_json, speech_chars
@@ -41,7 +41,7 @@ try:
     )
 except ImportError:
     from action_adaptations import adaptation_report
-    from asr_verify import _transcribe, align_tokens, timed_tokens
+    from asr_verify import _acoustic_near_pair, _transcribe, align_tokens, timed_tokens
     from gate import require as pipeline_require
     from recovery import failure_signature, load_ledger, plan_identity, record_use, save_ledger
     from script_lint import DIALOGUE_RE, SHOT_RE, audio_windows, compile_shot_text, plan_visual_durations, project_dual_text, read_strict_json, speech_chars
@@ -508,7 +508,7 @@ def _projected_alignment(phrases: list[dict], chars: list[dict], *, shot: str) -
     right = timed_tokens(right_text)
     projected = [[token for token, _, _ in timed_tokens(row["spoken"])] for row in phrases]
     left = [token for tokens in projected for token in tokens]
-    mapping = dict(align_tokens(left, [token for token, _, _ in right]))
+    mapping = dict(align_tokens(left, [token for token, _, _ in right], same=_acoustic_near_pair))
     cursor = 0
     result = []
     for phrase, tokens in zip(phrases, projected):

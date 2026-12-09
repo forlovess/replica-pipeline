@@ -89,7 +89,6 @@ class AcousticNearHomophoneTests(unittest.TestCase):
         self.assertEqual(neg["verdict"], "FAIL", neg)
 
 
-
 class QueueFullRetryTests(unittest.TestCase):
     def _film(self, root: Path) -> Path:
         film = root / "film"
@@ -227,23 +226,59 @@ class AssembleQcExportTests(unittest.TestCase):
         self.assertNotIn("元", name)
         self.assertNotIn("防水", name)
 
+    def test_projected_alignment_accepts_acoustic_near_tokens(self):
+        # WhisperX 链→键 must still project phrase timings for Stage 6 caption sync.
+        chars = [
+            {"text": ch, "start": i * 0.4, "end": i * 0.4 + 0.35}
+            for i, ch in enumerate("拉键内袋")
+        ]
+        phrases = [{"spoken": "拉链内袋", "display": "拉链内袋"}]
+        aligned = assemble_tools._projected_alignment(phrases, chars, shot="S03")
+        self.assertEqual(len(aligned), 1)
+        display, first, last, _ = aligned[0]
+        self.assertEqual(display, "拉链内袋")
+        self.assertEqual(first["text"], "拉")
+        self.assertEqual(last["text"], "袋")
+        self.assertAlmostEqual(first["start"], 0.0)
+        self.assertAlmostEqual(last["end"], 1.55)
 
     def test_qc_and_export_pass_for_valid_clip(self):
         with tempfile.TemporaryDirectory() as directory:
             film = Path(directory) / "film"
             _write_json(film / "qa/REBEAT-PLAN.json", {
-                "shots": [{"id": "S01", "visual_sec": 1.0, "silent": True}],
+                "shots": [
+                    {"id": "S01", "visual_sec": 2.0, "silent": False},
+                    {"id": "S02", "visual_sec": 2.0, "silent": False},
+                ],
             })
             video = film / "qa/captioned.mp4"
-            _color_mp4(video, sec=1.0, color="blue")
-            _write_json(film / "qa/assemble-check.json", {"total_duration": 1.0})
-            qc = assemble_tools.qc_assembled_film(film, duration_tolerance=0.5)
+            _color_mp4(video, sec=4.0, color="blue")
+            _write_json(film / "qa/assemble-check.json", {
+                "total_duration": 4.0,
+                "explicit_silent": False,
+            })
+            qc = assemble_tools.qc_assembled_film(film, duration_tolerance=0.2)
             self.assertTrue(qc["ok"], qc)
+            self.assertAlmostEqual(qc["duration"], 4.0, delta=0.35)
+            self.assertAlmostEqual(qc["planned_duration"], 4.0, delta=0.01)
             export_dir = film.parent / "exports"
             out = assemble_tools.export_assembled_film(film, export_dir)
             self.assertTrue(out.is_file())
             self.assertEqual(out.parent, export_dir)
 
+    def test_qc_fails_on_duration_mismatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory) / "film"
+            _write_json(film / "qa/REBEAT-PLAN.json", {
+                "shots": [{"id": "S01", "visual_sec": 8.0, "silent": True}],
+            })
+            _color_mp4(film / "qa/captioned.mp4", sec=1.0, color="blue")
+            _write_json(film / "qa/assemble-check.json", {
+                "total_duration": 8.0, "explicit_silent": True,
+            })
+            qc = assemble_tools.qc_assembled_film(film, duration_tolerance=0.15)
+            self.assertFalse(qc["ok"], qc)
+            self.assertTrue(any("duration mismatch" in issue for issue in qc["issues"]))
 
     def test_qc_fails_on_missing_video(self):
         with tempfile.TemporaryDirectory() as directory:
