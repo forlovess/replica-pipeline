@@ -242,6 +242,93 @@ class AssembleQcExportTests(unittest.TestCase):
         self.assertAlmostEqual(first["start"], 0.0)
         self.assertAlmostEqual(last["end"], 1.55)
 
+    def test_script_caption_text_ignores_asr_glyphs(self):
+        # Burned captions must keep plan orthography even when ASR heard 键.
+        self.assertEqual(
+            assemble_tools.script_caption_text({"spoken": "拉链内袋", "display": "拉链内袋"}),
+            "拉链内袋",
+        )
+        self.assertEqual(
+            assemble_tools.script_caption_text("<d>拉链内袋</d>"),
+            "拉链内袋",
+        )
+        self.assertEqual(
+            assemble_tools.script_caption_text("<d>拉链内袋。</d>"),
+            "拉链内袋",
+        )
+        # Dual-text display side wins for on-screen glyphs (<display|spoken>).
+        self.assertEqual(
+            assemble_tools.script_caption_text("<d><¥19.9|十九块九></d>"),
+            "¥19.9",
+        )
+        chars = [
+            {"text": ch, "start": i * 0.35, "end": i * 0.35 + 0.3}
+            for i, ch in enumerate("拉键内袋")
+        ]
+        phrases = [{"spoken": "拉链内袋", "display": "拉链内袋"}]
+        dbs = [-12.0] * 40
+        with mock.patch.object(assemble_tools, "audio_db_bins", return_value=dbs):
+            cues = assemble_tools.align_phrases_to_asr(
+                Path("dummy.mp4"), chars, phrases,
+                trim_t0=0.0, clip_dur=2.0, shot="S03",
+            )
+        self.assertEqual(cues[0]["text"], "拉链内袋")
+        self.assertEqual(cues[0]["source"], "script")
+        self.assertNotIn("键", cues[0]["text"])
+
+    def test_detect_trim_window_cuts_trailing_silence(self):
+        chars = [
+            {"text": "分", "start": 0.50, "end": 0.70},
+            {"text": "开", "start": 0.70, "end": 0.90},
+            {"text": "放", "start": 0.90, "end": 2.00},
+        ]
+        # 0.50s of limp hold after the last glyph (> 0.20s threshold).
+        audio = {
+            "duration": 2.50,
+            "segments": [(0.50, 2.00)],
+            "leading_glitch": None,
+        }
+        with mock.patch.object(assemble_tools, "scan_audio_glitches", return_value=audio):
+            win = assemble_tools.detect_trim_window(Path("dummy.mp4"), chars)
+        self.assertTrue(win["trimmed_tail"])
+        self.assertAlmostEqual(win["last_word_end"], 2.00)
+        self.assertAlmostEqual(win["trailing_silence"], 0.50)
+        self.assertAlmostEqual(win["t1"], 2.15)  # last_word_end + 0.15
+        self.assertGreaterEqual(win["t1"] - win["t0"], assemble_tools.MIN_CLIP_SEC - 1e-6)
+
+    def test_detect_trim_window_honors_min_clip_floor(self):
+        chars = [
+            {"text": "好", "start": 0.50, "end": 0.70},
+            {"text": "看", "start": 0.70, "end": 0.85},
+        ]
+        audio = {
+            "duration": 2.00,
+            "segments": [(0.50, 0.85)],
+            "leading_glitch": None,
+        }
+        with mock.patch.object(assemble_tools, "scan_audio_glitches", return_value=audio):
+            win = assemble_tools.detect_trim_window(Path("dummy.mp4"), chars)
+        self.assertTrue(win["trimmed_tail"])
+        # last_word_end+0.15 would be 1.00, but floor keeps clip >= 1.2s from t0.
+        self.assertAlmostEqual(win["t1"], round(win["t0"] + assemble_tools.MIN_CLIP_SEC, 3))
+
+    def test_detect_trim_window_keeps_short_tail_hold(self):
+        chars = [
+            {"text": "好", "start": 0.20, "end": 0.40},
+            {"text": "看", "start": 0.40, "end": 0.60},
+        ]
+        audio = {
+            "duration": 0.75,
+            "segments": [(0.20, 0.60)],
+            "leading_glitch": None,
+        }
+        with mock.patch.object(assemble_tools, "scan_audio_glitches", return_value=audio):
+            win = assemble_tools.detect_trim_window(Path("dummy.mp4"), chars)
+        self.assertFalse(win["trimmed_tail"])
+        self.assertAlmostEqual(win["trailing_silence"], 0.15)
+        # Short leftover uses pad_out / tail_keep path (restores full clip when tiny).
+        self.assertAlmostEqual(win["t1"], 0.75)
+
     def test_qc_and_export_pass_for_valid_clip(self):
         with tempfile.TemporaryDirectory() as directory:
             film = Path(directory) / "film"

@@ -58,6 +58,29 @@ PUNCTUATION = set("，。、！？,.!? ")
 TRAILING_CAPTION_PUNCT = "。，、！？,.!?…;； "
 CLAUSE_SPLIT_RE = re.compile(r"[，。！？；,.!?\n]+")
 STRIP_METADATA = ["-map_metadata", "-1", "-map_chapters", "-1", "-map_metadata:s", "-1"]
+# Trailing hold after the last spoken glyph; trim when leftover silence exceeds threshold.
+TAIL_SILENCE_TRIM_THRESHOLD = 0.20
+TAIL_PAD_AFTER_SPEECH = 0.15
+MIN_CLIP_SEC = 1.2
+
+
+def script_caption_text(phrase: dict[str, Any] | str) -> str:
+    """Caption body from planned script only — never ASR recognized glyphs.
+
+    Uses display/spoken plan text, resolves dual-text, strips <d> wrappers and
+    trailing sentence punctuation so burned captions stay orthographically correct.
+    """
+    if isinstance(phrase, dict):
+        raw = phrase.get("display") or phrase.get("spoken") or ""
+    else:
+        raw = phrase
+    text = str(raw or "")
+    if DIALOGUE_RE.search(text):
+        text = " ".join(DIALOGUE_RE.findall(text))
+    text = project_dual_text(text, side="display").replace("||", " ").strip()
+    text = text.rstrip(TRAILING_CAPTION_PUNCT)
+    text = re.sub(r"[，,、]+", " ", text)
+    return re.sub(r"\s{2,}", " ", text).strip()
 
 
 def recommended_font_size(width: int) -> int:
@@ -520,7 +543,7 @@ def _projected_alignment(phrases: list[dict], chars: list[dict], *, shot: str) -
         last = chars[positions[right[matched[-1]][2] - 1]]
         following = matched[-1] + 1
         next_start = chars[positions[right[following][1]]]["start"] if following < len(right) else None
-        result.append((phrase["display"], first, last, next_start))
+        result.append((script_caption_text(phrase), first, last, next_start))
     return result
 
 
@@ -532,6 +555,9 @@ def detect_trim_window(
     pad_out: float = 0.16,
     head_keep: float = 0.16,
     tail_keep: float = 0.25,
+    tail_silence_threshold: float = TAIL_SILENCE_TRIM_THRESHOLD,
+    tail_pad: float = TAIL_PAD_AFTER_SPEECH,
+    min_clip_sec: float = MIN_CLIP_SEC,
 ) -> dict[str, Any]:
     """Compute clean [t0, t1] window, skipping isolated leading glitch bursts and silence."""
     audio_info = scan_audio_glitches(video_path)
@@ -554,12 +580,21 @@ def detect_trim_window(
         if t0 < head_keep and not (segs and segs[0][0] >= 0.16):
             t0 = 0.0
 
-    speech_end = used[-1]["end"] if used else (segs[-1][1] if segs else dur)
+    last_word_end = used[-1]["end"] if used else (segs[-1][1] if segs else dur)
+    speech_end = last_word_end
     if segs:
         speech_end = min(speech_end, segs[-1][1] + 0.05)
-    t1 = min(dur, speech_end + pad_out)
-    if dur - t1 < tail_keep:
-        t1 = dur
+    trailing_silence = max(0.0, dur - last_word_end)
+    if trailing_silence > tail_silence_threshold:
+        # Cut limp hold after the last glyph; keep a short breath, honor min clip length.
+        t1 = min(dur, last_word_end + tail_pad)
+        t1 = max(t1, min(dur, t0 + min_clip_sec))
+        trimmed_tail = True
+    else:
+        t1 = min(dur, speech_end + pad_out)
+        if dur - t1 < tail_keep:
+            t1 = dur
+        trimmed_tail = False
     if t1 <= t0:
         t1 = min(dur, t0 + 0.8)
 
@@ -569,6 +604,9 @@ def detect_trim_window(
         "skip_head_chars": skip_head_chars,
         "leading_glitch": glitch,
         "duration": dur,
+        "last_word_end": round(last_word_end, 3),
+        "trailing_silence": round(trailing_silence, 3),
+        "trimmed_tail": trimmed_tail,
     }
 
 
@@ -660,6 +698,10 @@ def align_phrases_to_asr(
         voice_end = _find_voice_end(dbs, last_c["start"], next_start)
         s_local = max(0.0, first_c["start"] - trim_t0 - 0.04)
         e_local = min(clip_dur, max(s_local + 0.25, voice_end - trim_t0 + 0.10))
+        # Timings come from ASR; on-screen glyphs always come from planned script.
+        # Projected path already ran script_caption_text inside _projected_alignment.
+        if not projected:
+            text = script_caption_text(text)
         spans.append([text, s_local, e_local])
 
     for i in range(len(spans) - 1):
@@ -673,6 +715,7 @@ def align_phrases_to_asr(
             "end": round(offset + e, 3),
             "text": text,
             "shot": shot,
+            "source": "script",
         }
         for text, s, e in spans
     ]
