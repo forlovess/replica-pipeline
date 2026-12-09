@@ -96,14 +96,22 @@ def voice_requirements(film: Path, shot: str, *, strict: bool = True, prompt: st
             raise ValueError(f"{shot}: missing {role} voice bank; accept {bootstrap} first")
         return role, bootstrap, None
     wav = film / (entry.get("wav") or "qa/voice-lock/S01-voice.wav")
+    seeded = bool(entry.get("seeded_master") or entry.get("master") or meta.get("seeded_master"))
     if not verify_bank:
+        # New bootstrap takes only attach an external seeded master/template bank.
+        if shot == bootstrap:
+            return role, bootstrap, wav if seeded and wav.is_file() else None
         return role, bootstrap, wav
     source = film / "shots" / f"{bootstrap}.mp4"
     if (not wav.is_file() or not source.is_file() or entry.get("source_shot", bootstrap) != bootstrap
             or _file_sha256(source) not in (entry.get("source_sha256"), entry.get("preserved_for_source_sha256"))
             or (entry.get("wav_sha256") or strict) and entry.get("wav_sha256") != _file_sha256(wav)):
         if shot == bootstrap:
-            return role, bootstrap, None
+            # Seeded global/template bank is usable as first-take timbre ref before S01 exists.
+            return role, bootstrap, wav if seeded and wav.is_file() else None
+        if seeded and wav.is_file() and shot != bootstrap:
+            # Later shots still require an accepted bootstrap bank with matching source hashes.
+            raise ValueError(f"{shot}: missing {role} voice bank; accept {bootstrap} first")
         raise ValueError(f"{shot}: stale {role} voice bank; re-accept {bootstrap}")
     return role, bootstrap, wav
 

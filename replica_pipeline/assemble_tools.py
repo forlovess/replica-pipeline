@@ -1267,3 +1267,184 @@ def validate_assemble_data(film: Path, *, strict: bool = False) -> list[str]:
             "(run audio glitch trim before concat)"
         )
     return errs
+
+
+EXPORT_NAME_BANNED = re.compile(
+    r"(防水|微防水|防泼水|抗污|大容量|能装|官方|联名|正版|几十块|块钱|价格|"
+    r"\d+\s*元|\d+\s*块|\d+\s*升|\d+\s*cm|厘米|儿童|小朋友)",
+    re.IGNORECASE,
+)
+_EXPORT_SAFE = re.compile(r"[^\w\u4e00-\u9fff\-]+", re.UNICODE)
+
+
+def sanitize_export_name(name: str, *, fallback: str = "film") -> str:
+    """Strip price/capacity/hype tokens and filesystem-unsafe characters from export filenames."""
+    stem = Path(str(name)).stem
+    cleaned = EXPORT_NAME_BANNED.sub("", stem)
+    cleaned = _EXPORT_SAFE.sub("-", cleaned).strip("-._ ")
+    cleaned = re.sub(r"-{2,}", "-", cleaned)
+    return cleaned or fallback
+
+
+def _has_video_stream(path: Path) -> bool:
+    out = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=index", "-of", "csv=p=0", str(path)],
+        text=True,
+    ).strip()
+    return bool(out)
+
+
+def _has_audio_stream(path: Path) -> bool:
+    out = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0",
+         "-show_entries", "stream=index", "-of", "csv=p=0", str(path)],
+        text=True,
+    ).strip()
+    return bool(out)
+
+
+def _black_ratio(path: Path, *, sample_frames: int = 8) -> float:
+    """Approximate fraction of sampled frames that are near-black."""
+    duration = max(0.01, ffprobe_duration(path))
+    hits = 0
+    checked = 0
+    for index in range(sample_frames):
+        t = min(duration - 0.01, (index + 0.5) * duration / sample_frames)
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-ss", f"{t:.3f}", "-i", str(path),
+             "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            check=False, capture_output=True,
+        ).stdout
+        if len(raw) < 3:
+            continue
+        checked += 1
+        mean = sum(raw) / len(raw)
+        if mean < 12:
+            hits += 1
+    return hits / checked if checked else 1.0
+
+
+def planned_assemble_duration(film: Path) -> float | None:
+    plan_path = film / "qa" / "REBEAT-PLAN.json"
+    if not plan_path.is_file():
+        return None
+    shots = read_strict_json(plan_path).get("shots") or []
+    total = 0.0
+    for row in shots:
+        if not isinstance(row, dict):
+            continue
+        for key in ("visual_sec", "sec", "duration"):
+            value = row.get(key)
+            if isinstance(value, (int, float)) and value > 0:
+                total += float(value)
+                break
+        else:
+            sid = row.get("id")
+            clip = film / "shots" / f"{sid}.mp4"
+            if isinstance(sid, str) and clip.is_file():
+                total += ffprobe_duration(clip)
+    return round(total, 3) if total > 0 else None
+
+
+def qc_assembled_film(film: Path, *, video: Path | None = None,
+                      duration_tolerance: float = 0.20) -> dict[str, Any]:
+    """Basic deliverable QC: exists, AV streams, duration alignment, not silent/black."""
+    film = Path(film)
+    video = Path(video) if video is not None else film / "qa" / "captioned.mp4"
+    issues: list[str] = []
+    if not video.is_file() or video.stat().st_size == 0:
+        return {"ok": False, "video": str(video), "issues": ["assembled video missing or empty"]}
+    try:
+        duration = ffprobe_duration(video)
+    except Exception as exc:
+        return {"ok": False, "video": str(video), "issues": [f"ffprobe duration failed: {exc}"]}
+    if duration <= 0.2:
+        issues.append(f"duration too short: {duration:.3f}s")
+    if not _has_video_stream(video):
+        issues.append("missing video stream")
+    if not _has_audio_stream(video):
+        issues.append("missing audio stream")
+    chk = film / "qa" / "assemble-check.json"
+    chk_data: dict[str, Any] = {}
+    if chk.is_file():
+        try:
+            loaded = read_strict_json(chk)
+            if isinstance(loaded, dict):
+                chk_data = loaded
+        except Exception:
+            chk_data = {}
+    explicit_silent = chk_data.get("explicit_silent") is True
+    # Silence/black checks are for real deliverables; skip when assembly declared an all-silent film.
+    if not explicit_silent and _has_audio_stream(video):
+        try:
+            dbs = audio_db_bins(video)
+            if dbs and max(dbs) < -50 and sum(1 for value in dbs if value < -45) / len(dbs) >= 0.98:
+                issues.append("audio track is effectively silent")
+        except Exception as exc:
+            issues.append(f"audio level probe failed: {exc}")
+    if not explicit_silent:
+        try:
+            if _black_ratio(video) >= 0.98:
+                issues.append("video appears mostly black")
+        except Exception as exc:
+            issues.append(f"black-frame probe failed: {exc}")
+    expected = planned_assemble_duration(film)
+    if expected is None and chk_data.get("total_duration") is not None:
+        try:
+            expected = float(chk_data.get("total_duration") or 0) or None
+        except Exception:
+            expected = None
+    if expected is not None and expected > 0:
+        delta = abs(duration - expected) / expected
+        if delta > duration_tolerance:
+            issues.append(
+                f"duration mismatch: assembled {duration:.3f}s vs planned {expected:.3f}s "
+                f"(tol {duration_tolerance:.0%})"
+            )
+    result = {
+        "ok": not issues,
+        "video": str(video),
+        "duration": round(duration, 3),
+        "planned_duration": expected,
+        "issues": issues,
+    }
+    (film / "qa" / "assemble-qc.json").write_text(
+        json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+    return result
+
+
+def export_assembled_film(film: Path, export_dir: Path | None = None, *,
+                          video: Path | None = None, name: str | None = None) -> Path:
+    """Copy QC-passed deliverable into the export pool with a compliance-safe filename."""
+    film = Path(film)
+    video = Path(video) if video is not None else film / "qa" / "captioned.mp4"
+    export_dir = Path(export_dir) if export_dir is not None else film.parent / "exports"
+    export_dir.mkdir(parents=True, exist_ok=True)
+    stem = sanitize_export_name(name or film.name, fallback=film.name or "film")
+    destination = export_dir / f"{stem}.mp4"
+    if destination.resolve() != video.resolve():
+        shutil.copy2(video, destination)
+    receipt = {
+        "film": str(film),
+        "source": str(video),
+        "export": str(destination),
+        "exported_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "sha256": file_sha256(destination),
+    }
+    (film / "qa" / "assemble-export.json").write_text(
+        json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
+    return destination
+
+
+def finalize_assemble_deliverable(film: Path, *, export_dir: Path | None = None,
+                                  skip_export: bool = False) -> dict[str, Any]:
+    """Run post-assemble QC and archive; raise ValueError on QC failure (maps to exit 2)."""
+    film = Path(film)
+    qc = qc_assembled_film(film)
+    if not qc.get("ok"):
+        raise ValueError("assemble QC failed: " + "; ".join(qc.get("issues") or ["unknown"]))
+    result = {"qc": qc, "export": None}
+    if not skip_export:
+        result["export"] = str(export_assembled_film(film, export_dir))
+    return result

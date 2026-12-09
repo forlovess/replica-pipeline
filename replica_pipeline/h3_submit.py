@@ -901,7 +901,18 @@ def _generation_inputs(film: Path, row: dict, *, beat_version: int = BEAT_PROMPT
         if not role:
             raise ValueError(f"{sid}: whole-shot speech i2v needs a speaking role")
         voice = None
-    if unverified_voice or sid == bootstrap or (mode == "beat" and beat_version == BEAT_SYLLABLE_NOVOICE_VERSION):
+    seeded_bootstrap = False
+    if sid == bootstrap and voice is not None:
+        meta_path = film / "qa/VOICE-LOCK.json"
+        meta = read_strict_json(meta_path) if meta_path.is_file() else {}
+        entry = (meta.get("roles") or {}).get(role) or meta
+        seeded_bootstrap = bool(
+            isinstance(entry, dict)
+            and (entry.get("seeded_master") or entry.get("master") or meta.get("seeded_master"))
+        )
+    # Bootstrap normally has no bank yet; a seeded master/template bank may stay as timbre lock.
+    if unverified_voice or (sid == bootstrap and not seeded_bootstrap) or (
+            mode == "beat" and beat_version == BEAT_SYLLABLE_NOVOICE_VERSION):
         voice = None
     if (mode == "beat" and role and voice is not None
             and compile_shot_text(row.get("spoken") or "")["spoken"]):
@@ -1766,6 +1777,15 @@ def _finish_acceptance(film: Path, shot: str, state: dict, role: str, bootstrap:
         except ImportError:
             from tts_fallback import annotate_voice_lock_tts
         annotate_voice_lock_tts(film, role, state["tts_speaker"])
+    elif role and shot == bootstrap and (state.get("audio_source") or "h3") == "h3":
+        try:
+            from .presenter_bootstrap import promote_master_voice_bank
+        except ImportError:
+            from presenter_bootstrap import promote_master_voice_bank
+        try:
+            promote_master_voice_bank(film, role=role)
+        except Exception:
+            pass
     state.pop("track_speech_failure", None)
     state.pop("review_schema_failures", None)
     state.update(state="DOWNLOADED", acceptance="PASS", file=str(film / "shots" / f"{shot}.mp4"))

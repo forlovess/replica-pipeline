@@ -213,7 +213,7 @@ STILL_ACTION_CATEGORIES = {
 }
 INFRA_CATEGORIES = {
     "tool_error", "gate_error", "infra_poll_timeout", "submit_missing_task_id", "missing_presenter",
-    "source_cut", "source_cut_drift", "no_eligible_cut", "asr_timing",
+    "source_cut", "source_cut_drift", "no_eligible_cut", "asr_timing", "assemble_qc",
 }
 VISUAL_CATEGORIES = {
     "identity", "person", "framing", "gross_framing", "size_out_of_tolerance", "worn_rule", "carry_pose",
@@ -5079,7 +5079,7 @@ def _check_expected_cuts(film: Path, expected: int | None) -> None:
 
 
 def _run_stage(film: Path, stage: str, *, source: Path | None, kit: dict | None, provider: str,
-               seed: int, assemble: bool) -> dict | None:
+               seed: int, assemble: bool, export_dir: Path | None = None) -> dict | None:
     if stage == "1_read_source":
         if not (film / "qa/source.json").is_file():
             if source is None:
@@ -5144,13 +5144,19 @@ def _run_stage(film: Path, stage: str, *, source: Path | None, kit: dict | None,
             raise StageFailure("H3 generation completed without accepting every planned shot")
         return result
     try:
-        from .assemble_tools import assemble_with_recovery
+        from .assemble_tools import assemble_with_recovery, finalize_assemble_deliverable
     except ImportError:
-        from assemble_tools import assemble_with_recovery
+        from assemble_tools import assemble_with_recovery, finalize_assemble_deliverable
     if beats.script_film(film):
         rows = read_strict_json(film / PLAN_NAME)["shots"]
-        return assemble_with_recovery(film, allow_uncaptioned=all(row["silent"] for row in rows))
-    return assemble_with_recovery(film)
+        assembled = assemble_with_recovery(film, allow_uncaptioned=all(row["silent"] for row in rows))
+    else:
+        assembled = assemble_with_recovery(film)
+    try:
+        finalized = finalize_assemble_deliverable(film, export_dir=export_dir)
+    except ValueError as exc:
+        raise StageFailure(str(exc), "assemble_qc", evidence={"assemble": assembled}) from exc
+    return {**(assembled or {}), **finalized}
 
 
 def _gate_stage(film: Path, stage: str, status: str, note: str = "") -> None:
@@ -5249,12 +5255,22 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
             seed: int = 83, assemble: bool = False,
             through_stage: int = 5, resume_after: int = 0,
             closeness: str | None = None, selected_beat: str | None = None,
-            allow_action_swap: bool = False) -> dict:
+            allow_action_swap: bool = False,
+            presenter_template: Path | None = None,
+            master_voice_bank: Path | None = None,
+            export_dir: Path | None = None) -> dict:
     if not 0 <= resume_after < through_stage <= 5 or assemble and through_stage != 5:
         raise ValueError("Invalid autorun stage range")
     film = film.resolve()
     if source is not None:
         source = source.resolve()
+    if presenter_template is not None:
+        presenter_template = Path(presenter_template).expanduser().resolve()
+    if master_voice_bank is not None:
+        master_voice_bank = Path(master_voice_bank).expanduser().resolve()
+    if export_dir is not None:
+        export_dir = Path(export_dir).expanduser().resolve()
+    (film / "qa").mkdir(parents=True, exist_ok=True)
     with run_lock(film / "qa/.autorun.lock"):
         exists = pipeline.film_pipeline(film).is_file()
         state = pipeline.load(film) if exists else pipeline.blank_state(film.name)
@@ -5298,6 +5314,16 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                          and resume_after < 1)
         try:
             kit_for_check = load_product_kit(product_kit) if product_kit is not None else None
+            try:
+                from .presenter_bootstrap import bootstrap_film_presenter
+            except ImportError:
+                from presenter_bootstrap import bootstrap_film_presenter
+            boot = bootstrap_film_presenter(
+                film, product_kit=product_kit, kit=kit_for_check,
+                presenter_template=presenter_template, master_voice_bank=master_voice_bank)
+            if boot.get("created"):
+                report["presenter_bootstrap"] = boot
+                write_json(path, report)
             preflight_check(film, product_kit=product_kit, kit=kit_for_check, script=entering_read and _script_replication(
                 film, product_kit))
         except StageFailure as exc:
@@ -5344,7 +5370,7 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                     lookup_used = set()
                     while True:
                         detail = _run_stage(film, stage, source=source, kit=kit, provider=provider, seed=active_seed,
-                                            assemble=assemble)
+                                            assemble=assemble, export_dir=export_dir)
                         if stage != "5_h3" or not detail or not detail.get("pending"):
                             break
                         shot, reason = detail["shot"], detail["reason"]
@@ -5399,6 +5425,12 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                         record["shot_attempts"] = detail["total_attempts"]
                     if stage == "5_h3":
                         record["shot_attempts"] = generation_attempt_counts(film, active_seed)
+                    if stage == "6_assemble" and isinstance(detail, dict):
+                        if detail.get("export"):
+                            record["export"] = detail["export"]
+                            report["export"] = detail["export"]
+                        if detail.get("qc"):
+                            record["qc"] = detail["qc"]
                     write_json(path, report)
             except ERRORS as exc:
                 categories = exc.categories if isinstance(exc, StageFailure) else [

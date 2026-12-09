@@ -1209,6 +1209,34 @@ def cmd_calibration_pack(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_night_batch(args: argparse.Namespace) -> int:
+    try:
+        from .night_batch import batch_autorun
+    except ImportError:
+        from night_batch import batch_autorun
+    films = [Path(p) for p in args.films]
+    if args.parent:
+        films.extend(Path(p) for p in args.parent)
+    result = batch_autorun(
+        films,
+        product_kit=Path(args.product_kit) if args.product_kit else None,
+        provider=args.provider,
+        seed=args.seed,
+        assemble=args.assemble,
+        through_stage=args.through_stage,
+        closeness=args.closeness,
+        allow_action_swap=args.allow_action_swap,
+        presenter_template=Path(args.presenter_template) if args.presenter_template else None,
+        master_voice_bank=Path(args.master_voice_bank) if args.master_voice_bank else None,
+        export_dir=Path(args.export_dir) if args.export_dir else None,
+        report_dir=Path(args.report_dir) if args.report_dir else None,
+    )
+    print(json.dumps({"passed": result["passed"], "failed": result["failed"],
+                      "total": result["total"], "elapsed_sec": result["elapsed_sec"]},
+                     ensure_ascii=False))
+    return 0 if result["failed"] == 0 else 2
+
+
 def cmd_automation(args: argparse.Namespace) -> int:
     try:
         from . import automation
@@ -1240,10 +1268,15 @@ def cmd_automation(args: argparse.Namespace) -> int:
         film = Path(args.film).resolve()
         kit = Path(args.product_kit) if getattr(args, "product_kit", None) else None
         if args.cmd == "autorun":
-            result = automation.autorun(film, source=Path(args.source) if args.source else None, product_kit=kit,
-                                        provider=args.provider, seed=args.seed, assemble=args.assemble,
-                                        closeness=args.closeness, through_stage=args.through_stage,
-                                        allow_action_swap=getattr(args, "allow_action_swap", False))
+            result = automation.autorun(
+                film, source=Path(args.source) if args.source else None, product_kit=kit,
+                provider=args.provider, seed=args.seed, assemble=args.assemble,
+                closeness=args.closeness, through_stage=args.through_stage,
+                allow_action_swap=getattr(args, "allow_action_swap", False),
+                presenter_template=Path(args.presenter_template) if getattr(args, "presenter_template", None) else None,
+                master_voice_bank=Path(args.master_voice_bank) if getattr(args, "master_voice_bank", None) else None,
+                export_dir=Path(args.export_dir) if getattr(args, "export_dir", None) else None,
+            )
             ok = result["verdict"] in {"PASS", "RUNNING"}
         else:
             with automation.run_lock(film / "qa/.autorun.lock"):
@@ -1693,8 +1726,32 @@ def main() -> int:
             p.add_argument("--through-stage", type=int, choices=range(1, 6), default=5)
             p.add_argument("--allow-action-swap", action="store_true",
                            help="Allow replacing an action that cannot be shown with a visible outcome")
+            p.add_argument("--presenter-template",
+                           help="External presenter template dir/film used to seed qa/ PERSON-LOCK assets")
+            p.add_argument("--master-voice-bank",
+                           help="Global/template master voice bank directory for S01 timbre lock")
+            p.add_argument("--export-dir",
+                           help="Archive assembled captioned.mp4 here after QC (default: <parent>/exports)")
         if name == "make-stills":
             p.add_argument("--attempts", type=int)
+
+    for name in ("night-batch", "batch-autorun"):
+        p = sub.add_parser(name, help="Serial overnight autorun queue across multiple films")
+        p.add_argument("films", nargs="*", help="Film directories (and/or use --parent)")
+        p.add_argument("--parent", action="append", default=[],
+                       help="Parent directory; each runnable child film is queued")
+        p.add_argument("--product-kit")
+        p.add_argument("--provider", choices=("auto", "codex", "openai"), default="auto")
+        p.add_argument("--seed", type=int, default=83)
+        p.add_argument("--assemble", action=argparse.BooleanOptionalAction, default=True)
+        p.add_argument("--through-stage", type=int, choices=range(1, 6), default=5)
+        p.add_argument("--closeness", choices=("other", "own"))
+        p.add_argument("--allow-action-swap", action="store_true")
+        p.add_argument("--presenter-template")
+        p.add_argument("--master-voice-bank")
+        p.add_argument("--export-dir")
+        p.add_argument("--report-dir", help="Where to write BATCH_REPORT.json/md (default: first film parent)")
+        p.set_defaults(func=cmd_night_batch)
 
     p = sub.add_parser("extract-bgm")
     p.add_argument("film")

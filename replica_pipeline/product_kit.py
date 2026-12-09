@@ -59,6 +59,9 @@ def load_product_kit(path: Path) -> dict:
                        for v in [*presenter.get("traits", {}).values(), presenter.get("place", "default")])):
             raise ValueError("Product kit presenter requires textual traits and place")
         result["presenter"] = presenter
+    for key in ("presenter_template", "master_voice_bank"):
+        if spec.get(key):
+            result[key] = str(Path(spec[key]).expanduser().resolve())
     if spec.get("product_page"):
         page = (root / spec["product_page"]).resolve()
         result["product_page"] = {"path": str(page), "sha256": file_sha256(page)}
