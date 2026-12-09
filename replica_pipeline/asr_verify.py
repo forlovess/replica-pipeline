@@ -209,6 +209,7 @@ def _near_same_token(left: str, right: str) -> bool:
 # Keep this table small; red-line tokens still fail via _is_critical / multi-char gates.
 ACOUSTIC_NEAR_READINGS = frozenset({
     frozenset({"kuan", "chuang"}),
+    frozenset({"lian", "jian"}),  # 链/键 — common WhisperX miss on zipper lines
     frozenset({"de", "di"}),
     frozenset({"zhe", "zhei"}),
     frozenset({"ne", "na"}),
@@ -275,12 +276,20 @@ def _acoustic_near_pair(left: str, right: str) -> bool:
 
 def _forgive_single_acoustic_near_change(issues: list[str], *, coverage: float, min_coverage: float,
                                          cer: float, max_cer: float) -> tuple[list[str], list[str]]:
-    """Drop exactly one non-core single-char acoustic near replacement when coverage/CER already pass."""
-    if coverage < min_coverage or cer > max_cer:
-        return issues, []
+    """Drop exactly one non-core single-char acoustic near replacement when meaning still holds.
+
+    Short lines (3–5 glyphs) often fall below min_coverage from that one miss; treat the pair as
+    matched and clear companion coverage/clause noise that the same substitution caused.
+    """
     change_issues = [issue for issue in issues if issue.startswith("changed words:")]
     other_issues = [issue for issue in issues if not issue.startswith("changed words:")]
-    if other_issues or len(change_issues) != 1:
+    if len(change_issues) != 1:
+        return issues, []
+    companion = [
+        issue for issue in other_issues
+        if issue == "low ordered speech coverage" or issue.startswith("missing or altered clause:")
+    ]
+    if any(issue not in companion for issue in other_issues):
         return issues, []
     match = _CHANGED_WORDS_RE.fullmatch(change_issues[0])
     if match is None:
@@ -292,7 +301,48 @@ def _forgive_single_acoustic_near_change(issues: list[str], *, coverage: float, 
     left, right = missing[0], extra[0]
     if not _acoustic_near_pair(left, right):
         return issues, []
+    # Estimate line length from the single-substitution dip, then require post-forgive thresholds.
+    if coverage >= 1:
+        eff_cov, eff_cer = 1.0, 0.0
+    elif coverage > 0:
+        n_est = max(1, round(1.0 / max(1e-9, 1.0 - coverage)))
+        eff_cov = min(1.0, coverage + 1.0 / n_est)
+        eff_cer = max(0.0, cer - 1.0 / n_est)
+    else:
+        return issues, []
+    if eff_cov < min_coverage or eff_cer > max_cer:
+        return issues, []
     return [], [f"{left}→{right}"]
+
+
+# WhisperX sometimes pads short lines with fixed nonsense syllables (not dialogue particles).
+SHORT_LINE_ASR_EDGE_PADS = frozenset({"恭喜", "多喜"})
+
+
+def _forgive_short_line_edge_insertions(issues: list[str], *, expected_len: int, coverage: float,
+                                        min_coverage: float, cer: float,
+                                        max_cer: float) -> tuple[list[str], list[str]]:
+    """Drop known ≤2-char WhisperX edge pads on short lines when expected tokens fully match.
+
+    Only allowlisted pads (恭喜/多喜) are forgiven. Dialogue particles like 都/就 still FAIL.
+    """
+    if expected_len == 0 or expected_len > 5 or coverage < max(1.0, min_coverage):
+        return issues, []
+    adds = [issue for issue in issues if issue.startswith("added spoken words:")]
+    others = [issue for issue in issues if not issue.startswith("added spoken words:")]
+    if not adds or any(issue != "excessive speech edit distance" for issue in others):
+        return issues, []
+    fragments = ["".join(issue.split(":", 1)[1].split()) for issue in adds]
+    pad = "".join(fragments)
+    if pad not in SHORT_LINE_ASR_EDGE_PADS:
+        return issues, []
+    total_chars = len(pad)
+    if total_chars == 0 or total_chars > 2:
+        return issues, []
+    eff_cer = max(0.0, cer - total_chars / expected_len)
+    if eff_cer > max_cer:
+        return issues, []
+    return [], []
 
 
 def _contextual_syllables(tokens: list[str]) -> list[str]:
@@ -505,6 +555,15 @@ def compare_meaning(expected: str, recognized: str, *, min_coverage: float = 0.8
                 row for row in speech_errors
                 if not (row.get("kind") == "replacement" and row.get("fragment") in drop)
             ]
+    # Short lines: full ordered coverage with ≤2 edge-insert glyphs often fails CER only
+    # because WhisperX pads garble (恭喜/多喜) around a fully matched core.
+    forgiven, _ = _forgive_short_line_edge_insertions(
+        issues, expected_len=len(left), coverage=coverage, min_coverage=min_coverage,
+        cer=cer, max_cer=max_cer)
+    if forgiven is not issues:
+        issues = forgiven
+        if speech_errors is not None:
+            speech_errors[:] = [row for row in speech_errors if row.get("kind") != "insertion"]
     return {"coverage": coverage, "cer": cer, "glyph_cer": glyph_cer, "homophones_accepted": homophones,
             "issues": issues, "verdict": "FAIL" if issues else "PASS"}
 

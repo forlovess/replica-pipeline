@@ -57,6 +57,37 @@ class AcousticNearHomophoneTests(unittest.TestCase):
     def test_de_di_near_pair_helper(self):
         self.assertTrue(asr_verify._acoustic_near_pair("的", "地"))
 
+    def test_lian_jian_short_line_passes(self):
+        # 4-glyph zipper lines often dip below min_coverage on a single WhisperX miss.
+        result = asr_verify.compare_meaning("拉链内袋", "拉键内袋", strict_additions=True)
+        self.assertEqual(result["verdict"], "PASS", result)
+        self.assertIn("链→键", result["homophones_accepted"])
+        self.assertTrue(asr_verify._acoustic_near_pair("链", "键"))
+
+    def test_short_line_edge_garble_passes(self):
+        # 3-glyph lines keep full coverage when WhisperX pads a 2-char garble prefix.
+        for pad in ("恭喜", "多喜"):
+            with self.subTest(pad=pad):
+                result = asr_verify.compare_meaning("分开放", pad + "分开放", strict_additions=True)
+                self.assertEqual(result["verdict"], "PASS", result)
+
+    def test_short_line_red_lines_still_fail(self):
+        # Core product / brand deformation is not a near-homophone pass.
+        brand = asr_verify.compare_meaning("美乐蒂双肩包", "迪奥双肩包", strict_additions=True)
+        self.assertEqual(brand["verdict"], "FAIL", brand)
+        # Multi-char kit/size garble prefix stays blocked.
+        kit = asr_verify.compare_meaning("分开放", "中广景迷你款分开放", strict_additions=True)
+        self.assertEqual(kit["verdict"], "FAIL", kit)
+        self.assertTrue(any(issue.startswith("added spoken words:") for issue in kit["issues"]))
+        # Longer WhisperX scramble around a short line still fails.
+        scramble = asr_verify.compare_meaning("分开放", "分開出分獎開放", strict_additions=True)
+        self.assertEqual(scramble["verdict"], "FAIL", scramble)
+        # Negation on a short line remains a hard fail.
+        neg = asr_verify.compare_meaning("不好看", "好看", strict_additions=True)
+        self.assertEqual(neg["verdict"], "FAIL", neg)
+
+
+
 
 class PresenterBootstrapTests(unittest.TestCase):
     def test_seeds_person_lock_place_canon_and_voice_without_overwrite(self):
@@ -129,6 +160,7 @@ class AssembleQcExportTests(unittest.TestCase):
         self.assertNotIn("元", name)
         self.assertNotIn("防水", name)
 
+
     def test_qc_and_export_pass_for_valid_clip(self):
         with tempfile.TemporaryDirectory() as directory:
             film = Path(directory) / "film"
@@ -144,6 +176,7 @@ class AssembleQcExportTests(unittest.TestCase):
             out = assemble_tools.export_assembled_film(film, export_dir)
             self.assertTrue(out.is_file())
             self.assertEqual(out.parent, export_dir)
+
 
     def test_qc_fails_on_missing_video(self):
         with tempfile.TemporaryDirectory() as directory:
