@@ -3134,6 +3134,32 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                             archived = archive_current_shot(film, sid, note="failed H3 attempt", issues=[error])
                             if archived and not any(item["candidate_id"] == archived["candidate_id"] for item in items):
                                 items.append(archived)
+                        # If prior visual-pass takes already exhausted the mild ASR budget,
+                        # cut to Doubao TTS before spending another H3 generation.
+                        prior_task = next(
+                            (
+                                read_strict_json(film / item["task"])
+                                for item in reversed(items)
+                                if item.get("task") and (film / item["task"]).is_file()
+                                and set(item.get("failure_categories") or []) <= {"asr_meaning", "audio"}
+                                and item.get("visual_status") == "PASS"
+                            ),
+                            {},
+                        )
+                        if prior_task and should_trigger_tts_fallback(
+                                film, sid, prior_task, categories=prior_task.get("failure_categories")):
+                            try:
+                                tts_result = apply_tts_fallback(film, sid, provider=provider)
+                            except (DoubaoTTSError, OSError, ValueError, KeyError, TypeError, RuntimeError,
+                                    subprocess.SubprocessError) as tts_exc:
+                                log(sid, "TTS_FALLBACK", f"pre-submit TTS failed: {tts_exc}")
+                            else:
+                                if tts_result.get("ok"):
+                                    log(sid, "TTS_FALLBACK",
+                                        f"speaker={tts_result.get('tts_speaker')} "
+                                        f"cache={tts_result.get('tts_cache_key')}")
+                                    _clear_shot_failure(path, report, sid)
+                                    break
                         try:
                             submission = _submission_inputs(film, row, items, provider, base_seed=base_seed)
                         except SpeechRetryStopped as stop:

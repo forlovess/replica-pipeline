@@ -41,6 +41,9 @@ except ImportError:
     from voice_lock import ensure_voice_lock, voice_meta_path, voice_requirements
     from vlm_review import write_json
 
+# After this many archived visual-pass mild ASR failures, the generate loop cuts
+# over to Doubao TTS before spending another H3 take. 2 ≈ one optimized-prompt
+# retry after the first mild fail, then TTS (within the approved 1–2 budget).
 MILD_SPEECH_RETRIES = 2
 
 

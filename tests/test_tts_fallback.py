@@ -173,6 +173,10 @@ class SpeechTriggerTests(unittest.TestCase):
             self.assertFalse(tts_fallback.should_trigger_tts_fallback(film, "S01", task))
             _write_json(film / "qa/CANDIDATES.json", {"shots": {"S01": {"items": [
                 {"failure_categories": ["asr_meaning"], "visual_status": "PASS", "issues": ["x"]},
+            ]}}})
+            self.assertFalse(tts_fallback.should_trigger_tts_fallback(film, "S01", task))
+            _write_json(film / "qa/CANDIDATES.json", {"shots": {"S01": {"items": [
+                {"failure_categories": ["asr_meaning"], "visual_status": "PASS", "issues": ["x"]},
                 {"failure_categories": ["asr_meaning"], "visual_status": "PASS", "issues": ["y"]},
             ]}}})
             self.assertTrue(tts_fallback.should_trigger_tts_fallback(film, "S01", task))
