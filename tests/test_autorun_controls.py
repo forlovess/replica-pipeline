@@ -42,6 +42,36 @@ class AutorunControlTests(unittest.TestCase):
             self.assertEqual(report["stop_reason"], "missing presenter traits and place")
             self.assertFalse((film / "qa/PRESENTER-PLACE.json").exists())
 
+    def test_person_lock_missing_presenter_place_fails_preflight_with_exit_code_2(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            write_json(film / "qa/source.json", {"path": "source.mp4", "duration": 8, "beat_sheet_required": True})
+            write_json(film / "qa/PERSON-LOCK.json", {
+                "traits": {"gender": "女", "apparent_age": "青年", "hair": "黑短发", "outfit": "素色上衣"},
+                "place": "浅灰工作室",
+                "presenter_place_md": "qa/presenter-place.md",
+                "canon_still": "first-frames/h3/S01-first.jpg",
+            })
+            with patch.object(automation.shutil, "which", return_value="/usr/bin/ffmpeg"):
+                with self.assertRaises(automation.StageFailure) as caught:
+                    automation.preflight_check(film, script=True)
+            self.assertEqual(caught.exception.categories, ["missing_presenter"])
+            self.assertEqual(caught.exception.evidence["stage"], "preflight")
+            self.assertIn("presenter-place.md", caught.exception.evidence["stop_reason"])
+
+            args = argparse.Namespace(
+                cmd="autorun", film=str(film), source=None, product_kit=None, provider="codex",
+                seed=83, assemble=False, closeness="other", through_stage=1, allow_action_swap=False,
+            )
+            with patch.object(automation.shutil, "which", return_value="/usr/bin/ffmpeg"), \
+                    patch("builtins.print"):
+                code = pipeline.cmd_automation(args)
+            report = automation.read_strict_json(film / automation.REPORT_NAME)
+            self.assertEqual(code, 2)
+            self.assertEqual(report["verdict"], "FAIL")
+            self.assertEqual(report["stage"], "preflight")
+            self.assertIn("presenter-place.md", report["stop_reason"])
+
     def test_seed_and_frame_changes_do_not_reset_attempt_or_rollback_quota(self):
         with TemporaryDirectory() as directory:
             film = Path(directory)
@@ -79,6 +109,110 @@ class AutorunControlTests(unittest.TestCase):
             self.assertEqual(stopped["action"], "stop")
             self.assertGreaterEqual(h3_submit.video_attempts_used(film, "S01", items),
                                     h3_submit.video_attempt_cap(film, "S01"))
+
+    def test_speech_ladder_prompt_versions_still_honor_shot_video_hard_cap(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            # Two speech-ladder prompt versions × 4 would be 8 without a shot-level hard cap.
+            items = []
+            for version, digest in ((8, "a" * 64), (9, "b" * 64)):
+                for attempt in range(h3_submit.MAX_ATTEMPTS):
+                    items.append({
+                        "task_id": f"v{version}-a{attempt}", "seed": 83 + attempt * 1000,
+                        "prompt_sha256": digest, "h3_size": {"width": 480, "height": 864},
+                        "issues": ["ASR meaning failed: excessive speech edit distance"],
+                        "failure_categories": ["asr_meaning"],
+                        "generation": {"base_seed": 83, "attempt": attempt},
+                    })
+            write_json(film / automation.REPORT_NAME, {"shots": {"S01": {
+                **automation.blank_shot_state(), "stage": "h3_video",
+                "video_attempts": len(items[:h3_submit.MAX_ATTEMPTS]),
+            }}})
+            capped = items[:h3_submit.MAX_ATTEMPTS]
+            self.assertEqual(h3_submit.video_attempts_used(film, "S01", capped), h3_submit.MAX_ATTEMPTS)
+            self.assertEqual(h3_submit.video_attempt_cap(film, "S01"), h3_submit.MAX_ATTEMPTS)
+            self.assertGreaterEqual(h3_submit.video_attempts_used(film, "S01", capped),
+                                    h3_submit.video_attempt_cap(film, "S01"))
+            # Even if more version-hopping candidates appear, used count must not unlock beyond hard cap
+            # until the single vo_words rollback raises the ceiling to VIDEO_HARD_CAP.
+            self.assertEqual(h3_submit.video_attempts_used(film, "S01", items), len(items))
+            self.assertGreater(h3_submit.video_attempts_used(film, "S01", items), h3_submit.VIDEO_HARD_CAP)
+            report = automation.read_strict_json(film / automation.REPORT_NAME)
+            decision = automation.route_shot_failure(
+                report["shots"]["S01"], "speech_asr", closeness="other", categories=["asr_meaning"])
+            self.assertEqual(decision["rollback"], "vo_words")
+            automation.note_shot_rollback(report, "S01", "vo_words", video=True)
+            report["shots"]["S01"]["video_attempts"] = h3_submit.MAX_ATTEMPTS
+            write_json(film / automation.REPORT_NAME, report)
+            self.assertEqual(report["shots"]["S01"]["used_rollbacks"], ["vo_words"])
+            self.assertEqual(h3_submit.video_attempt_cap(film, "S01"), h3_submit.VIDEO_HARD_CAP)
+            report["shots"]["S01"]["video_attempts"] = h3_submit.VIDEO_HARD_CAP
+            write_json(film / automation.REPORT_NAME, report)
+            stopped = automation.route_shot_failure(
+                report["shots"]["S01"], "speech_asr", closeness="other", categories=["asr_meaning"])
+            self.assertEqual(stopped["action"], "stop")
+            self.assertIn(stopped["reason"], {
+                "speech rollback already used", "video hard cap reached",
+            })
+
+    def test_other_asr_exhaustion_triggers_one_vo_words_rollback(self):
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            state = pipeline.blank_state(film.name)
+            state["closeness"] = "other"
+            for stage in pipeline.STAGE_ORDER[:4]:
+                state["stages"][stage]["status"] = "pass"
+            state["stages"]["5_h3"]["status"] = "fail"
+            pipeline.save(film, state)
+            spoken = "看这款粉格双肩包，日常出门用，打开有分区。"
+            write_json(film / automation.PLAN_NAME, {"shots": [
+                {"id": "S01", "sec": 4, "spoken": spoken, "silent": False, "job": "Show the bag."},
+            ]})
+            write_json(film / automation.REPORT_NAME, {"shots": {"S01": {
+                **automation.blank_shot_state(), "stage": "h3_video",
+                "video_attempts": h3_submit.MAX_ATTEMPTS,
+            }}})
+            write_json(film / h3_submit.FAILURES_NAME, {"shots": {"S01": [
+                {"issues": [f"S01: ASR meaning failed: {h3_submit.ADDED_SPEECH_CUE}: 案 實 上 勝"],
+                 "failure_categories": ["asr_meaning"], "task_id": f"t{index}"}
+                for index in range(h3_submit.MAX_ATTEMPTS)
+            ]}})
+            # Passing VO draft so partial vo_words repair can protect other rows.
+            write_json(film / "qa/vo-density.json", {
+                "provider": "codex:test",
+                "raw": {"path": "qa/vlm-raw/vo-pass.json", "sha256": "a" * 64},
+            })
+            (film / "qa/vlm-raw").mkdir(parents=True)
+            write_json(film / "qa/vlm-raw/vo-pass.json", {"response": {"shots": [
+                {"id": "S01", "spoken": spoken, "hook": "", "hook_reason": "", "role": "HOST",
+                 "clause_mapping": [{"source_clause": spoken, "remake_clause": spoken,
+                                     "status": "kept", "reason": ""}]},
+            ], "facts_exhausted": False, "density_reason": ""}})
+
+            report = automation.read_strict_json(film / automation.REPORT_NAME)
+            decision = automation.route_shot_failure(
+                report["shots"]["S01"], "speech_asr", closeness="other", categories=["asr_meaning"])
+            self.assertEqual(decision["action"], "rollback")
+            self.assertEqual(decision["rollback"], "vo_words")
+            seed = automation._prepare_vo_words_rollback(film, state, 83, "S01")
+            self.assertNotEqual(seed, 83)
+            self.assertIn("vo_pronunciation_repair", state)
+            self.assertEqual(state["vo_pronunciation_repair"]["feedback"][0]["id"], "S01")
+            automation.note_shot_rollback(report, "S01", "vo_words", video=True)
+            write_json(film / automation.REPORT_NAME, report)
+            self.assertEqual(report["shots"]["S01"]["used_rollbacks"], ["vo_words"])
+            self.assertTrue(report["shots"]["S01"]["video_rollback_used"])
+            self.assertEqual(h3_submit.video_attempt_cap(film, "S01"), h3_submit.VIDEO_HARD_CAP)
+
+            again = automation.route_shot_failure(
+                report["shots"]["S01"], "speech_asr", closeness="other", categories=["asr_meaning"])
+            self.assertEqual(again["action"], "stop")
+            self.assertEqual(again["reason"], "speech rollback already used")
+            own = automation.route_shot_failure(
+                {**report["shots"]["S01"], "used_rollbacks": [], "video_rollback_used": False},
+                "speech_asr", closeness="own", categories=["asr_meaning"])
+            self.assertEqual(own["action"], "stop")
+            self.assertIsNone(own["rollback"])
 
     def test_failure_routes_do_not_cross_speech_and_picture_or_swap_actions_by_default(self):
         speech = automation.route_shot_failure(

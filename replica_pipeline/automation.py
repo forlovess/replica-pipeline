@@ -506,6 +506,18 @@ def _script_replication(film: Path, product_kit: Path | None) -> bool:
         return False
 
 
+def _person_lock_missing_refs(film: Path, person: dict) -> list[str]:
+    """External path fields PERSON-LOCK.json names must exist and be non-empty before autorun."""
+    missing = []
+    explicit = person.get("presenter_place_md")
+    refs = [explicit.strip()] if isinstance(explicit, str) and explicit.strip() else []
+    for rel in refs:
+        target = film / rel
+        if not target.is_file() or target.stat().st_size == 0:
+            missing.append(rel)
+    return missing
+
+
 def preflight_check(film: Path, *, product_kit: Path | None = None, kit: dict | None = None,
                     script: bool | None = None) -> None:
     """Fail before stage 1 when tools or, for a script film, the presenter lock are missing."""
@@ -514,17 +526,28 @@ def preflight_check(film: Path, *, product_kit: Path | None = None, kit: dict | 
         detail = "missing " + ", ".join(missing)
         raise StageFailure(f"Required tool unavailable: {', '.join(missing)}", "tool_error",
                            evidence={"stage": "preflight", "stop_reason": detail})
-    if script is None:
-        script = _script_replication(film, product_kit)
-    if not script:
-        return
     person_path = film / "qa/PERSON-LOCK.json"
     person = None
     if person_path.is_file():
         try:
             person = read_strict_json(person_path)
         except ERRORS:
-            person = None
+            raise StageFailure(
+                "qa/PERSON-LOCK.json is unreadable",
+                "missing_presenter",
+                evidence={"stage": "preflight", "stop_reason": "unreadable PERSON-LOCK.json"},
+            ) from None
+        if isinstance(person, dict) and (refs := _person_lock_missing_refs(film, person)):
+            detail = "missing " + ", ".join(refs)
+            raise StageFailure(
+                f"PERSON-LOCK.json: {detail}",
+                "missing_presenter",
+                evidence={"stage": "preflight", "stop_reason": detail},
+            )
+    if script is None:
+        script = _script_replication(film, product_kit)
+    if not script:
+        return
     if _presenter_ready(person):
         return
     presenter = (kit or {}).get("presenter") if isinstance(kit, dict) else None
@@ -1001,6 +1024,49 @@ def _repeated_added_word(film: Path, row: dict, attempts: list[dict], seed: int 
     return None
 
 
+def _asr_meaning_avoid_fragments(spoken: str, attempts: list[dict]) -> list[str]:
+    """Collect avoidable ASR fragments from meaning failures for a vo_words rewrite."""
+    expected = speech_chars(spoken)
+    fragments: list[str] = []
+    for attempt in attempts:
+        if "asr_meaning" not in (attempt.get("failure_categories") or []):
+            continue
+        for issue in attempt.get("issues") or []:
+            text = str(issue)
+            for original in re.findall(r"changed words:\s*([^→;\n]+?)\s*→", text):
+                frag = re.sub(r"\s+", "", original)
+                if frag and frag in expected:
+                    fragments.append(frag)
+            if h3_submit.ADDED_SPEECH_CUE in text:
+                added = text.split(h3_submit.ADDED_SPEECH_CUE, 1)[-1]
+                added = added.split(";", 1)[0]
+                for char in speech_chars(added):
+                    if char not in expected:
+                        fragments.append(char)
+    return list(dict.fromkeys(fragments))
+
+
+def _asr_meaning_vo_feedback(film: Path, shot_id: str) -> dict | None:
+    """One-shot vo_words feedback when speech-ladder ASR meaning fails without pronunciation cues."""
+    path = film / h3_submit.FAILURES_NAME
+    plan_path = film / PLAN_NAME
+    if not path.is_file() or not plan_path.is_file():
+        return None
+    row = next((item for item in read_strict_json(plan_path)["shots"] if item.get("id") == shot_id), None)
+    spoken = row.get("spoken") if isinstance(row, dict) else None
+    if not isinstance(spoken, str) or not speech_chars(spoken):
+        return None
+    attempts = read_strict_json(path).get("shots", {}).get(shot_id, [])
+    asr_attempts = [item for item in attempts if "asr_meaning" in (item.get("failure_categories") or [])]
+    if not asr_attempts:
+        return None
+    return {
+        "id": shot_id,
+        "prior_line": spoken,
+        "repeated_misread": _asr_meaning_avoid_fragments(spoken, asr_attempts),
+    }
+
+
 def _pronunciation_feedback(film: Path, seed: int | None = None) -> list[dict]:
     path = film / h3_submit.FAILURES_NAME
     if not path.is_file():
@@ -1367,6 +1433,59 @@ def _spent_whole_shot_pronunciation(film: Path, item: dict, recorded: dict) -> b
         recorded = read_strict_json(snapshot).get("vo_pronunciation_repair", {}) if snapshot.is_file() else {}
         density_path = snapshot.with_name("vo-density.json")
     return False
+
+
+def _prepare_vo_words_rollback(film: Path, state: dict, seed: int, shot_id: str) -> int:
+    """other-closeness only: rewrite one shot's words after speech-ladder ASR exhaustion."""
+    recorded = state.get("vo_pronunciation_repair", {})
+    current_seed = recorded.get("seed", seed) if seed == recorded.get("base_seed") else seed
+    if (state.get("closeness") != "other" or state["stages"]["5_h3"]["status"] != "fail"
+            or not isinstance(shot_id, str) or not SHOT_RE.fullmatch(shot_id)):
+        return current_seed
+    failure_path = film / h3_submit.FAILURES_NAME
+    if failure_path.is_file() and read_strict_json(failure_path).get("speech_i2v_shot"):
+        return current_seed
+    feedback = [item for item in _pronunciation_feedback(film, current_seed) if item["id"] == shot_id]
+    if not feedback:
+        item = _asr_meaning_vo_feedback(film, shot_id)
+        if item is None:
+            return current_seed
+        feedback = [item]
+    prior_plan = read_strict_json(film / PLAN_NAME)
+    shot_ids = [row["id"] for row in prior_plan["shots"]]
+    prior_response = _passing_vo_for_repair(film, shot_ids)
+    archive = film / "qa/vo-repair-history" / uuid4().hex
+    archive.mkdir(parents=True)
+    for rel in ("qa/PIPELINE.json", "qa/AUTORUN.json", PLAN_NAME, "qa/VO-REMAKE.md", "qa/vo-density.json",
+                "qa/SCRIPT-LOCK.json", "qa/SHOT-FAILURES.json", "qa/CANDIDATES.json"):
+        original = film / rel
+        if original.is_file():
+            shutil.copyfile(original, archive / original.name)
+    repair_seed = current_seed + 9973
+    history = _vo_repair_history(film, recorded)
+    to_revise = {shot_id}
+    for item in feedback:
+        prior = history.get(item["id"], {})
+        fragments = [*prior.get("avoid_fragments", []), *item.get("repeated_misread", [])]
+        history[item["id"]] = {"count": prior.get("count", 0) + 1, "feedback": item,
+                               "avoid_fragments": list(dict.fromkeys(fragments))}
+    extra = {"partial": True}
+    if prior_response is not None:
+        prior_vo = prior_response["shots"]
+        extra["protected_vo"] = [row for row in prior_vo if row["id"] not in to_revise]
+        extra["visual_jobs"] = [
+            {key: row[key] for key in ("id", "job", "adaptation_reason")}
+            for row in visible_outcome_prior_rows(film, prior_plan["shots"], state=state)
+        ]
+    state["vo_pronunciation_repair"] = {
+        "feedback": feedback, "archive": str(archive.relative_to(film)),
+        "base_seed": seed, "seed": repair_seed,
+        "repaired_shot_ids": sorted(set(recorded.get("repaired_shot_ids", [])) | to_revise),
+        "repair_history": history, **extra,
+    }
+    pipeline._reset_stages(state, pipeline.STAGE_ORDER[1:], "vo_words speech rollback")
+    pipeline.refresh_locks(state)
+    return repair_seed
 
 
 def _prepare_vo_repair(film: Path, state: dict, seed: int, *, subclip_shot: str | None = None,
@@ -5359,6 +5478,26 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                             write_json(path, report)
                             resume_stage("5_h3")
                             continue
+                        if decision["rollback"] == "vo_words" and shot_id and value == "other":
+                            previous_words = state.get("vo_pronunciation_repair")
+                            with h3_submit._submission_lock(film):
+                                active_seed = _prepare_vo_words_rollback(film, state, seed, shot_id)
+                            if state.get("vo_pronunciation_repair") != previous_words:
+                                note_shot_rollback(report, shot_id, "vo_words", video=True)
+                                write_json(path, report)
+                                repair_prepared = True
+                                start_at = 1
+                                pipeline.save(film, state)
+                                resume_after = min(resume_after, start_at)
+                                previous_stages = report["stages"].copy()
+                                for downstream in selected[start_at:]:
+                                    report["stages"][downstream] = {
+                                        "status": "pending",
+                                        "attempts": previous_stages[downstream]["attempts"],
+                                    }
+                                report["verdict"] = "RUNNING"
+                                write_json(path, report)
+                                continue
                         outcome = finish_shot(decision["reason"] or str(exc))
                         if outcome == "resume":
                             resume_stage("5_h3")
@@ -5417,13 +5556,30 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                             with h3_submit._submission_lock(film):
                                 silenced = _prepare_silent_speech_repair(film, state, active_seed)
                         # New exhaustion can concern a different shot, including after a silent or placement repair.
+                        words_rolled = False
                         if value == "other" and not silenced and repair_allowed and (exhaustion or not repair_prepared):
-                            active_seed = _prepare_vo_repair(film, state, seed)
-                            if state.get("vo_pronunciation_repair") != previous_repair and exhaustion and exhaustion.get("shot"):
-                                note_shot_rollback(report, exhaustion["shot"], "vo_words", video=True)
+                            shot_id = (exhaustion or {}).get("shot") or _shot_id_from_failure(exc, exhaustion)
+                            category = classify_shot_failure(categories, exhaustion)
+                            decision = route_shot_failure(
+                                (report.get("shots") or {}).get(shot_id) if shot_id else None, category,
+                                closeness=value, allow_action_swap=allow_action_swap, stage="h3_video",
+                                categories=categories)
+                            previous_words = state.get("vo_pronunciation_repair")
+                            with h3_submit._submission_lock(film):
+                                if decision["rollback"] == "vo_words" and shot_id:
+                                    # Prefer pronunciation cues; fall back to ASR-meaning vo_words rewrite.
+                                    active_seed = _prepare_vo_repair(film, state, seed)
+                                    if state.get("vo_pronunciation_repair") == previous_words:
+                                        active_seed = _prepare_vo_words_rollback(film, state, seed, shot_id)
+                                else:
+                                    active_seed = _prepare_vo_repair(film, state, seed)
+                            if state.get("vo_pronunciation_repair") != previous_words and shot_id:
+                                note_shot_rollback(report, shot_id, "vo_words", video=True)
+                                write_json(path, report)
+                                words_rolled = True
                         if silenced:
                             start_at = 4
-                        elif (state.get("vo_pronunciation_repair") != previous_repair
+                        elif words_rolled or (state.get("vo_pronunciation_repair") != previous_repair
                                 and state["stages"]["5_h3"]["status"] == "pending"):
                             repair_prepared = True
                             start_at = 1

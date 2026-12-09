@@ -3103,14 +3103,17 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                         if visual_retry:
                             attempt = max(attempt, len({(item["prompt_sha256"], item.get("task_id"), item["seed"])
                                                         for item in failed}))
-                        # Speech-ladder versions keep their own per-prompt count. Visual and motion
-                        # retries share one shot quota, so a new seed, frame, or size cannot open another round.
+                        # Speech-ladder versions keep a per-prompt counter, but the shot-level
+                        # video_attempts ledger still hard-caps total H3 submits (4, or 5 after the
+                        # single vo_words / visual rollback). Visual and motion retries share that
+                        # same shot quota — a new seed, frame, size, or prompt version cannot reopen it.
                         speech_ladder = (not visual_retry
                                          and meta.get("generation_version") in BEAT_PROMPT_VERSIONS)
                         cap = video_attempt_cap(film, sid)
-                        identity_exhausted = (not speech_ladder
-                                              and video_attempts_used(film, sid, items, active) >= cap)
-                        if attempt >= (MAX_ATTEMPTS if speech_ladder else cap) or identity_exhausted:
+                        used = video_attempts_used(film, sid, items, active)
+                        per_prompt_exhausted = attempt >= (MAX_ATTEMPTS if speech_ladder else cap)
+                        shot_cap_exhausted = used >= cap
+                        if per_prompt_exhausted or shot_cap_exhausted:
                             pool = failed or [item for item in items if item.get("issues")] or [{
                                 "seed": base_seed, "video": "", "task": "", "issues": ["video attempt cap reached"],
                                 "failure_categories": ["tool_error"],

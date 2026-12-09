@@ -1247,13 +1247,17 @@ class RepairWorkflowTests(unittest.TestCase):
         result = h3_submit.generate(self.film)
 
         self.assertFalse(result["ok"])
-        self.assertEqual(seeds, [83, 1083, 83, 1083, 2083, 3083])
+        # Shot-level hard cap (MAX_ATTEMPTS=4) applies across speech-ladder prompt versions.
+        self.assertEqual(seeds, [83, 1083, 83, 1083])
         items = candidates.load_candidates(self.film)["shots"]["S01"]["items"]
         tasks = [json.loads((self.film / item["task"]).read_text()) for item in items]
-        self.assertEqual([task["generation_version"] for task in tasks], [8, 8, 9, 9, 9, 9])
-        base_hash, retry_hash = items[0]["prompt_sha256"], result["prompt_sha256"]
+        self.assertEqual([task["generation_version"] for task in tasks], [8, 8, 9, 9])
+        self.assertEqual(len(items), h3_submit.MAX_ATTEMPTS)
+        base_hash, retry_hash = items[0]["prompt_sha256"], items[2]["prompt_sha256"]
         self.assertNotEqual(base_hash, retry_hash)
-        self.assertEqual([item["prompt_sha256"] for item in items], [base_hash] * 2 + [retry_hash] * 4)
+        self.assertEqual([item["prompt_sha256"] for item in items], [base_hash] * 2 + [retry_hash] * 2)
+        self.assertLessEqual(h3_submit.video_attempts_used(self.film, "S01", items),
+                             h3_submit.VIDEO_HARD_CAP)
 
     def test_repeated_added_speech_stops_before_prompt_retry_and_survives_recheck(self):
         self._assets().unlink()
@@ -1569,7 +1573,6 @@ class RepairWorkflowTests(unittest.TestCase):
         with mock.patch.object(h3_submit, "invoke_vlm", return_value=({"directions": directions}, "codex:test")):
             h3_submit._ensure_english_directions(self.film, self.row, "codex")
         base_seed = 83
-        seeds = [base_seed + 1000 * attempt for attempt in range(4)]
         task = self.film / "tasks/S02.task.json"
         low_coverage = "S02: ASR meaning failed: low ordered speech coverage"
         asr_failure = "S02: ASR meaning failed: changed words"
@@ -1591,7 +1594,11 @@ class RepairWorkflowTests(unittest.TestCase):
         self.assertEqual(version, 12)
         self.assertEqual(previous_voice, voice)
         self.assertIn("<Audio 1>", previous_prompt)
+        novoice_submission = h3_submit._submission_inputs(self.film, self.row, items, "codex")
+        self.assertEqual(novoice_submission[0], h3_submit.BEAT_SYLLABLE_NOVOICE_VERSION)
+        syllable_meta = meta
 
+        # Prior ladder history already exceeds the shot-level hard cap — no more H3 burns.
         stack = self._mock_generation_media()
         submissions = []
 
@@ -1604,9 +1611,26 @@ class RepairWorkflowTests(unittest.TestCase):
             return b'{"status":"SUCCEEDED"}'
 
         stack.enter_context(mock.patch.object(h3_submit, "req", side_effect=request))
-        submit_log = stack.enter_context(mock.patch.object(h3_submit, "log"))
         stack.enter_context(mock.patch.object(h3_submit, "_check_downloaded_shot",
                                              side_effect=h3_submit.AttemptFailed(asr_failure, "asr_meaning")))
+        capped = h3_submit.generate(self.film, shots=["S02"], base_seed=base_seed)
+        self.assertFalse(capped["ok"])
+        self.assertEqual(submissions, [])
+        self.assertGreaterEqual(h3_submit.video_attempts_used(self.film, "S02", items),
+                                h3_submit.MAX_ATTEMPTS)
+
+        # Fresh shot quota: novoice still gets a full regular round (≤ MAX_ATTEMPTS) without voice.
+        ledger = candidates.load_candidates(self.film)
+        ledger["shots"]["S02"] = {"items": [], "active": None}
+        candidates.save_candidates(self.film, ledger)
+        if task.is_file():
+            task.unlink()
+        if video.is_file():
+            video.unlink()
+        seeds = [base_seed + 1000 * attempt for attempt in range(h3_submit.MAX_ATTEMPTS)]
+        submissions.clear()
+        submit_log = stack.enter_context(mock.patch.object(h3_submit, "log"))
+        stack.enter_context(mock.patch.object(h3_submit, "_submission_inputs", return_value=novoice_submission))
         result = h3_submit.generate(self.film, shots=["S02"], base_seed=base_seed)
         self.assertEqual([body["seed"] for body in submissions], seeds)
         self.assertFalse(any("<Audio 1>" in str(call.args) for call in submit_log.call_args_list))
@@ -1614,11 +1638,11 @@ class RepairWorkflowTests(unittest.TestCase):
         self.assertEqual(state["generation_version"], 13)
         self.assertIsNone(state["voice_ref"])
         self.assertIsNone(state["voice_sha256"])
-        self.assertNotEqual(state["prompt_sha256"], meta["prompt_sha256"])
-        self.assertEqual(state["direction_sha256"], meta["direction_sha256"])
-        self.assertEqual(state["image_sha256"], meta["image_sha256"])
+        self.assertNotEqual(state["prompt_sha256"], syllable_meta["prompt_sha256"])
+        self.assertEqual(state["direction_sha256"], syllable_meta["direction_sha256"])
+        self.assertEqual(state["image_sha256"], syllable_meta["image_sha256"])
         prompt = submissions[0]["prompt"]
-        self.assertEqual([body["prompt"] for body in submissions], [prompt] * 4)
+        self.assertEqual([body["prompt"] for body in submissions], [prompt] * h3_submit.MAX_ATTEMPTS)
         expected, _, _, _ = h3_submit._generation_inputs(
             self.film, self.row, beat_version=h3_submit.BEAT_SYLLABLE_NOVOICE_VERSION, generic_carry=True)
         self.assertEqual(prompt, expected)
@@ -1638,6 +1662,8 @@ class RepairWorkflowTests(unittest.TestCase):
         items = candidates.load_candidates(self.film)["shots"]["S02"]["items"]
         self.assertEqual([item["prompt_sha256"] for item in items[-4:]], [state["prompt_sha256"]] * 4)
         self.assertEqual([item["generation"]["attempt"] for item in items[-4:]], list(range(4)))
+        self.assertLessEqual(h3_submit.video_attempts_used(self.film, "S02", items),
+                             h3_submit.MAX_ATTEMPTS)
         self.assertFalse(h3_submit.generate(self.film, shots=["S02"], base_seed=base_seed)["ok"])
         self.assertEqual(len(submissions), 4)
 
