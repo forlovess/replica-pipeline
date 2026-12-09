@@ -235,6 +235,9 @@ def blank_shot_state() -> dict:
         "used_rollbacks": [],
         "last_failure_category": "",
         "stop_reason": "",
+        "audio_source": "",
+        "tts_speaker": "",
+        "tts_cache_key": "",
     }
 
 
@@ -454,7 +457,9 @@ def mark_shot_failed(report: dict, shot_id: str, category: str, reason: str, sta
     record.update(updates)
 
 
-def mark_shot_passed(film: Path, shot_id: str, *, stage: str = "h3_video") -> None:
+def mark_shot_passed(film: Path, shot_id: str, *, stage: str = "h3_video",
+                     audio_source: str | None = None, tts_speaker: str | None = None,
+                     tts_cache_key: str | None = None) -> None:
     """Persist H3 acceptance: top-level status and video_status become passed together."""
     path = film / REPORT_NAME
     if not path.is_file():
@@ -468,6 +473,14 @@ def mark_shot_passed(film: Path, shot_id: str, *, stage: str = "h3_video") -> No
         return
     record.update(status="passed", video_status="passed", stage="h3_video",
                   stop_reason="", last_failure_category="")
+    if audio_source:
+        record["audio_source"] = audio_source
+    elif not record.get("audio_source"):
+        record["audio_source"] = "h3"
+    if tts_speaker:
+        record["tts_speaker"] = tts_speaker
+    if tts_cache_key:
+        record["tts_cache_key"] = tts_cache_key
     write_json(path, report)
 
 

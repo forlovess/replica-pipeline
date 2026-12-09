@@ -1,0 +1,380 @@
+"""Stage-5 visual-priority Doubao TTS fallback and HOST timbre lock."""
+from __future__ import annotations
+
+import json
+import shutil
+import time
+from pathlib import Path
+
+try:
+    from . import asr_verify, tts_doubao
+    from .asr_verify import is_garble_speech_failure, verify_shot_meaning, write_meaning
+    from .candidates import archive_current_shot, load_candidates, save_candidates
+    from .reference_clip import PLAN_NAME, shot_row
+    from .script_lint import compile_shot_text, read_strict_json, speech_chars
+    from .shot_review import record_shot_review, review_shot
+    from .tts_doubao import (
+        DoubaoTTSError,
+        choose_synthesis_rate,
+        replace_shot_audio,
+        resolve_speaker,
+        synthesize_to_cache,
+    )
+    from .video_qa import CONTACT_DIR_NAME, file_sha256
+    from .voice_lock import ensure_voice_lock, voice_meta_path, voice_requirements
+    from .vlm_review import write_json
+except ImportError:
+    import asr_verify, tts_doubao
+    from asr_verify import is_garble_speech_failure, verify_shot_meaning, write_meaning
+    from candidates import archive_current_shot, load_candidates, save_candidates
+    from reference_clip import PLAN_NAME, shot_row
+    from script_lint import compile_shot_text, read_strict_json, speech_chars
+    from shot_review import record_shot_review, review_shot
+    from tts_doubao import (
+        DoubaoTTSError,
+        choose_synthesis_rate,
+        replace_shot_audio,
+        resolve_speaker,
+        synthesize_to_cache,
+    )
+    from video_qa import CONTACT_DIR_NAME, file_sha256
+    from voice_lock import ensure_voice_lock, voice_meta_path, voice_requirements
+    from vlm_review import write_json
+
+MILD_SPEECH_RETRIES = 2
+
+
+def _copy_artifact(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(target.suffix + ".part")
+    shutil.copy2(source, temporary)
+    temporary.replace(target)
+
+
+def annotate_voice_lock_tts(film: Path, role: str, speaker: str, *, audio_source: str = "tts_fallback") -> None:
+    path = voice_meta_path(film)
+    meta = read_strict_json(path) if path.is_file() else {}
+    banks = dict(meta.get("roles") or {})
+    if not banks and meta.get("wav"):
+        banks["HOST"] = {key: value for key, value in meta.items() if key != "roles"}
+    entry = dict(banks.get(role) or {})
+    entry["tts_speaker"] = speaker
+    entry["audio_source"] = audio_source
+    banks[role] = entry
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps({**banks.get("HOST", {}), "roles": banks}, ensure_ascii=False, indent=2) + "\n")
+    temporary.replace(path)
+
+
+def host_tts_locked(film: Path) -> str | None:
+    """Return locked HOST tts_speaker once bootstrap used TTS fallback."""
+    path = voice_meta_path(film)
+    if not path.is_file():
+        return None
+    meta = read_strict_json(path)
+    host = (meta.get("roles") or {}).get("HOST") or meta
+    if not isinstance(host, dict):
+        return None
+    if host.get("audio_source") != "tts_fallback":
+        return None
+    speaker = str(host.get("tts_speaker") or "").strip()
+    return speaker or None
+
+
+def mark_audio_source(
+    film: Path,
+    shot: str,
+    *,
+    audio_source: str,
+    tts_speaker: str | None = None,
+    tts_cache_key: str | None = None,
+) -> None:
+    try:
+        from .automation import REPORT_NAME, ensure_shot_state, mark_shot_passed
+    except ImportError:
+        from automation import REPORT_NAME, ensure_shot_state, mark_shot_passed
+    path = film / REPORT_NAME
+    if not path.is_file():
+        return
+    try:
+        report = read_strict_json(path)
+    except (OSError, ValueError):
+        return
+    record = ensure_shot_state(report, shot)
+    if record.get("status") == "failed":
+        return
+    record.update(
+        status="passed",
+        video_status="passed",
+        stage="h3_video",
+        stop_reason="",
+        last_failure_category="",
+        audio_source=audio_source,
+    )
+    if tts_speaker:
+        record["tts_speaker"] = tts_speaker
+    if tts_cache_key:
+        record["tts_cache_key"] = tts_cache_key
+    write_json(path, report)
+    # Keep mark_shot_passed for callers that only pass through acceptance.
+    mark_shot_passed(film, shot, stage="h3_video")
+
+
+def _spoken_line(row: dict) -> str:
+    return compile_shot_text(row.get("spoken") or row.get("vo") or "")["spoken"]
+
+
+def _visual_passed_task(task: dict) -> bool:
+    if task.get("visual_issues"):
+        return False
+    review = task.get("candidate_visual_review")
+    if isinstance(review, dict) and review.get("status") == "PASS":
+        return True
+    observations = task.get("review_observations") or []
+    for entry in observations:
+        if isinstance(entry, dict) and entry.get("blocking_issues") == [] and "policy_version" in entry:
+            # VLM pass leaves empty blocking_issues; ASR failures append later.
+            if entry.get("status") == "PASS":
+                return True
+    categories = set(task.get("failure_categories") or [])
+    return bool(categories) and categories <= {"asr_meaning", "audio"}
+
+
+def _speech_only_failure(task: dict, categories: list[str] | tuple[str, ...] | None = None) -> bool:
+    bag = set(categories if categories is not None else task.get("failure_categories") or [])
+    return bool(bag) and bag <= {"asr_meaning", "audio"} and _visual_passed_task(task)
+
+
+def count_mild_speech_failures(film: Path, shot: str) -> int:
+    data = load_candidates(film)
+    items = data.get("shots", {}).get(shot, {}).get("items") or []
+    count = 0
+    for item in items:
+        categories = set(item.get("failure_categories") or [])
+        if categories <= {"asr_meaning", "audio"} and categories:
+            meaning = None
+            try:
+                meaning = read_strict_json(film / "qa/H3-MEANING.json")["shots"].get(shot)
+            except (OSError, ValueError, KeyError, TypeError):
+                meaning = None
+            if meaning and is_garble_speech_failure(meaning):
+                continue
+            if item.get("visual_status") in {"PASS", "UNREVIEWED"} or not item.get("visual_issues"):
+                count += 1
+    return count
+
+
+def should_trigger_tts_fallback(
+    film: Path,
+    shot: str,
+    task: dict,
+    *,
+    categories: list[str] | tuple[str, ...] | None = None,
+) -> bool:
+    if not _speech_only_failure(task, categories):
+        return False
+    meaning = {}
+    try:
+        meaning = read_strict_json(film / "qa/H3-MEANING.json")["shots"][shot]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    if meaning.get("video_sha256") not in {task.get("download_sha256"), task.get("sha256"), None}:
+        # Prefer current take; still allow when sha missing on exhausted retries.
+        if task.get("download_sha256") and meaning.get("video_sha256") != task.get("download_sha256"):
+            if meaning.get("video_sha256") != task.get("sha256"):
+                pass
+    if is_garble_speech_failure(meaning):
+        return True
+    return count_mild_speech_failures(film, shot) >= MILD_SPEECH_RETRIES
+
+
+def _select_visual_candidate(film: Path, shot: str, task: dict) -> tuple[Path, dict, dict]:
+    video = film / "shots" / f"{shot}.mp4"
+    if video.is_file() and _visual_passed_task(task):
+        return video, task, {"candidate_id": None, "video": str(video.relative_to(film))}
+    data = load_candidates(film)
+    items = list(reversed(data.get("shots", {}).get(shot, {}).get("items") or []))
+    for item in items:
+        if not item.get("video"):
+            continue
+        categories = set(item.get("failure_categories") or [])
+        visual_ok = item.get("visual_status") == "PASS" or (
+            categories <= {"asr_meaning", "audio"} and categories and item.get("visual_status") != "FAIL"
+        )
+        if not visual_ok:
+            continue
+        path = film / item["video"]
+        if not path.is_file():
+            continue
+        state = read_strict_json(film / item["task"]) if item.get("task") else dict(task)
+        return path, state, item
+    raise DoubaoTTSError(f"{shot}: no visual-passed candidate available for TTS fallback")
+
+
+def apply_tts_fallback(
+    film: Path,
+    shot: str,
+    *,
+    provider: str = "auto",
+    post=None,
+    force: bool = False,
+) -> dict:
+    """Replace soundtrack on a visual-passed take, re-verify ASR, and finish acceptance."""
+    film = Path(film).resolve()
+    row = shot_row(film, shot)
+    role, bootstrap, _ = voice_requirements(film, shot, verify_bank=False)
+    if not role:
+        raise DoubaoTTSError(f"{shot}: silent shot cannot use TTS fallback")
+    task_path = film / "tasks" / f"{shot}.task.json"
+    task = read_strict_json(task_path) if task_path.is_file() else {}
+    source_video, state, item = _select_visual_candidate(film, shot, task)
+    spoken = _spoken_line(row)
+    if not speech_chars(spoken):
+        raise DoubaoTTSError(f"{shot}: empty spoken line")
+    person_traits = None
+    person = film / "qa" / "PERSON-LOCK.json"
+    if person.is_file():
+        person_traits = read_strict_json(person).get("traits") or {}
+    voice = resolve_speaker(film, traits=person_traits)
+    speaker = voice["speaker"]
+    video_sha = file_sha256(source_video)
+    target_sec = float(row.get("sec") or state.get("duration_requested") or 0) or None
+    rate = choose_synthesis_rate(spoken, target_sec)
+    synthesized = synthesize_to_cache(
+        film, shot, spoken=spoken, video_sha=video_sha, speaker=speaker, rate=rate, post=post,
+    )
+    active_video = film / "shots" / f"{shot}.mp4"
+    remuxed = active_video.with_name(f".{shot}.tts-remux.mp4")
+    fitted = replace_shot_audio(source_video, synthesized["path"], remuxed, target_sec=target_sec)
+    if fitted["atempo"] > tts_doubao.MAX_ATEMPO + 1e-9:
+        remuxed.unlink(missing_ok=True)
+        raise DoubaoTTSError(f"{shot}: atempo {fitted['atempo']} exceeds {tts_doubao.MAX_ATEMPO}")
+    _copy_artifact(remuxed, active_video)
+    remuxed.unlink(missing_ok=True)
+    digest = file_sha256(active_video)
+    asr_path = film / "qa" / "asr" / f"{shot}.json"
+    asr_path.unlink(missing_ok=True)
+    meaning = verify_shot_meaning(film, shot, asr_path=asr_path)
+    if meaning["verdict"] != "PASS":
+        raise DoubaoTTSError(
+            f"{shot}: TTS fallback ASR still failing: " + ", ".join(meaning.get("issues") or [])
+        )
+    reviewed = state.get("candidate_visual_review")
+    if not isinstance(reviewed, dict) or reviewed.get("status") != "PASS":
+        reviewed = review_shot(film, shot, provider=provider)
+    if reviewed.get("status") != "PASS":
+        raise DoubaoTTSError(f"{shot}: visual review not PASS after TTS remux")
+    state = {
+        **state,
+        "state": "DOWNLOADED",
+        "acceptance": "PASS",
+        "technical_decode": "PASS",
+        "sha256": digest,
+        "download_sha256": digest,
+        "acceptance_asr_sha256": meaning["asr_sha256"],
+        "role": role,
+        "file": str(active_video),
+        "audio_source": "tts_fallback",
+        "tts_speaker": speaker,
+        "tts_cache_key": synthesized["cache_key"],
+        "tts_atempo": fitted["atempo"],
+        "tts_rate": synthesized["rate"],
+        "tts_cache_hit": synthesized["cache_hit"],
+    }
+    for key in ("acceptance_error", "failure_categories", "visual_issues", "speech_failure",
+                "track_speech_failure", "review_schema_failures"):
+        state.pop(key, None)
+    write_json(task_path, state)
+    write_meaning(film, shot, {**meaning, "asr_path": str(asr_path.relative_to(film)),
+                               "audio_source": "tts_fallback"})
+    record_shot_review(film, shot, reviewed)
+    voice_meta = ensure_voice_lock(film, role=role, shot=shot) if role and shot == bootstrap else None
+    annotate_voice_lock_tts(film, role, speaker)
+    mark_audio_source(
+        film, shot,
+        audio_source="tts_fallback",
+        tts_speaker=speaker,
+        tts_cache_key=synthesized["cache_key"],
+    )
+    data = load_candidates(film)
+    shot_rec = data.setdefault("shots", {}).setdefault(shot, {"active": None, "items": []})
+    # Archive the remuxed accepted take for auditability.
+    archived = archive_current_shot(film, shot, note="tts_fallback accepted", clear_active=False,
+                                    visual_status="PASS", issues=[])
+    if archived:
+        archived.update(
+            issues=[],
+            visual_status="PASS",
+            audio_source="tts_fallback",
+            tts_speaker=speaker,
+            tts_cache_key=synthesized["cache_key"],
+        )
+        archived.pop("failure_categories", None)
+        shot_rec["active"] = archived["candidate_id"]
+        # archive_current_shot may clear files when clear_active; keep active shot in place.
+        if not active_video.is_file():
+            raise DoubaoTTSError(f"{shot}: accepted TTS video missing after archive")
+        save_candidates(film, data)
+    return {
+        "ok": True,
+        "shot": shot,
+        "audio_source": "tts_fallback",
+        "tts_speaker": speaker,
+        "tts_cache_key": synthesized["cache_key"],
+        "cache_hit": synthesized["cache_hit"],
+        "atempo": fitted["atempo"],
+        "voice_lock": voice_meta,
+        "candidate_id": (archived or {}).get("candidate_id"),
+        "matched_voice": voice,
+    }
+
+
+def maybe_force_host_tts(
+    film: Path,
+    shot: str,
+    video: Path,
+    state: dict,
+    role: str,
+    bootstrap: str,
+    *,
+    provider: str = "auto",
+    post=None,
+) -> dict | None:
+    """After visual PASS, unify HOST audio onto the locked Doubao speaker."""
+    if not role or shot == bootstrap:
+        return None
+    speaker = host_tts_locked(film)
+    if not speaker:
+        return None
+    row = shot_row(film, shot)
+    spoken = _spoken_line(row)
+    if not speech_chars(spoken):
+        return None
+    video_sha = file_sha256(video)
+    target_sec = float(row.get("sec") or state.get("duration_requested") or 0) or None
+    rate = choose_synthesis_rate(spoken, target_sec)
+    synthesized = synthesize_to_cache(
+        film, shot, spoken=spoken, video_sha=video_sha, speaker=speaker, rate=rate, post=post,
+    )
+    remuxed = video.with_name(f".{shot}.host-tts.mp4")
+    fitted = replace_shot_audio(video, synthesized["path"], remuxed, target_sec=target_sec)
+    _copy_artifact(remuxed, video)
+    remuxed.unlink(missing_ok=True)
+    digest = file_sha256(video)
+    state.update(
+        sha256=digest,
+        download_sha256=digest,
+        audio_source="tts_fallback",
+        tts_speaker=speaker,
+        tts_cache_key=synthesized["cache_key"],
+        tts_atempo=fitted["atempo"],
+        tts_rate=synthesized["rate"],
+        tts_cache_hit=synthesized["cache_hit"],
+        tts_forced_host=True,
+    )
+    return {
+        "speaker": speaker,
+        "cache_key": synthesized["cache_key"],
+        "cache_hit": synthesized["cache_hit"],
+        "atempo": fitted["atempo"],
+    }

@@ -307,6 +307,19 @@ def _distance(expected: list, recognized: list, *, equals=str.__eq__) -> int:
     return previous[-1]
 
 
+# Harmless edge padders allowed under strict_additions when total added length ≤ 2.
+HARMLESS_FILLER_PHRASES = frozenset({"你", "您", "现在", "啊", "呢", "哦", "这个", "那个"})
+KIT_OR_SIZE_PREFIX_RE = re.compile(
+    r"(中广景|近景|远景|特写|全景|中景|迷你款|SIZE[\s_-]?LOCK|\d+\s*[xX×]\s*\d+|\d+\s*(?:cm|mm)\b)",
+    re.IGNORECASE,
+)
+
+
+def _harmless_filler_phrase(tokens: list[str]) -> bool:
+    phrase = "".join(tokens)
+    return phrase in HARMLESS_FILLER_PHRASES and not any(_is_critical(token) for token in tokens)
+
+
 def compare_meaning(expected: str, recognized: str, *, min_coverage: float = 0.80, max_cer: float = 0.35,
                     strict_additions: bool = False, speech_errors: list[dict] | None = None) -> dict:
     spoken, heard = expected, recognized
@@ -331,6 +344,7 @@ def compare_meaning(expected: str, recognized: str, *, min_coverage: float = 0.8
     if any(_is_critical(token) for token in unmatched):
         issues.append("number or negation changed")
     removed, inserted = set(), set()
+    filler_insertions: list[list[str]] = []
     possibly_matched = None
     start = other_start = 0
     for end, other_end in [*matches, (len(left), len(right))]:
@@ -352,10 +366,13 @@ def compare_meaning(expected: str, recognized: str, *, min_coverage: float = 0.8
             removed.update(missing)
         else:
             if left and strict_additions and extra:
-                evidence = f"added spoken words: {' '.join(extra)}"
-                issues.append(evidence)
-                if speech_errors is not None:
-                    speech_errors.append({"kind": "insertion", "fragment": " ".join(extra), "evidence": evidence})
+                if _harmless_filler_phrase(extra):
+                    filler_insertions.append(extra)
+                else:
+                    evidence = f"added spoken words: {' '.join(extra)}"
+                    issues.append(evidence)
+                    if speech_errors is not None:
+                        speech_errors.append({"kind": "insertion", "fragment": " ".join(extra), "evidence": evidence})
             inserted.update(extra)
         start, other_start = end + 1, other_end + 1
     if any(_same_token(token, other) for token in removed for other in inserted):
@@ -377,8 +394,46 @@ def compare_meaning(expected: str, recognized: str, *, min_coverage: float = 0.8
         issues.append(f"missing or altered clause: {clause.strip()}")
     if not left and right:
         issues.append("unexpected speech on silent shot")
+    filler_chars = sum(len("".join(part)) for part in filler_insertions)
+    # 1–2 harmless edge fillers PASS only when coverage/CER/core meaning already clear.
+    if filler_insertions and (filler_chars > 2 or issues):
+        for extra in filler_insertions:
+            evidence = f"added spoken words: {' '.join(extra)}"
+            issues.append(evidence)
+            if speech_errors is not None:
+                speech_errors.append({"kind": "insertion", "fragment": " ".join(extra), "evidence": evidence})
     return {"coverage": coverage, "cer": cer, "glyph_cer": glyph_cer, "homophones_accepted": homophones,
             "issues": issues, "verdict": "FAIL" if issues else "PASS"}
+
+
+def non_filler_insertion_chars(issues: list[str] | None = None, speech_errors: list[dict] | None = None) -> int:
+    total = 0
+    for item in speech_errors or []:
+        if item.get("kind") != "insertion":
+            continue
+        fragment = "".join((item.get("fragment") or "").split())
+        if fragment and fragment not in HARMLESS_FILLER_PHRASES:
+            total += len(fragment)
+    for issue in issues or []:
+        if not issue.startswith("added spoken words:"):
+            continue
+        fragment = "".join(issue.split(":", 1)[1].split())
+        if fragment and fragment not in HARMLESS_FILLER_PHRASES:
+            total += len(fragment)
+    return total
+
+
+def is_garble_speech_failure(meaning: dict) -> bool:
+    """Obvious ASR garble: high CER, collapsed coverage, kit/size prefix, or long non-filler inserts."""
+    if float(meaning.get("cer") or 0) >= 0.50 or float(meaning.get("coverage") or 1) < 0.50:
+        return True
+    recognized = str(meaning.get("recognized") or "")
+    expected = str(meaning.get("expected_spoken") or "")
+    if KIT_OR_SIZE_PREFIX_RE.search(recognized) and not KIT_OR_SIZE_PREFIX_RE.search(expected):
+        return True
+    if non_filler_insertion_chars(meaning.get("issues"), meaning.get("speech_errors")) >= 4:
+        return True
+    return False
 
 
 def _inputs(film: Path, shot: str) -> tuple[Path, Path, str, bool]:

@@ -38,6 +38,8 @@ try:
                            has_audio_stream, scan_audio_glitches, validate_visual_lock_data, write_jpeg)
     from .vlm_review import (BOOL, OUTFIT_RULE, PRODUCT_IDENTITY_RULE, _load_person_traits, bound_raw_path,
                              invoke_vlm, product_refs, save_raw, write_json)
+    from .tts_fallback import apply_tts_fallback, maybe_force_host_tts, should_trigger_tts_fallback
+    from .tts_doubao import DoubaoTTSError
     from .voice_lock import bound_speech_reference, crop_speech_reference, ensure_voice_lock, voice_bank_source_sha, voice_requirements
 except ImportError:  # flat `_pipeline/` on disk
     import asr_verify, beats, review_policy, subclip_plan
@@ -54,6 +56,8 @@ except ImportError:  # flat `_pipeline/` on disk
                           has_audio_stream, scan_audio_glitches, validate_visual_lock_data, write_jpeg)
     from vlm_review import (BOOL, OUTFIT_RULE, PRODUCT_IDENTITY_RULE, _load_person_traits, bound_raw_path,
                             invoke_vlm, product_refs, save_raw, write_json)
+    from tts_fallback import apply_tts_fallback, maybe_force_host_tts, should_trigger_tts_fallback
+    from tts_doubao import DoubaoTTSError
     from voice_lock import bound_speech_reference, crop_speech_reference, ensure_voice_lock, voice_bank_source_sha, voice_requirements
 
 BASE = "http://10.10.254.110:28000"
@@ -1670,6 +1674,21 @@ def _check_downloaded_shot(
             reviewed = visual_review()
         except ReviewSchemaError as exc:
             schema_error = exc
+    # Once HOST bootstrap used TTS fallback, later HOST takes keep that speaker after visual PASS.
+    if (role and reviewed is not None and reviewed.get("status") == "PASS"):
+        try:
+            _, bootstrap_shot, _ = voice_requirements(film, shot, verify_bank=False)
+        except (OSError, ValueError, KeyError, TypeError):
+            bootstrap_shot = shot
+        forced = maybe_force_host_tts(
+            film, shot, video, state, role, bootstrap_shot, provider=provider,
+        )
+        if forced:
+            digest = state.get("sha256") or file_sha256(video)
+            if asr_path is not None and Path(asr_path).is_file():
+                Path(asr_path).unlink(missing_ok=True)
+            elif not candidate:
+                (film / "qa/asr" / f"{shot}.json").unlink(missing_ok=True)
     audio = has_audio_stream(video)
     if not role and not audio:
         if candidate:
@@ -1741,15 +1760,28 @@ def _check_downloaded_shot(
 
 def _finish_acceptance(film: Path, shot: str, state: dict, role: str, bootstrap: str) -> dict | None:
     voice = ensure_voice_lock(film, role=role, shot=shot) if role and shot == bootstrap else None
+    if state.get("audio_source") == "tts_fallback" and state.get("tts_speaker") and role:
+        try:
+            from .tts_fallback import annotate_voice_lock_tts
+        except ImportError:
+            from tts_fallback import annotate_voice_lock_tts
+        annotate_voice_lock_tts(film, role, state["tts_speaker"])
     state.pop("track_speech_failure", None)
     state.pop("review_schema_failures", None)
     state.update(state="DOWNLOADED", acceptance="PASS", file=str(film / "shots" / f"{shot}.mp4"))
+    if not state.get("audio_source"):
+        state["audio_source"] = "h3"
     _save_task(film / "tasks" / f"{shot}.task.json", state)
     try:
         from .automation import mark_shot_passed
     except ImportError:
         from automation import mark_shot_passed
-    mark_shot_passed(film, shot, stage="h3_video")
+    mark_shot_passed(
+        film, shot, stage="h3_video",
+        audio_source=state.get("audio_source") or "h3",
+        tts_speaker=state.get("tts_speaker"),
+        tts_cache_key=state.get("tts_cache_key"),
+    )
     return voice
 
 
@@ -2151,6 +2183,11 @@ def _recheck_shot(film: Path, row: dict, provider: str, *, h3_size: dict | None 
                 raise ValueError("archived candidate video hash mismatch")
             if only_candidate is None and item.get("visual_status") in {"PASS", "FAIL"}:
                 if item["visual_status"] == "FAIL" and item.get("issues"):
+                    result["failures"][candidate_id] = item["issues"]
+                elif (item["visual_status"] == "PASS" and item.get("issues")
+                      and set(item.get("failure_categories") or []) & {"asr_meaning", "audio"}):
+                    # Visual-pass + speech-fail takes stay eligible for TTS fallback / speech ladder,
+                    # but must not be treated as fully accepted during recheck.
                     result["failures"][candidate_id] = item["issues"]
                 continue
             if item.get("recheck_schema_video_sha256") == digest and item.get("recheck_schema_failures", 0) >= 2:
@@ -3100,6 +3137,17 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                         try:
                             submission = _submission_inputs(film, row, items, provider, base_seed=base_seed)
                         except SpeechRetryStopped as stop:
+                            try:
+                                tts_result = apply_tts_fallback(film, sid, provider=provider)
+                            except (DoubaoTTSError, OSError, ValueError, KeyError, TypeError, RuntimeError,
+                                    subprocess.SubprocessError) as tts_exc:
+                                log(sid, "TTS_FALLBACK", f"speech-ladder exhausted; TTS failed: {tts_exc}")
+                                return _write_speech_retry_report(film, sid, stop)
+                            if tts_result.get("ok"):
+                                log(sid, "TTS_FALLBACK",
+                                    f"speaker={tts_result.get('tts_speaker')} cache={tts_result.get('tts_cache_key')}")
+                                _clear_shot_failure(path, report, sid)
+                                break
                             return _write_speech_retry_report(film, sid, stop)
                         except ShotStopped as exc:
                             return _stopped_generation(path, report, sid, active, str(exc), exc.categories)
@@ -3185,10 +3233,39 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                             item = archive_current_shot(film, sid, note="failed H3 attempt", issues=[str(exc)],
                                                         clear_active=True)
                             return _write_speech_i2v_failure(film, sid, failed_task, item)
-                        issues = ([str(exc)] if "beat" in row else failed_task.get("visual_issues") or [str(exc)])
-                        archive_current_shot(film, sid, note="failed H3 attempt", issues=issues,
-                                             clear_active=attempt + 1 < MAX_ATTEMPTS)
-                        items = load_candidates(film)["shots"][sid]["items"]
+                        if should_trigger_tts_fallback(film, sid, failed_task, categories=exc.categories):
+                            # Keep the visual-pass take on disk for remux, then accept via TTS.
+                            issues = ([str(exc)] if "beat" in row else failed_task.get("visual_issues") or [str(exc)])
+                            visual_status = "PASS" if not failed_task.get("visual_issues") else None
+                            if failed_task.get("candidate_visual_review", {}).get("status") == "PASS":
+                                visual_status = "PASS"
+                            archive_current_shot(
+                                film, sid, note="failed H3 attempt before TTS fallback", issues=issues,
+                                clear_active=False, visual_status=visual_status,
+                            )
+                            try:
+                                tts_result = apply_tts_fallback(film, sid, provider=provider)
+                            except (DoubaoTTSError, OSError, ValueError, KeyError, TypeError, RuntimeError,
+                                    subprocess.SubprocessError) as tts_exc:
+                                log(sid, "TTS_FALLBACK", f"trigger failed: {tts_exc}")
+                                items = load_candidates(film)["shots"][sid]["items"]
+                            else:
+                                if tts_result.get("ok"):
+                                    log(sid, "TTS_FALLBACK",
+                                        f"speaker={tts_result.get('tts_speaker')} "
+                                        f"cache={tts_result.get('tts_cache_key')}")
+                                    _clear_shot_failure(path, report, sid)
+                                    break
+                                items = load_candidates(film)["shots"][sid]["items"]
+                        else:
+                            issues = ([str(exc)] if "beat" in row else failed_task.get("visual_issues") or [str(exc)])
+                            visual_status = None
+                            if not failed_task.get("visual_issues") and set(exc.categories) <= {"asr_meaning", "audio"}:
+                                visual_status = "PASS"
+                            archive_current_shot(film, sid, note="failed H3 attempt", issues=issues,
+                                                 clear_active=attempt + 1 < MAX_ATTEMPTS,
+                                                 visual_status=visual_status)
+                            items = load_candidates(film)["shots"][sid]["items"]
                     else:
                         break
             _clear_shot_failure(path, report, sid)
