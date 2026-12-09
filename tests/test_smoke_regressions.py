@@ -411,8 +411,10 @@ class SmokeRegressionTests(unittest.TestCase):
                                             "replacement_action": "Lower a small pouch into the main opening",
                                             "reason": "Size and construction"}])
             prompt = h3_submit.shot_prompt(film, row, "motion", 3)
-            self.assertIn("Product size and proportions: 迷你款，正面近正方形", prompt)
+            self.assertIn("Product size and proportions: Mini size near-square front panel", prompt)
             self.assertNotIn("×", prompt)
+            self.assertEqual(__import__("replica_pipeline.script_lint", fromlist=["non_dialogue_cjk"])
+                             .non_dialogue_cjk(prompt), [])
             self.assertNotIn("target size", prompt)
             self.assertNotIn("laptop", prompt)
             self.assertIn("Lower a small pouch", prompt)
@@ -1647,7 +1649,10 @@ class SmokeRegressionTests(unittest.TestCase):
             prompt = edit.call_args.args[1]
             self.assertIn(size["worn_rule"], prompt)
             self.assertIn(size["phrase"], prompt)
-            self.assertNotRegex(prompt, r"bag bottom above the waist|near-square front|short straps")
+            # Target scale keeps Chinese SIZE-LOCK; kit_carry is English-only silent direction.
+            self.assertIn("Bag bottom at or above the waist", prompt)
+            self.assertIn("Mini size near-square front panel", prompt)
+            self.assertNotRegex(prompt, r"short straps")
             self.assertEqual(automation.STILL_ATTEMPTS, 5)
 
     def test_apparel_still_uses_product_fit_without_backpack_instructions(self):

@@ -139,15 +139,57 @@ def _strip_size_dimensions(text: str) -> str:
     return cleaned
 
 
+# H3 must not hear Chinese outside <d>…</d>. Map common kit size phrases before drop leftovers.
+_KIT_SPEC_TRANSLATIONS = (
+    (r"上身镜按实物与上身比例参考图", "Match the physical product to the worn-scale reference"),
+    (r"上身比例参考图", "worn-scale reference"),
+    (r"包底在腰以上", "bag bottom at or above the waist"),
+    (r"手持、开袋按近正方形迷你包相对成年前臂和躯干的实际比例",
+     "for handheld and open-bag views keep mini near-square bag proportions relative to an adult forearm and torso"),
+    (r"手持展示", "handheld display"),
+    (r"相对成年前臂和躯干的实际比例", "in true proportion to an adult forearm and torso"),
+    (r"近正方形迷你包", "mini near-square bag"),
+    (r"正面近正方形", "near-square front panel"),
+    (r"迷你款", "mini size"),
+    (r"迷你包", "mini bag"),
+    (r"近正方形", "near-square"),
+    (r"手持", "handheld"),
+    (r"开袋", "open-bag"),
+    (r"实物", "physical product"),
+    (r"宽[×x*]高[×x*]厚", ""),
+)
+
+
+def _english_kit_spec(text: str) -> str:
+    """Turn a SIZE-LOCK phrase into English silent direction; drop leftover CJK and cm claims."""
+    cleaned = _strip_size_dimensions(text.strip())
+    if not cleaned:
+        return ""
+    # Already-English kit notes stay verbatim (including trailing punctuation).
+    if not re.search(r"[\u3400-\u9fff]", cleaned):
+        return cleaned
+    for pattern, english in _KIT_SPEC_TRANSLATIONS:
+        cleaned = re.sub(pattern, english, cleaned)
+    cleaned = re.sub(r"[\u3400-\u9fff]+", " ", cleaned)
+    cleaned = re.sub(r"[，。、；：【】（）\(\)]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .|,;")
+    cleaned = re.sub(r"(?:\s*[|/,;]\s*)+", ", ", cleaned).strip(" .|,;")
+    if not cleaned or re.search(r"[\u3400-\u9fff]", cleaned):
+        return ""
+    if not re.search(r"[A-Za-z]", cleaned):
+        return ""
+    return cleaned[0].upper() + cleaned[1:]
+
+
 def kit_carry_direction(row: dict, size: dict) -> str:
     specs = []
     for key in ("worn_rule", "phrase", "user_spec_text"):
         value = size.get(key)
         if not isinstance(value, str) or not value.strip():
             continue
-        cleaned = _strip_size_dimensions(value.strip())
-        if cleaned:
-            specs.append(cleaned)
+        english = _english_kit_spec(value)
+        if english and english not in specs:
+            specs.append(english)
     beat = row.get("beat") or {}
     action = "\n".join(str(value or "") for value in (
         beat.get("action_category"), beat.get("subject"), beat.get("copy_visual_sync"),

@@ -31,7 +31,7 @@ try:
     from .gate import require as pipeline_require
     from .reference_clip import FPS, PLAN_NAME, SOURCE_REGIONS_NAME, prepare_reference_clip, shot_row, source_info, object_schema
     from .script_lint import (SHOT_RE, compile_shot_text, estimate_zh_speech, lint_prompt, load_brief_rules,
-                              read_strict_json, speech_chars, validate_action_adaptations)
+                              non_dialogue_cjk, read_strict_json, speech_chars, validate_action_adaptations)
     from .shot_review import ReviewSchemaError, checked_review, rebind_beat_review, record_shot_review, review_shot
     from .still_qa import build_review_sheet, extract_review_frame
     from .video_qa import (CONTACT_DIR_NAME, JPEG_FULL_RANGE, VISUAL_LOCK_NAME, ffprobe_duration, file_sha256,
@@ -47,7 +47,7 @@ except ImportError:  # flat `_pipeline/` on disk
     from gate import require as pipeline_require
     from reference_clip import FPS, PLAN_NAME, SOURCE_REGIONS_NAME, prepare_reference_clip, shot_row, source_info, object_schema
     from script_lint import (SHOT_RE, compile_shot_text, estimate_zh_speech, lint_prompt, load_brief_rules,
-                             read_strict_json, speech_chars, validate_action_adaptations)
+                             non_dialogue_cjk, read_strict_json, speech_chars, validate_action_adaptations)
     from shot_review import ReviewSchemaError, checked_review, rebind_beat_review, record_shot_review, review_shot
     from still_qa import build_review_sheet, extract_review_frame
     from video_qa import (CONTACT_DIR_NAME, JPEG_FULL_RANGE, VISUAL_LOCK_NAME, ffprobe_duration, file_sha256,
@@ -566,7 +566,7 @@ def _beat_prompt(film: Path, row: dict, image_count: int, *, version: int, subcl
         lines.extend(_beat_dialogue_directions(row, version=version))
         lines.append(f"(S1) <d>{spoken}</d>")
     lines.extend(["overall_soundscape", _beat_soundscape(spoken), "non_diegetic_music", "None."])
-    return "\n".join(lines)
+    return _require_english_outside_dialogue("\n".join(lines))
 
 
 def _i2v_subclip_prompt(film: Path, row: dict, *, version: int, legacy_completion: bool = False,
@@ -597,12 +597,12 @@ def _i2v_subclip_prompt(film: Path, row: dict, *, version: int, legacy_completio
         if not whole_shot:
             description.append("Keep the same natural speaking voice and room tone across the handoff.")
         description.append(f"(S1) says: <d>{spoken}</d>")
-    return "\n\n".join([
+    return _require_english_outside_dialogue("\n\n".join([
         "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.",
         " ".join(description),
         f"overall_soundscape: {_beat_soundscape(spoken)}",
         "non_diegetic_music: None.",
-    ])
+    ]))
 
 
 def _beat_retry_version(row: dict, candidates: list[dict], prompt_sha256: str, *,
@@ -665,6 +665,15 @@ def _kit_carry_direction(film: Path, row: dict) -> str:
     return beats.kit_carry_direction(row, read_strict_json(lock) if lock.is_file() else {})
 
 
+def _require_english_outside_dialogue(prompt: str) -> str:
+    """Fail closed when Chinese leaks into silent H3 directions (outside <d>…</d>)."""
+    leaked = non_dialogue_cjk(prompt)
+    if leaked:
+        sample = "、".join(leaked[:6])
+        raise ValueError(f"H3 prompt has Chinese outside <d>...</d> dialogue tags: {sample}")
+    return prompt
+
+
 def shot_prompt(film: Path, row: dict, mode: str, image_count: int, *, beat_version: int | None = None,
                 legacy_back_noun: bool = False, generic_carry: bool = False) -> str:
     if mode == "beat":
@@ -678,12 +687,15 @@ def shot_prompt(film: Path, row: dict, mode: str, image_count: int, *, beat_vers
     if mode == "beat":
         spoken = compile_shot_text(row.get("spoken") or "")["spoken"]
         refs = ", ".join(f"<Picture {i}>" for i in range(2, image_count + 1))
+        directions = _beat_direction_source(row)
+        if CJK_TEXT.search(directions):
+            directions = "Follow the locked opening frame and beat action."
         lines = [
             "<Picture 1> is the opening frame and determines the presenter, clothing, setting and product proportions. "
             "Keep its exact setting throughout the shot. Apply visual directions to framing and action.",
             f"{refs} are visual-only product references." if refs else "Keep the product shown in the opening frame.",
             f"Use {row['beat']['shot_size']} shot size on the main subject.",
-            f"Visual directions only: {_beat_direction_source(row)}",
+            f"Visual directions only: {directions}",
             "Use one continuous shot. No on-screen text, subtitles, watermarks or price tags.",
         ]
         if generic_carry:
@@ -693,8 +705,9 @@ def shot_prompt(film: Path, row: dict, mode: str, image_count: int, *, beat_vers
         if motion_config(film).get("beat_motion_guide"):
             lines.append("<Video 1> is blurred, silent motion guidance. Use only its general pace. "
                          "Obey the opening image and visual directions for all composition and details.")
-        if row["beat"].get("visual_hook_type"):
-            lines.append(f"Opening visual hook: {row['beat']['visual_hook_type']}.")
+        hook = row["beat"].get("visual_hook_type")
+        if isinstance(hook, str) and hook.strip() and not CJK_TEXT.search(hook):
+            lines.append(f"Opening visual hook: {hook}.")
         if spoken:
             lines.append("Voice: Mandarin Chinese. Read only the text between the dialogue tags exactly once. "
                          "Use clear natural pronunciation. Never speak any other text or ad-lib. "
@@ -706,7 +719,7 @@ def shot_prompt(film: Path, row: dict, mode: str, image_count: int, *, beat_vers
             lines.append("No dialogue, no voice, no speech; ambient sound only. "
                          "Keep the presenter non-speaking with no talking or lip-sync. "
                          "No narration, whispers, intelligible words or singing at any time.")
-        return "\n".join(lines)
+        return _require_english_outside_dialogue("\n".join(lines))
     adaptations = validate_action_adaptations(row)
     if mode == "motion":
         lines = [
@@ -726,16 +739,13 @@ def shot_prompt(film: Path, row: dict, mode: str, image_count: int, *, beat_vers
     for key in ("phrase", "worn_rule"):
         value = size.get(key)
         if isinstance(value, str) and value.strip():
-            dimension = r"\d+(?:\.\d+)?\s*(?:cm|厘米)?"
-            cleaned = re.sub(rf"(?:约\s*|\babout\s+)?{dimension}(?:\s*[×x*]\s*{dimension})*",
-                             "", value, flags=re.IGNORECASE)
-            cleaned = re.sub(r"\s+([，,;；。])", r"\1", cleaned)
-            cleaned = re.sub(r"([，,;；])(?:\s*[，,;；])+", r"\1", cleaned).strip(" ，,;；")
-            if cleaned:
-                size_bits.append(cleaned)
+            english = beats._english_kit_spec(value)
+            if english:
+                size_bits.append(english)
     lines.extend([
         f"{pictures} define the target product's visual identity only.",
-        f"Presenter traits: {json.dumps(_load_person_traits(film), ensure_ascii=False)}.",
+        # ASCII-escape traits so Mandarin casting notes never become speakable silent direction.
+        f"Presenter traits: {json.dumps(_load_person_traits(film), ensure_ascii=True)}.",
         "Product size and proportions: "
         + ("; ".join(size_bits) if size_bits else "match the locked still and clean product references."),
     ])
@@ -748,6 +758,9 @@ def shot_prompt(film: Path, row: dict, mode: str, image_count: int, *, beat_vers
     if not spoken:
         job = re.sub(re.escape(silent_directive), "", job, flags=re.IGNORECASE)
         job = re.sub(r"\bNo (?:dialogue|voice|speech)(?: at all)?[.!]?", "", job, flags=re.IGNORECASE).strip()
+    # Motion/first-frame silent direction must stay English; keep Chinese jobs out of the speakable prompt.
+    if job and CJK_TEXT.search(job):
+        job = ""
     if mode == "motion":
         lines.append("Action: Follow <Video 1> except for the declared replacements below." if adaptations
                      else "Action: Follow <Video 1>.")
@@ -755,16 +768,23 @@ def shot_prompt(film: Path, row: dict, mode: str, image_count: int, *, beat_vers
             lines.append(f"Product-specific content focus: {job}")
         speed = row.get("ref_speed", 1)
         for item in adaptations:
+            replacement = item["replacement_action"]
+            source_action = item["source_action"]
+            if CJK_TEXT.search(str(replacement)) or (not conflict and CJK_TEXT.search(str(source_action))):
+                continue
             start, end = item["t0"] / speed, item["t1"] / speed
-            contrast = "" if conflict else f" instead of {item['source_action']}"
+            contrast = "" if conflict else f" instead of {source_action}"
             lines.append(f"From {start:g}–{end:g} s follow <Video 1>'s timing and camera but perform: "
-                         f"{item['replacement_action']}{contrast}.")
+                         f"{replacement}{contrast}.")
     else:
         if job:
             lines.append(f"Action: {job}")
         for item in adaptations:
+            replacement = item["replacement_action"]
+            if CJK_TEXT.search(str(replacement)):
+                continue
             scale = row["sec"] / (row["t1"] - row["t0"])
-            lines.append(f"From {item['t0'] * scale:g}–{item['t1'] * scale:g} s perform: {item['replacement_action']}.")
+            lines.append(f"From {item['t0'] * scale:g}–{item['t1'] * scale:g} s perform: {replacement}.")
     if generic_carry:
         lines.append(beats.kit_carry_direction(row, size))
     lines.extend(["No on-screen text or subtitles of any kind.", "No price tags or watermarks."])
@@ -778,7 +798,7 @@ def shot_prompt(film: Path, row: dict, mode: str, image_count: int, *, beat_vers
         lines.append(f"<d>{spoken}</d>")
     else:
         lines.append(silent_directive)
-    return "\n".join(lines)
+    return _require_english_outside_dialogue("\n".join(lines))
 
 
 VISUAL_RETRY_CATEGORIES = {

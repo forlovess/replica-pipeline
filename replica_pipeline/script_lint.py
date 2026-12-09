@@ -538,6 +538,16 @@ def extract_dialogue_segments(prompt_text: str) -> list[str]:
     return out
 
 
+def prompt_outside_dialogue(prompt_text: str) -> str:
+    """H3 silent direction text with `<d>...</d>` dialogue segments removed."""
+    return DIALOGUE_RE.sub("", prompt_text or "")
+
+
+def non_dialogue_cjk(prompt_text: str) -> list[str]:
+    """CJK runs that appear outside `<d>...</d>` (illegal silent direction for H3)."""
+    return re.findall(r"[\u3400-\u9fff]+", prompt_outside_dialogue(prompt_text))
+
+
 def check_clause_integrity(text: str) -> list[str]:
     """Detect mid-thought truncated stubs, dangling connectives, and malformed tags."""
     errs: list[str] = []

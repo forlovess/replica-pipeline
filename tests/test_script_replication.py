@@ -888,7 +888,43 @@ class ScriptReplicationTests(unittest.TestCase):
             with self.subTest(phrase=phrase):
                 self.assertNotIn(phrase, prompt)
         self.assertEqual(untranslated, prompt)
+        self.assertEqual(script_lint.non_dialogue_cjk(prompt), [])
         self.assertIsNone(h3_submit.CJK_TEXT.search(prompt.replace(spoken, "")))
+
+    def test_generic_carry_kit_specs_are_english_outside_dialogue(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from replica_pipeline import beats, h3_submit, script_lint, vlm_review
+
+        spoken = "看这款美乐蒂双肩包，日常出门带小物，包里有分区。"
+        row = {
+            "id": "S01", "beat": {"shot_size": "medium_wide", "product_visible": True},
+            "spoken": spoken, "speech_pace": "fast",
+            "job": "Medium wide. Sweep the backpack in from the left and hold its front toward the camera.",
+        }
+        size = {
+            "phrase": "迷你款，正面近正方形，约 26×27×13 cm",
+            "worn_rule": "上身镜按实物与上身比例参考图，包底在腰以上。手持、开袋按近正方形迷你包相对成年前臂和躯干的实际比例。",
+            "user_spec_text": "实物约 26×27×13 cm（宽×高×厚），迷你款，正面近正方形。",
+        }
+        carry = beats.kit_carry_direction(row, size)
+        self.assertIn("bag bottom at or above the waist", carry)
+        self.assertIn("worn-scale reference", carry)
+        self.assertNotRegex(carry, r"(?i)\bcm\b|厘米|\d+\s*[×x]")
+        self.assertEqual(script_lint.non_dialogue_cjk(carry), [])
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            vlm_review.write_json(film / "qa/SIZE-LOCK.json", size)
+            vlm_review.write_json(film / "qa/BRIEF-RULES.json", {"product_name": "Backpack"})
+            prompt = h3_submit.shot_prompt(film, row, "beat", 2, beat_version=8, generic_carry=True)
+        self.assertIn("bag bottom at or above the waist", prompt)
+        self.assertEqual(script_lint.extract_dialogue_segments(prompt), [spoken])
+        self.assertEqual(script_lint.non_dialogue_cjk(prompt), [])
+        self.assertEqual(h3_submit._require_english_outside_dialogue(prompt), prompt)
+        with self.assertRaisesRegex(ValueError, "Chinese outside"):
+            h3_submit._require_english_outside_dialogue(
+                "Silent note 包底在腰以上.\n(S1) <d>看看这款包。</d>")
 
     def test_h3_english_directions_are_translated_once_and_bound_to_the_job(self):
         from pathlib import Path

@@ -514,10 +514,12 @@ class AutorunControlTests(unittest.TestCase):
             }
             write_json(film / automation.PLAN_NAME, {"shots": [row]})
             (film / "prompts/S01.txt").write_text("HOST: 看看这款包。\n", encoding="utf-8")
-            # Kit carry must not reintroduce cm into the generate prompt.
-            carry = __import__("replica_pipeline.beats", fromlist=["kit_carry_direction"]).kit_carry_direction(
-                row, automation.read_strict_json(film / "qa/SIZE-LOCK.json"))
+            # Kit carry must not reintroduce cm or Chinese silent direction into the generate prompt.
+            from replica_pipeline import beats, script_lint
+            carry = beats.kit_carry_direction(row, automation.read_strict_json(film / "qa/SIZE-LOCK.json"))
             self.assertNotRegex(carry, r"(?i)\bcm\b|厘米|\d+\s*[×x]")
+            self.assertEqual(script_lint.non_dialogue_cjk(carry), [])
+            self.assertIn("bag bottom at or above the waist", carry)
             self.assertTrue(automation._rewrite_shot_action(film, "S01", "cm lint", provider="codex"))
             saved = automation.read_strict_json(film / automation.PLAN_NAME)["shots"][0]
             self.assertTrue(saved["prompt_action_rollback"])
@@ -525,6 +527,7 @@ class AutorunControlTests(unittest.TestCase):
             prompt, lint = automation._row_submission_prompt(film, saved)
             self.assertTrue(lint["ok"], lint.get("errors"))
             self.assertNotRegex(prompt, r"(?i)\bcm\b|厘米")
+            self.assertEqual(script_lint.non_dialogue_cjk(prompt), [])
 
     def test_removed_cards_block_short_cut_merges(self):
         for kind in ("title_card", "platform_endcard"):
