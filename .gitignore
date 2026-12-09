@@ -9,3 +9,6 @@ build/
 venv/
 .DS_Store
 *.tmp
+.env
+.env.local
+.env.*.local

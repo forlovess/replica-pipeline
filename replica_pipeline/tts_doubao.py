@@ -71,7 +71,126 @@ class DoubaoTTSError(RuntimeError):
     """Doubao speech endpoint or local fitting failed."""
 
 
+_DOTENV_LOADED = False
+_DOTENV_FILES: tuple[Path, ...] = ()
+
+# Keys accepted from .env / process env for Doubao speech (video-factory + replica aliases).
+_API_KEY_NAMES = (
+    "REPLICA_VOLC_TTS_API_KEY",
+    "VIDEO_FACTORY_VOLC_TTS_API_KEY",
+    "VIDEO_FACTORY_ARK_API_KEY",
+    "ARK_API_KEY",
+    "VOLC_TTS_API_KEY",
+)
+_APP_ID_NAMES = (
+    "REPLICA_VOLC_TTS_APP_ID",
+    "VIDEO_FACTORY_VOLC_TTS_APP_ID",
+    "VOLC_TTS_APP_ID",
+)
+_ACCESS_TOKEN_NAMES = (
+    "REPLICA_VOLC_TTS_ACCESS_TOKEN",
+    "VIDEO_FACTORY_VOLC_TTS_ACCESS_TOKEN",
+    "VOLC_TTS_ACCESS_TOKEN",
+)
+_RESOURCE_ID_NAMES = (
+    "REPLICA_VOLC_TTS_RESOURCE_ID",
+    "VIDEO_FACTORY_VOLC_TTS_RESOURCE_ID",
+    "VOLC_TTS_RESOURCE_ID",
+)
+_BASE_URL_NAMES = (
+    "REPLICA_VOLC_TTS_BASE_URL",
+    "VIDEO_FACTORY_VOLC_TTS_BASE_URL",
+    "VOLC_TTS_BASE_URL",
+)
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+def dotenv_search_paths(*, cwd: Path | None = None) -> list[Path]:
+    """Candidate .env locations: explicit override, repo root, cwd, sibling video-factory."""
+    paths: list[Path] = []
+    override = os.environ.get("REPLICA_DOTENV") or os.environ.get("REPLICA_ENV_FILE")
+    if override and override.strip():
+        paths.append(Path(override).expanduser())
+    root = _repo_root()
+    paths.append(root / ".env")
+    paths.append(root / ".env.local")
+    here = Path(cwd) if cwd is not None else Path.cwd()
+    paths.append(here / ".env")
+    paths.append(here / ".env.local")
+    # Adjacent eclatly video-factory (…/code/replica-pipeline → …/code/eclatly/…)
+    sibling = root.parent / "eclatly" / "services" / "video-factory" / ".env"
+    paths.append(sibling)
+    paths.append(sibling.with_name(".env.local"))
+    # De-dupe while preserving order.
+    seen: set[Path] = set()
+    ordered: list[Path] = []
+    for path in paths:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        ordered.append(resolved)
+    return ordered
+
+
+def _parse_dotenv(text: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if not key or any(char.isspace() for char in key):
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def load_tts_dotenv(*, force: bool = False, paths: list[Path] | None = None) -> tuple[Path, ...]:
+    """Load first existing .env files into os.environ without overriding export'ed values.
+
+    Returns the files that contributed at least one new key. Safe to call repeatedly.
+    """
+    global _DOTENV_LOADED, _DOTENV_FILES
+    if _DOTENV_LOADED and not force:
+        return _DOTENV_FILES
+    loaded: list[Path] = []
+    for path in paths if paths is not None else dotenv_search_paths():
+        if not path.is_file():
+            continue
+        try:
+            payload = _parse_dotenv(path.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+        contributed = False
+        for key, value in payload.items():
+            if key in os.environ and str(os.environ.get(key) or "").strip():
+                continue
+            if not str(value).strip():
+                continue
+            os.environ[key] = value
+            contributed = True
+        if contributed:
+            loaded.append(path)
+    _DOTENV_FILES = tuple(loaded)
+    _DOTENV_LOADED = True
+    return _DOTENV_FILES
+
+
 def _env(*names: str, default: str = "") -> str:
+    load_tts_dotenv()
     for name in names:
         value = os.environ.get(name)
         if value is not None and str(value).strip():
@@ -80,27 +199,18 @@ def _env(*names: str, default: str = "") -> str:
 
 
 def tts_credentials() -> dict[str, str]:
-    """Resolve Agent-Plan Ark key or dedicated Volc app credentials."""
+    """Resolve Agent-Plan Ark key, dedicated Volc TTS API key, or app-id token pair."""
+    load_tts_dotenv()
     return {
-        "api_key": _env("REPLICA_VOLC_TTS_API_KEY", "VIDEO_FACTORY_ARK_API_KEY", "ARK_API_KEY"),
-        "app_id": _env("REPLICA_VOLC_TTS_APP_ID", "VIDEO_FACTORY_VOLC_TTS_APP_ID", "VOLC_TTS_APP_ID"),
-        "access_token": _env(
-            "REPLICA_VOLC_TTS_ACCESS_TOKEN",
-            "VIDEO_FACTORY_VOLC_TTS_ACCESS_TOKEN",
-            "VOLC_TTS_ACCESS_TOKEN",
-        ),
-        "resource_id": _env(
-            "REPLICA_VOLC_TTS_RESOURCE_ID",
-            "VIDEO_FACTORY_VOLC_TTS_RESOURCE_ID",
-            "VOLC_TTS_RESOURCE_ID",
-            default="seed-tts-2.0",
-        ),
+        "api_key": _env(*_API_KEY_NAMES),
+        "app_id": _env(*_APP_ID_NAMES),
+        "access_token": _env(*_ACCESS_TOKEN_NAMES),
+        "resource_id": _env(*_RESOURCE_ID_NAMES, default="seed-tts-2.0"),
         "base_url": _env(
-            "REPLICA_VOLC_TTS_BASE_URL",
-            "VIDEO_FACTORY_VOLC_TTS_BASE_URL",
-            "VOLC_TTS_BASE_URL",
+            *_BASE_URL_NAMES,
             default="https://openspeech.bytedance.com/api/v3/plan/tts/unidirectional",
         ),
+        "dotenv_files": ",".join(str(path) for path in _DOTENV_FILES),
     }
 
 
@@ -109,6 +219,21 @@ def configured() -> bool:
     if creds["app_id"] and creds["access_token"]:
         return True
     return bool(creds["api_key"] and creds["resource_id"] and creds["base_url"])
+
+
+def credential_source_summary() -> dict[str, object]:
+    """Non-secret summary for logs/reports: which .env files and which key *names* hit."""
+    load_tts_dotenv()
+    hits = {
+        "api_key": next((name for name in _API_KEY_NAMES if str(os.environ.get(name) or "").strip()), None),
+        "app_id": next((name for name in _APP_ID_NAMES if str(os.environ.get(name) or "").strip()), None),
+        "access_token": next((name for name in _ACCESS_TOKEN_NAMES if str(os.environ.get(name) or "").strip()), None),
+    }
+    return {
+        "configured": configured(),
+        "dotenv_files": [str(path) for path in _DOTENV_FILES],
+        "env_key_names": {field: name for field, name in hits.items() if name},
+    }
 
 
 def _normalize_gender(traits: dict) -> str | None:

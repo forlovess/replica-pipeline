@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -63,6 +64,51 @@ class FillerAsrTests(unittest.TestCase):
         changed = asr_verify.compare_meaning("这款包很好", "这床包很好", strict_additions=True)
         self.assertEqual(changed["verdict"], "FAIL")
         self.assertTrue(any("changed words:" in issue for issue in changed["issues"]))
+
+
+class DotenvCredentialTests(unittest.TestCase):
+    def test_loads_video_factory_env_aliases_without_shell_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env_path = Path(directory) / ".env"
+            env_path.write_text(
+                "\n".join([
+                    "VIDEO_FACTORY_VOLC_TTS_APP_ID=app-from-dotenv",
+                    "VIDEO_FACTORY_VOLC_TTS_ACCESS_TOKEN=token-from-dotenv",
+                    "VIDEO_FACTORY_VOLC_TTS_RESOURCE_ID=seed-tts-2.0",
+                    "# VIDEO_FACTORY_ARK_API_KEY should also work as speech X-Api-Key",
+                    "VIDEO_FACTORY_ARK_API_KEY=",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            saved = {
+                key: os.environ.pop(key)
+                for key in list(os.environ)
+                if key.startswith(("VIDEO_FACTORY_", "VOLC_TTS_", "REPLICA_VOLC_", "ARK_API_KEY"))
+            }
+            try:
+                tts_doubao._DOTENV_LOADED = False
+                tts_doubao._DOTENV_FILES = ()
+                loaded = tts_doubao.load_tts_dotenv(force=True, paths=[env_path])
+                self.assertEqual([path.resolve() for path in loaded], [env_path.resolve()])
+                self.assertTrue(tts_doubao.configured())
+                summary = tts_doubao.credential_source_summary()
+                self.assertEqual(
+                    [Path(path).resolve() for path in summary["dotenv_files"]],
+                    [env_path.resolve()],
+                )
+                self.assertEqual(summary["env_key_names"]["app_id"], "VIDEO_FACTORY_VOLC_TTS_APP_ID")
+                self.assertEqual(summary["env_key_names"]["access_token"], "VIDEO_FACTORY_VOLC_TTS_ACCESS_TOKEN")
+                # Never expose secret values in the summary payload.
+                blob = json.dumps(summary)
+                self.assertNotIn("token-from-dotenv", blob)
+                self.assertNotIn("app-from-dotenv", blob)
+            finally:
+                for key in list(os.environ):
+                    if key.startswith(("VIDEO_FACTORY_", "VOLC_TTS_", "REPLICA_VOLC_", "ARK_API_KEY")):
+                        os.environ.pop(key, None)
+                os.environ.update(saved)
+                tts_doubao._DOTENV_LOADED = False
+                tts_doubao._DOTENV_FILES = ()
 
 
 class VoiceMatchTests(unittest.TestCase):
