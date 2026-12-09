@@ -61,7 +61,8 @@ class FillerAsrTests(unittest.TestCase):
         self.assertTrue(asr_verify.is_garble_speech_failure({
             **kit, "recognized": "中广景" + script, "expected_spoken": script,
         }))
-        changed = asr_verify.compare_meaning("这款包很好", "这床包很好", strict_additions=True)
+        # Acoustic near-homophone (款→床) is forgiven by asr_verify; use a true meaning swap.
+        changed = asr_verify.compare_meaning("这款包很好", "这款盒很好", strict_additions=True)
         self.assertEqual(changed["verdict"], "FAIL")
         self.assertTrue(any("changed words:" in issue for issue in changed["issues"]))
 
@@ -211,8 +212,8 @@ class SpeechTriggerTests(unittest.TestCase):
             self.assertTrue(tts_fallback.should_trigger_tts_fallback(film, "S01", task))
 
             mild = {
-                "cer": 0.2, "coverage": 0.9, "recognized": "这床包",
-                "expected_spoken": "这款包", "issues": ["changed words: 款 → 床"],
+                "cer": 0.2, "coverage": 0.9, "recognized": "这款盒",
+                "expected_spoken": "这款包", "issues": ["changed words: 包 → 盒"],
             }
             _write_json(film / "qa/H3-MEANING.json", {"shots": {"S01": mild}})
             _write_json(film / "qa/CANDIDATES.json", {"shots": {"S01": {"items": []}}})

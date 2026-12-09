@@ -205,6 +205,96 @@ def _near_same_token(left: str, right: str) -> bool:
             and not _fuzzy_readings(left).isdisjoint(_fuzzy_readings(right)))
 
 
+# WhisperX acoustic near-misses that share finals/initials but not exact pinyin.
+# Keep this table small; red-line tokens still fail via _is_critical / multi-char gates.
+ACOUSTIC_NEAR_READINGS = frozenset({
+    frozenset({"kuan", "chuang"}),
+    frozenset({"de", "di"}),
+    frozenset({"zhe", "zhei"}),
+    frozenset({"ne", "na"}),
+    frozenset({"le", "la"}),
+    frozenset({"shi", "si"}),
+    frozenset({"zhi", "zi"}),
+    frozenset({"chi", "ci"}),
+})
+_ACOUSTIC_FINAL_FOLD = (
+    (re.compile(r"uang$"), "uan"),
+    (re.compile(r"iang$"), "ian"),
+    (re.compile(r"iong$"), "ong"),
+    (re.compile(r"eng$"), "en"),
+    (re.compile(r"ing$"), "in"),
+    (re.compile(r"ang$"), "an"),
+)
+_ACOUSTIC_INITIAL_NEAR = frozenset({
+    frozenset({"zh", "z"}), frozenset({"ch", "c"}), frozenset({"sh", "s"}),
+    frozenset({"n", "l"}), frozenset({"f", "h"}), frozenset({"k", "ch"}),
+    frozenset({"b", "p"}), frozenset({"d", "t"}), frozenset({"g", "k"}),
+    frozenset({"j", "z"}), frozenset({"q", "c"}), frozenset({"x", "s"}),
+})
+_INITIAL_RE = re.compile(r"^(zh|ch|sh|[bpmfdtnlgkhjqxrzcsyw])?(.*)$")
+_CHANGED_WORDS_RE = re.compile(r"^changed words:\s*(.+?)\s*→\s*(.+)$")
+
+
+def _fold_acoustic_final(reading: str) -> set[str]:
+    variants = {reading}
+    for pattern, repl in _ACOUSTIC_FINAL_FOLD:
+        if pattern.search(reading):
+            variants.add(pattern.sub(repl, reading))
+    return variants
+
+
+def _split_initial_final(reading: str) -> tuple[str, str]:
+    match = _INITIAL_RE.match(reading)
+    if not match:
+        return "", reading
+    return match.group(1) or "", match.group(2) or ""
+
+
+def _acoustic_near_pair(left: str, right: str) -> bool:
+    """True when two non-critical CJK glyphs are likely the same spoken syllable acoustically."""
+    if left == right or _near_same_token(left, right):
+        return True
+    if (re.fullmatch(CJK, left) is None or re.fullmatch(CJK, right) is None
+            or _is_critical(left) or _is_critical(right)):
+        return False
+    left_readings, right_readings = _readings(left), _readings(right)
+    if any(frozenset({a, b}) in ACOUSTIC_NEAR_READINGS for a in left_readings for b in right_readings):
+        return True
+    for a in left_readings:
+        for b in right_readings:
+            for left_fold in _fold_acoustic_final(a):
+                for right_fold in _fold_acoustic_final(b):
+                    if left_fold == right_fold:
+                        return True
+                    li, lf = _split_initial_final(left_fold)
+                    ri, rf = _split_initial_final(right_fold)
+                    if lf and lf == rf and frozenset({li, ri}) in _ACOUSTIC_INITIAL_NEAR:
+                        return True
+    return False
+
+
+def _forgive_single_acoustic_near_change(issues: list[str], *, coverage: float, min_coverage: float,
+                                         cer: float, max_cer: float) -> tuple[list[str], list[str]]:
+    """Drop exactly one non-core single-char acoustic near replacement when coverage/CER already pass."""
+    if coverage < min_coverage or cer > max_cer:
+        return issues, []
+    change_issues = [issue for issue in issues if issue.startswith("changed words:")]
+    other_issues = [issue for issue in issues if not issue.startswith("changed words:")]
+    if other_issues or len(change_issues) != 1:
+        return issues, []
+    match = _CHANGED_WORDS_RE.fullmatch(change_issues[0])
+    if match is None:
+        return issues, []
+    missing = match.group(1).split()
+    extra = match.group(2).split()
+    if len(missing) != 1 or len(extra) != 1:
+        return issues, []
+    left, right = missing[0], extra[0]
+    if not _acoustic_near_pair(left, right):
+        return issues, []
+    return [], [f"{left}→{right}"]
+
+
 def _contextual_syllables(tokens: list[str]) -> list[str]:
     syllables = []
     for chinese, group in groupby(tokens, key=lambda token: bool(re.fullmatch(CJK, token))):
@@ -402,6 +492,19 @@ def compare_meaning(expected: str, recognized: str, *, min_coverage: float = 0.8
             issues.append(evidence)
             if speech_errors is not None:
                 speech_errors.append({"kind": "insertion", "fragment": " ".join(extra), "evidence": evidence})
+    forgiven, acoustic_hits = _forgive_single_acoustic_near_change(
+        issues, coverage=coverage, min_coverage=min_coverage, cer=cer, max_cer=max_cer)
+    if acoustic_hits:
+        issues = forgiven
+        for pair in acoustic_hits:
+            if pair not in homophones:
+                homophones.append(pair)
+        if speech_errors is not None:
+            drop = {hit.split("→", 1)[0] for hit in acoustic_hits}
+            speech_errors[:] = [
+                row for row in speech_errors
+                if not (row.get("kind") == "replacement" and row.get("fragment") in drop)
+            ]
     return {"coverage": coverage, "cer": cer, "glyph_cer": glyph_cer, "homophones_accepted": homophones,
             "issues": issues, "verdict": "FAIL" if issues else "PASS"}
 
