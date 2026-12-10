@@ -3479,7 +3479,41 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                     except ImportError:
                         from automation import mark_shot_passed
                     mark_shot_passed(film, sid, stage="h3_video")
-                continue
+                    continue
+                # Hard-cap isolates: still try duration-grid keep / mild native keep / subclip
+                # best-effort so a gate relaxation can recover without reburning H3 quota.
+                try:
+                    if _try_accept_duration_grid_take(film, sid, provider=provider):
+                        log(sid, "DURATION_KEEP", f"H3-grid/trimable overrun accepted for {sid}")
+                        _clear_shot_failure(path, report, sid)
+                        try:
+                            from .automation import mark_shot_passed
+                        except ImportError:
+                            from automation import mark_shot_passed
+                        mark_shot_passed(film, sid, stage="h3_video")
+                        continue
+                except (AttemptFailed, ShotStopped, PollPending, ReviewSchemaError, OSError, ValueError,
+                        KeyError, TypeError, subprocess.SubprocessError) as keep_exc:
+                    log(sid, "DURATION_KEEP", f"failed-isolate keep skipped: {keep_exc}")
+                try:
+                    best = apply_h3_best_effort(film, sid, provider=provider)
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError,
+                        subprocess.SubprocessError) as best_exc:
+                    log(sid, "H3_BEST_EFFORT", f"failed-isolate keep failed: {best_exc}")
+                    best = None
+                if best and best.get("ok"):
+                    log(sid, "H3_BEST_EFFORT",
+                        f"coverage={best.get('coverage')} cer={best.get('cer')}")
+                    _clear_shot_failure(path, report, sid)
+                    continue
+                # Subclip plans: re-enter the chain so mild ASR keep / stitch can finish.
+                task_probe = film / "tasks" / f"{sid}.task.json"
+                probe = read_strict_json(task_probe) if task_probe.is_file() else {}
+                if _pending_task(film, sid, probe):
+                    continue
+                if _current_subclip_plan(film, row) is None:
+                    continue
+                # Fall through into the normal generation path below.
             if not accepted_shot_errors(film, row):
                 skipped.append(sid)
                 _clear_shot_failure(path, report, sid)

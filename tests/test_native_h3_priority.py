@@ -328,6 +328,51 @@ class H3BestEffortTests(unittest.TestCase):
                     planned_parts=[2.0, 3.0], asr_passed={1, 2}, retryable={1, 2},
                 )
 
+    def test_failed_isolate_retries_duration_keep_before_skip(self):
+        """AUTORUN failed isolates must still try duration-grid keep after gate relax."""
+        from replica_pipeline import h3_submit
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            for folder in ("shots", "tasks", "qa"):
+                (film / folder).mkdir(parents=True, exist_ok=True)
+            _write(film / "qa" / "AUTORUN.json", {
+                "film": str(film), "verdict": "FAIL", "shots": {
+                    "S03": {"status": "failed", "video_status": "failed", "video_attempts": 4},
+                },
+            })
+            _write(film / "qa" / "SHOT-FAILURES.json", {"shots": {}})
+            video = film / "shots" / "S03.mp4"
+            _silent_mp4(video, sec=1.625)
+            digest = file_sha256(video)
+            _write(film / "tasks" / "S03.task.json", {
+                "shot": "S03", "acceptance": "FAIL", "failure_categories": ["duration"],
+                "acceptance_error": "S03: decoded duration 1.625s disagrees with 0.958333s",
+                "state": "NEEDS_ACCEPTANCE", "download_sha256": digest, "sha256": digest,
+                "file": str(video),
+            })
+            row = {
+                "id": "S03", "sec": 0.958333, "spoken": "开箱", "role": "HOST",
+                "beat": {"t0": 0.0, "t1": 0.958333, "shot_size": "medium", "product_visible": True},
+                "closeness": "other", "generation_mode": {"mode": "beat"},
+            }
+            with patch.object(h3_submit, "_submission_lock",
+                              side_effect=lambda _film: __import__("contextlib").nullcontext()), \
+                    patch.object(h3_submit, "pipeline_require", return_value=None), \
+                    patch.object(h3_submit, "_plan_rows", return_value=[row]), \
+                    patch.object(h3_submit, "active_task_guard", return_value=None), \
+                    patch.object(h3_submit, "motion_config",
+                                 return_value={"h3_size": {"width": 480, "height": 864}}), \
+                    patch.object(h3_submit, "accepted_shot_errors", return_value=["duration"]), \
+                    patch.object(h3_submit, "_try_accept_duration_grid_take", return_value=True) as keep, \
+                    patch.object(h3_submit, "apply_h3_best_effort") as best, \
+                    patch.object(h3_submit, "load_candidates", return_value={"shots": {}}), \
+                    patch("replica_pipeline.automation.mark_shot_passed") as marked:
+                result = h3_submit.generate(film, shots=["S03"], provider="auto")
+            keep.assert_called_once()
+            best.assert_not_called()
+            marked.assert_called()
+            self.assertTrue(result.get("ok"))
+
     def test_subclip_best_effort_accepts_mild_asr_take(self):
         from replica_pipeline import h3_submit
         with tempfile.TemporaryDirectory() as directory:
