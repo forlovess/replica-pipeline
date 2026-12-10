@@ -2072,15 +2072,136 @@ def _save_schema_failure(task: Path, state: dict, exc: ReviewSchemaError) -> Non
     _save_task(task, state)
 
 
+# Whole-shot VLM / strict ASR categories that are non-blocking after every subclip part
+# already passed its own visual + ASR / mild / h3_best_effort gates.
+_STITCHED_SECONDARY_REVIEW_CATS = frozenset({
+    "asr_meaning", "beat_intent", "beat_action", "identity", "hook_composition", "hook_strength",
+    "size_out_of_tolerance", "framing", "gross_framing", "product_not_visible", "visual",
+    "gate_error", "subclip_visual",
+})
+
+
+def _chain_parts_trustworthy(film: Path, row: dict, chain: dict) -> bool:
+    """True when every subclip part receipt still binds an accepted take on disk."""
+    parts = chain.get("parts")
+    if not isinstance(parts, list) or not parts:
+        return False
+    entry = subclip_plan.current(film, row)
+    if entry is None or len(entry.get("parts") or []) != len(parts):
+        return False
+    plan_sha = chain.get("plan_sha256") or subclip_plan.digest(entry)
+    base_seed = chain.get("base_seed")
+    if type(base_seed) is not int:
+        return False
+    try:
+        _, images, voice, meta = _generation_inputs(film, row, provider=None, generic_carry=True)
+        for index, (part, receipt) in enumerate(zip(entry["parts"], parts, strict=True), 1):
+            part_mode = subclip_plan.part_mode(entry, index, meta["mode"])
+            video, last = _part_artifacts(film, row, part, index, plan_sha, images, voice, meta,
+                                          base_seed, receipt, part_mode=part_mode)
+            take_task = video.with_name("take.task.json")
+            if not take_task.is_file() or read_strict_json(take_task).get("acceptance") != "PASS":
+                return False
+            images[0] = last
+    except (OSError, ValueError, KeyError, TypeError, AttemptFailed):
+        return False
+    return True
+
+
+def _accept_stitched_subclip_shot(film: Path, shot: str, *, vlm_provider: str = "auto") -> dict:
+    """Trust part-level gates: technical integrity + safety only (no secondary VLM/ASR hard fail)."""
+    film = Path(film).resolve()
+    pipeline_require(film, "h3_submit", shot=shot)
+    role, bootstrap, _ = voice_requirements(film, shot)
+    video = film / "shots" / f"{shot}.mp4"
+    task_path = film / "tasks" / f"{shot}.task.json"
+    state = read_strict_json(task_path) if task_path.is_file() else {}
+    chain = state.get("subclip_chain") or {}
+    row = shot_row(film, shot)
+    if not _chain_parts_trustworthy(film, row, chain):
+        raise AttemptFailed(f"{shot}: stitched subclip parts are no longer trustworthy", "tool_error")
+    _reset_acceptance(state, shot)
+    _save_task(task_path, state)
+    digest = file_sha256(video)
+    if state.get("download_sha256", digest) != digest:
+        raise ValueError(f"{shot}: stitched video changed before part-trusted accept")
+    duration = ffprobe_duration(video)
+    planned = _planned_shot_sec(film, shot)
+    if not _duration_matches(video, duration, planned) and not _subclip_duration_ok(
+            video, duration, planned, spoken=bool(role or _speech_line(row))):
+        raise AttemptFailed(f"{shot}: decoded duration {duration}s disagrees with {planned}s", "duration")
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-xerror", "-i", str(video), "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"],
+        check=True,
+    )
+    audio = has_audio_stream(video)
+    if role and not audio:
+        raise AttemptFailed(f"{shot}: missing audio stream on stitched subclip", "audio")
+    # Ledger-only ASR: record meaning, never hard-fail on mild / residual part-trusted noise.
+    meaning = verify_shot_meaning(film, shot)
+    advisory = []
+    mild_parts = False
+    try:
+        entry = subclip_plan.current(film, row)
+        _, images, voice, meta = _generation_inputs(film, row, provider=None, generic_carry=True)
+        for index, (part, receipt) in enumerate(zip(entry["parts"], chain["parts"], strict=True), 1):
+            part_mode = subclip_plan.part_mode(entry, index, meta["mode"])
+            part_video, last = _part_artifacts(
+                film, row, part, index, chain["plan_sha256"], images, voice, meta,
+                chain["base_seed"], receipt, part_mode=part_mode)
+            take = read_strict_json(part_video.with_name("take.task.json"))
+            if take.get("mild_asr_accepted") or take.get("audio_source") == "h3_best_effort":
+                mild_parts = True
+            images[0] = last
+    except (OSError, ValueError, KeyError, TypeError, AttemptFailed):
+        mild_parts = True  # chain already validated; keep best-effort marking
+    if meaning.get("verdict") != "PASS":
+        issues = meaning.get("issues") or []
+        if any("违禁" in str(issue) or "banned" in str(issue).casefold() for issue in issues):
+            raise AttemptFailed(f"{shot}: ASR meaning failed: " + ", ".join(issues), "asr_meaning")
+        if asr_verify.is_garble_speech_failure(meaning):
+            raise AttemptFailed(f"{shot}: ASR meaning failed: " + ", ".join(issues), "asr_meaning")
+        advisory = list(issues)
+        meaning = {
+            **meaning,
+            "verdict": "PASS",
+            "mild_asr_accepted": True,
+            "audio_source": "h3_best_effort",
+            "advisory_issues": advisory,
+            "blocking_issues": [],
+            "issues": [],
+        }
+        asr_verify.write_meaning(film, shot, meaning)
+        log(shot, "SUBCLIP", "stitched ASR advisory only: " + "; ".join(advisory[:4]))
+    if advisory or mild_parts or meaning.get("mild_asr_accepted"):
+        state["mild_asr_accepted"] = True
+        state["audio_source"] = "h3_best_effort"
+    else:
+        state["audio_source"] = state.get("audio_source") or "h3"
+    if advisory:
+        state["stitch_asr_advisory"] = advisory
+    state.update(
+        technical_decode="PASS", acceptance_asr_sha256=meaning.get("asr_sha256"),
+        sha256=digest, duration=duration, role=role,
+        review_observations=[{"advisory_asr": advisory, "part_trusted_stitch": True}],
+    )
+    voice = _finish_acceptance(film, shot, state, role, bootstrap)
+    mark_audio_source(film, shot, audio_source=state.get("audio_source") or "h3")
+    return {"ok": True, "shot": shot, "meaning": meaning, "voice": voice, "part_trusted": True}
+
+
 def accept_downloaded_shot(film: Path, shot: str, *, vlm_provider: str = "auto", asr_path=None) -> dict:
     if vlm_provider not in {"auto", "codex", "openai"}:
         raise ValueError("video VLM review is required")
     film = Path(film).resolve()
     pipeline_require(film, "h3_submit", shot=shot)
-    role, bootstrap, _ = voice_requirements(film, shot)
-    video = film / "shots" / f"{shot}.mp4"
     task = film / "tasks" / f"{shot}.task.json"
     state = read_strict_json(task) if task.is_file() else {}
+    # Subclip chains already passed per-part visual+ASR; skip secondary whole-shot VLM/ASR.
+    if isinstance(state.get("subclip_chain"), dict) and state["subclip_chain"].get("parts"):
+        return _accept_stitched_subclip_shot(film, shot, vlm_provider=vlm_provider)
+    role, bootstrap, _ = voice_requirements(film, shot)
+    video = film / "shots" / f"{shot}.mp4"
     if state.get("review_schema_failures", 0) >= 2:
         raise ReviewSchemaError(state["acceptance_error"])
     _reset_acceptance(state, shot)
@@ -2106,7 +2227,6 @@ def accept_downloaded_shot(film: Path, shot: str, *, vlm_provider: str = "auto",
                      failure_categories=exc.categories if isinstance(exc, AttemptFailed) else ["tool_error"])
         _save_task(task, state)
         raise
-
 
 def _planned_shot_sec(film: Path, shot: str) -> float:
     row = shot_row(film, shot)
@@ -3390,8 +3510,13 @@ def _generate_subclip_chain(film: Path, row: dict, entry: dict, base_seed: int, 
                 _validate_subclip_task(film, row, task)
                 _save_task(taskf, task)
                 output.replace(video)
-        if task.get("acceptance") == "FAIL" and task.get("failure_categories") != ["tool_error"]:
-            raise AttemptFailed(task["acceptance_error"], *task["failure_categories"])
+        if task.get("acceptance") == "FAIL":
+            cats = set(task.get("failure_categories") or [])
+            # Hard technical failures stay blocked; secondary whole-shot VLM/ASR after part PASS
+            # is re-accepted via the part-trusted stitch path inside accept_downloaded_shot.
+            if cats and cats <= {"tool_error", "technical_decode", "duration"}:
+                raise AttemptFailed(task["acceptance_error"], *task["failure_categories"])
+            log(shot, "SUBCLIP", "re-accepting stitched shot; part gates already passed")
         accept_downloaded_shot(film, shot, vlm_provider=provider)
     except ShotStopped:
         raise

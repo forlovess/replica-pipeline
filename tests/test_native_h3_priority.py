@@ -373,6 +373,69 @@ class H3BestEffortTests(unittest.TestCase):
             marked.assert_called()
             self.assertTrue(result.get("ok"))
 
+    def test_stitched_subclip_skips_secondary_vlm_asr(self):
+        """After every part PASS, stitch accept must not re-run strict whole-shot VLM/ASR."""
+        from replica_pipeline import h3_submit
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            for folder in ("shots", "tasks", "qa/asr", "prompts"):
+                (film / folder).mkdir(parents=True, exist_ok=True)
+            video = film / "shots" / "S05.mp4"
+            _silent_mp4(video, sec=4.0)
+            digest = file_sha256(video)
+            chain = {
+                "plan_sha256": "p" * 64, "base_seed": 83,
+                "parts": [{"attempt": 0, "task_sha256": "a" * 64},
+                          {"attempt": 1, "task_sha256": "b" * 64}],
+            }
+            _write(film / "tasks" / "S05.task.json", {
+                "shot": "S05", "acceptance": "FAIL",
+                "failure_categories": ["asr_meaning", "identity"],
+                "acceptance_error": "S05: ASR meaning failed: changed words: 绒 → 乳",
+                "state": "NEEDS_ACCEPTANCE", "download_sha256": digest, "sha256": digest,
+                "file": str(video), "subclip_chain": chain, "generation_version": 15,
+                "generic_carry": True, "h3_size": {"width": 480, "height": 864},
+            })
+            meaning = {
+                "verdict": "FAIL", "issues": ["changed words: 绒 → 乳", "added spoken words: 人"],
+                "blocking_issues": [{"check": "asr_meaning", "evidence": "changed words: 绒 → 乳"}],
+                "minor_issues": [], "unknown_checks": [], "coverage": 0.95, "cer": 0.05,
+                "policy_version": 1, "policy_sha256": "p" * 64, "asr_sha256": "c" * 64,
+                "video_sha256": digest, "expected_spoken": "毛绒", "recognized": "毛乳人",
+            }
+            with patch.object(h3_submit, "pipeline_require", return_value=None), \
+                    patch.object(h3_submit, "voice_requirements", return_value=("HOST", "S01", None)), \
+                    patch.object(h3_submit, "shot_row", return_value={
+                        "id": "S05", "sec": 4.0, "spoken": "毛绒", "role": "HOST",
+                        "beat": {"t0": 0, "t1": 4}, "closeness": "other",
+                    }), \
+                    patch.object(h3_submit, "_chain_parts_trustworthy", return_value=True), \
+                    patch.object(h3_submit, "_planned_shot_sec", return_value=4.0), \
+                    patch.object(h3_submit, "_duration_matches", return_value=True), \
+                    patch.object(h3_submit, "has_audio_stream", return_value=True), \
+                    patch.object(h3_submit, "verify_shot_meaning", return_value=meaning), \
+                    patch.object(h3_submit, "review_shot") as review, \
+                    patch.object(h3_submit, "_check_downloaded_shot") as strict, \
+                    patch.object(h3_submit, "mark_audio_source", return_value=None), \
+                    patch.object(asr_verify, "write_meaning", return_value=None), \
+                    patch.object(asr_verify, "is_garble_speech_failure", return_value=False):
+                    def fake_finish(film_path, shot_id, state, role, bootstrap):
+                        state.update(acceptance="PASS", state="DOWNLOADED",
+                                     file=str(film_path / "shots" / f"{shot_id}.mp4"))
+                        h3_submit._save_task(film_path / "tasks" / f"{shot_id}.task.json", state)
+                        return None
+
+                    with patch.object(h3_submit, "_finish_acceptance", side_effect=fake_finish):
+                        result = h3_submit.accept_downloaded_shot(film, "S05", vlm_provider="auto")
+            review.assert_not_called()
+            strict.assert_not_called()
+            self.assertTrue(result["ok"])
+            self.assertTrue(result.get("part_trusted"))
+            accepted = json.loads((film / "tasks" / "S05.task.json").read_text())
+            self.assertEqual(accepted["acceptance"], "PASS")
+            self.assertEqual(accepted["audio_source"], "h3_best_effort")
+            self.assertTrue(accepted["mild_asr_accepted"])
+
     def test_subclip_reuses_prior_mild_pass_across_scope_drift(self):
         """When part_modes/prompt digest drifts, still reuse a prior mild PASS take."""
         from replica_pipeline import h3_submit, subclip_plan

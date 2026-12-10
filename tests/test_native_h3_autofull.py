@@ -88,8 +88,21 @@ class AcousticNearHomophoneTests(unittest.TestCase):
     def test_mild_single_char_helper(self):
         self.assertTrue(asr_verify.is_mild_single_char_asr_issues(["changed words: 商 → 沙"]))
         self.assertTrue(asr_verify.is_mild_single_char_asr_issues(["added spoken words: 节"]))
+        self.assertTrue(asr_verify.is_mild_single_char_asr_issues(
+            ["changed words: 绒 → 乳", "added spoken words: 人"]))
         self.assertFalse(asr_verify.is_mild_single_char_asr_issues(
             ["changed words: 商 → 沙", "number or negation changed"]))
+
+    def test_rong_ru_and_edge_pad_pass(self):
+        # Same-onset WhisperX drift + trailing redundant glyph (night-batch S05).
+        result = asr_verify.compare_meaning(
+            "你会怎么搭？包上两团毛绒挺俏皮",
+            "你会怎么搭？包上两团毛乳挺俏皮人",
+            strict_additions=True,
+        )
+        self.assertEqual(result["verdict"], "PASS", result)
+        self.assertIn("绒→乳", result["homophones_accepted"])
+        self.assertTrue(asr_verify._acoustic_near_pair("绒", "乳"))
 
     def test_short_line_edge_garble_passes(self):
         # 3-glyph lines keep full coverage when WhisperX pads a 2-char garble prefix.

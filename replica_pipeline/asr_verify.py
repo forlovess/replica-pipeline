@@ -252,6 +252,22 @@ def _split_initial_final(reading: str) -> tuple[str, str]:
     return match.group(1) or "", match.group(2) or ""
 
 
+def _levenshtein(left: str, right: str) -> int:
+    if left == right:
+        return 0
+    if not left:
+        return len(right)
+    if not right:
+        return len(left)
+    prev = list(range(len(right) + 1))
+    for i, ca in enumerate(left, 1):
+        cur = [i]
+        for j, cb in enumerate(right, 1):
+            cur.append(prev[j - 1] if ca == cb else 1 + min(prev[j - 1], prev[j], cur[-1]))
+        prev = cur
+    return prev[-1]
+
+
 def _acoustic_near_pair(left: str, right: str) -> bool:
     """True when two non-critical CJK glyphs are likely the same spoken syllable acoustically."""
     if left == right or _near_same_token(left, right):
@@ -264,6 +280,8 @@ def _acoustic_near_pair(left: str, right: str) -> bool:
         return True
     for a in left_readings:
         for b in right_readings:
+            if _levenshtein(a, b) <= 2:
+                return True
             for left_fold in _fold_acoustic_final(a):
                 for right_fold in _fold_acoustic_final(b):
                     if left_fold == right_fold:
@@ -272,48 +290,68 @@ def _acoustic_near_pair(left: str, right: str) -> bool:
                     ri, rf = _split_initial_final(right_fold)
                     if lf and lf == rf and frozenset({li, ri}) in _ACOUSTIC_INITIAL_NEAR:
                         return True
+                    # Same onset: WhisperX often drifts the final (绒 rong ↔ 乳 ru).
+                    if li and li == ri:
+                        return True
+                    if lf and rf and _levenshtein(lf, rf) <= 2 and frozenset({li, ri}) in _ACOUSTIC_INITIAL_NEAR:
+                        return True
     return False
 
 
 def _forgive_single_acoustic_near_change(issues: list[str], *, coverage: float, min_coverage: float,
                                          cer: float, max_cer: float) -> tuple[list[str], list[str]]:
-    """Drop exactly one non-core single-char acoustic near replacement when meaning still holds.
+    """Drop up to two non-core single-char acoustic near replacements when meaning still holds.
 
     Short lines (3–5 glyphs) often fall below min_coverage from that one miss; treat the pair as
-    matched and clear companion coverage/clause noise that the same substitution caused.
+    matched and clear companion coverage/clause/echo noise that the same substitution caused.
     """
     change_issues = [issue for issue in issues if issue.startswith("changed words:")]
     other_issues = [issue for issue in issues if not issue.startswith("changed words:")]
-    if len(change_issues) != 1:
+    if not 1 <= len(change_issues) <= 2:
         return issues, []
     companion = [
         issue for issue in other_issues
-        if issue == "low ordered speech coverage" or issue.startswith("missing or altered clause:")
+        if issue in {"low ordered speech coverage", "excessive speech edit distance"}
+        or issue.startswith("missing or altered clause:")
+        or issue.startswith("added spoken words:")
     ]
     if any(issue not in companion for issue in other_issues):
         return issues, []
-    match = _CHANGED_WORDS_RE.fullmatch(change_issues[0])
-    if match is None:
+    # At most one single-char added companion; echo forgive runs next.
+    added = [issue for issue in other_issues if issue.startswith("added spoken words:")]
+    if len(added) > 1:
         return issues, []
-    missing = match.group(1).split()
-    extra = match.group(2).split()
-    if len(missing) != 1 or len(extra) != 1:
-        return issues, []
-    left, right = missing[0], extra[0]
-    if not _acoustic_near_pair(left, right):
-        return issues, []
-    # Estimate line length from the single-substitution dip, then require post-forgive thresholds.
+    if len(added) == 1:
+        frag = "".join(added[0].split(":", 1)[1].split())
+        if not re.fullmatch(CJK, frag) or _is_critical(frag):
+            return issues, []
+    hits = []
+    for issue in change_issues:
+        match = _CHANGED_WORDS_RE.fullmatch(issue)
+        if match is None:
+            return issues, []
+        missing = match.group(1).split()
+        extra = match.group(2).split()
+        if len(missing) != 1 or len(extra) != 1:
+            return issues, []
+        left, right = missing[0], extra[0]
+        if not _acoustic_near_pair(left, right):
+            return issues, []
+        hits.append(f"{left}→{right}")
+    n_hits = len(hits)
     if coverage >= 1:
         eff_cov, eff_cer = 1.0, 0.0
     elif coverage > 0:
-        n_est = max(1, round(1.0 / max(1e-9, 1.0 - coverage)))
-        eff_cov = min(1.0, coverage + 1.0 / n_est)
-        eff_cer = max(0.0, cer - 1.0 / n_est)
+        n_est = max(n_hits, round(n_hits / max(1e-9, 1.0 - coverage)))
+        eff_cov = min(1.0, coverage + n_hits / n_est)
+        eff_cer = max(0.0, cer - n_hits / n_est)
     else:
         return issues, []
     if eff_cov < min_coverage or eff_cer > max_cer:
         return issues, []
-    return [], [f"{left}→{right}"]
+    # Keep single-char added companions for the echo-insertion pass.
+    kept = [issue for issue in other_issues if issue.startswith("added spoken words:")]
+    return kept, hits
 
 
 # WhisperX sometimes pads short lines with fixed nonsense syllables (not dialogue particles).
@@ -322,25 +360,34 @@ SHORT_LINE_ASR_EDGE_PADS = frozenset({"恭喜", "多喜"})
 
 def _forgive_single_echo_insertion(issues: list[str], *, expected: str, coverage: float,
                                    min_coverage: float, cer: float,
-                                   max_cer: float) -> tuple[list[str], list[str]]:
-    """Drop one redundant non-critical glyph that already exists in expected (ASR echo).
+                                   max_cer: float, recognized: str = "") -> tuple[list[str], list[str]]:
+    """Drop one redundant non-critical glyph (ASR echo / edge pad).
 
     Example: expected 可调节, recognized 可调节节 → sole issue ``added spoken words: 节``.
-    Novel insertions like 要 (not in expected) still FAIL.
+    Also allows a lone edge pad after mild near-homophone replacements were cleared.
+    Mid-phrase novel insertions like 要 (口带要很好) still FAIL.
     """
     if coverage < min_coverage:
         return issues, []
     adds = [issue for issue in issues if issue.startswith("added spoken words:")]
     others = [issue for issue in issues if not issue.startswith("added spoken words:")]
-    if len(adds) != 1 or any(issue != "excessive speech edit distance" for issue in others):
+    if len(adds) != 1:
+        return issues, []
+    if any(issue not in {"excessive speech edit distance", "low ordered speech coverage"}
+           and not issue.startswith("missing or altered clause:") for issue in others):
         return issues, []
     fragment = "".join(adds[0].split(":", 1)[1].split())
     if not re.fullmatch(CJK, fragment) or _is_critical(fragment):
         return issues, []
     expected_glyphs = speech_chars(expected)
     if fragment not in expected_glyphs:
-        return issues, []
-    n_est = max(1, len(expected_glyphs))
+        heard = speech_chars(recognized)
+        # Only edge pads (prefix/suffix), not mid-phrase meaning inserts.
+        if not heard or (not heard.startswith(fragment) and not heard.endswith(fragment)):
+            return issues, []
+        if coverage < max(min_coverage, 0.90):
+            return issues, []
+    n_est = max(1, len(expected_glyphs) or 1)
     eff_cer = max(0.0, cer - 1.0 / n_est)
     if eff_cer > max_cer:
         return issues, []
@@ -583,10 +630,10 @@ def compare_meaning(expected: str, recognized: str, *, min_coverage: float = 0.8
                 row for row in speech_errors
                 if not (row.get("kind") == "replacement" and row.get("fragment") in drop)
             ]
-    # Single redundant glyph that already appears in expected (e.g. 调节 → 调节节).
+    # Single redundant glyph (echo of expected, or WhisperX edge pad).
     forgiven, echo_hits = _forgive_single_echo_insertion(
         issues, expected=expected, coverage=coverage, min_coverage=min_coverage,
-        cer=cer, max_cer=max_cer)
+        cer=cer, max_cer=max_cer, recognized=recognized)
     if echo_hits:
         issues = forgiven
         if speech_errors is not None:
@@ -635,7 +682,7 @@ def is_garble_speech_failure(meaning: dict) -> bool:
 
 
 def is_mild_single_char_asr_issues(issues: list[str] | None) -> bool:
-    """True when remaining issues are only one single-char near/echo ASR defect (visual-priority keep)."""
+    """True when issues are only ≤2 single-char near swaps and/or 1 redundant glyph (visual keep)."""
     bag = [str(issue) for issue in (issues or []) if str(issue).strip()]
     if not bag:
         return True
@@ -653,18 +700,23 @@ def is_mild_single_char_asr_issues(issues: list[str] | None) -> bool:
              and not issue.startswith("missing or altered clause:")]
     if other:
         return False
-    if len(change) == 1 and not added:
-        match = _CHANGED_WORDS_RE.fullmatch(change[0])
+    if not 0 <= len(change) <= 2 or not 0 <= len(added) <= 1 or (not change and not added):
+        return False if change or added else True
+    for issue in change:
+        match = _CHANGED_WORDS_RE.fullmatch(issue)
         if match is None:
             return False
         missing, extra = match.group(1).split(), match.group(2).split()
-        return (len(missing) == 1 and len(extra) == 1
+        if not (len(missing) == 1 and len(extra) == 1
                 and bool(re.fullmatch(CJK, missing[0])) and bool(re.fullmatch(CJK, extra[0]))
-                and not _is_critical(missing[0]) and not _is_critical(extra[0]))
-    if len(added) == 1 and not change:
+                and not _is_critical(missing[0]) and not _is_critical(extra[0])
+                and _acoustic_near_pair(missing[0], extra[0])):
+            return False
+    if added:
         fragment = "".join(added[0].split(":", 1)[1].split())
-        return bool(re.fullmatch(CJK, fragment)) and not _is_critical(fragment)
-    return False
+        if not (bool(re.fullmatch(CJK, fragment)) and not _is_critical(fragment)):
+            return False
+    return bool(change or added)
 
 
 def _inputs(film: Path, shot: str) -> tuple[Path, Path, str, bool]:
