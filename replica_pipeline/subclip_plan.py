@@ -282,6 +282,11 @@ def _replay_handoff_repair(film: Path, row: dict, entry: dict, parts: list[dict]
 
 def compare_part_asr(part: dict, asr: Path, shot: str, video_sha: str) -> dict:
     expected = compile_shot_text(part["spoken"])["spoken"]
+    try:
+        from .spoken_normalize import normalize_spoken
+    except ImportError:
+        from spoken_normalize import normalize_spoken
+    expected = normalize_spoken(expected)
     recognized = _read_transcript(asr, shot, video_sha=video_sha)
     compared = meaning_transcript(read_strict_json(asr), recognized, expected=expected)
     return compare_meaning(expected, compared, strict_additions=True)

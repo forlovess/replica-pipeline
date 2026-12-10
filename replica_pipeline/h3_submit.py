@@ -39,7 +39,7 @@ try:
     from .vlm_review import (BOOL, OUTFIT_RULE, PRODUCT_IDENTITY_RULE, _load_person_traits, bound_raw_path,
                              invoke_vlm, product_refs, save_raw, write_json)
     from .tts_fallback import (
-        apply_h3_best_effort, apply_tts_fallback, maybe_force_host_tts,
+        apply_h3_best_effort, apply_tts_fallback, mark_audio_source, maybe_force_host_tts,
         should_trigger_tts_before_hard_cap, should_trigger_tts_fallback, tts_fallback_enabled,
     )
     from .tts_doubao import DoubaoTTSError
@@ -63,7 +63,7 @@ except ImportError:  # flat `_pipeline/` on disk
     from vlm_review import (BOOL, OUTFIT_RULE, PRODUCT_IDENTITY_RULE, _load_person_traits, bound_raw_path,
                             invoke_vlm, product_refs, save_raw, write_json)
     from tts_fallback import (
-        apply_h3_best_effort, apply_tts_fallback, maybe_force_host_tts,
+        apply_h3_best_effort, apply_tts_fallback, mark_audio_source, maybe_force_host_tts,
         should_trigger_tts_before_hard_cap, should_trigger_tts_fallback, tts_fallback_enabled,
     )
     from tts_doubao import DoubaoTTSError
@@ -1744,6 +1744,66 @@ def _duration_matches(video: Path, actual: float, planned: float) -> bool:
     return _at_h3_grid(video, actual, planned)
 
 
+def _try_accept_duration_grid_take(film: Path, shot: str, *, provider: str) -> bool:
+    """Re-accept a duration-only FAIL when the take now matches H3-grid / trim slack."""
+    video = film / "shots" / f"{shot}.mp4"
+    task_path = film / "tasks" / f"{shot}.task.json"
+    if not video.is_file() or not task_path.is_file():
+        # Fall back to latest duration-failed candidate.
+        try:
+            items = list(load_candidates(film).get("shots", {}).get(shot, {}).get("items") or [])
+        except (OSError, ValueError, KeyError, TypeError):
+            items = []
+        pick = None
+        for item in reversed(items):
+            cats = set(item.get("failure_categories") or [])
+            if cats != {"duration"} or not item.get("video"):
+                continue
+            cand = film / item["video"]
+            if cand.is_file():
+                pick = (cand, film / item["task"] if item.get("task") else None)
+                break
+        if pick is None:
+            return False
+        video, prior_task = pick
+        if prior_task is not None and prior_task.is_file():
+            task_path = prior_task
+    try:
+        state = read_strict_json(task_path)
+    except (OSError, ValueError):
+        return False
+    cats = set(state.get("failure_categories") or [])
+    if cats and cats != {"duration"}:
+        return False
+    try:
+        actual = ffprobe_duration(video)
+        planned = _planned_shot_sec(film, shot)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    if not _duration_matches(video, actual, planned) and not _subclip_duration_ok(
+            video, actual, planned, spoken=True):
+        return False
+    active = film / "shots" / f"{shot}.mp4"
+    active.parent.mkdir(parents=True, exist_ok=True)
+    if video.resolve() != active.resolve():
+        shutil.copy2(video, active)
+    digest = file_sha256(active)
+    role, bootstrap, _ = voice_requirements(film, shot, verify_bank=False)
+    try:
+        accept_downloaded_shot(film, shot, vlm_provider=provider)
+    except (AttemptFailed, ShotStopped, PollPending, ReviewSchemaError, OSError, ValueError,
+            KeyError, TypeError, subprocess.SubprocessError):
+        # If acceptance still fails for non-duration reasons, leave FAIL.
+        return False
+    task = read_strict_json(film / "tasks" / f"{shot}.task.json")
+    if task.get("acceptance") != "PASS":
+        return False
+    if role and shot == bootstrap:
+        ensure_voice_lock(film, role=role, shot=shot)
+    mark_audio_source(film, shot, audio_source=task.get("audio_source") or "h3")
+    return True
+
+
 def _subclip_duration_ok(video: Path, actual: float, planned: float, *, spoken: bool) -> bool:
     """Subclip duration gate: abs<=0.75 or H3 grid (Stage 6 trims); else keep 1.25x spoken cap."""
     if not math.isfinite(actual) or actual <= 0:
@@ -2721,6 +2781,12 @@ def _checked_subclip_take(film: Path, row: dict, part: dict, take: Path, state: 
     video = take / "video.mp4"
     last = take / f"part-{inputs['part']}-last.jpg"
     asr = take / "asr.json"
+    meaning = _subclip_asr(part, asr, row["id"], state["download_sha256"])
+    mild_ok = bool(state.get("mild_asr_accepted")) and (
+        meaning.get("verdict") == "PASS"
+        or asr_verify.is_mild_single_char_asr_issues(meaning.get("issues"))
+    )
+    asr_ok = meaning.get("verdict") == "PASS" or mild_ok
     if (state.get("state") != "DOWNLOADED" or state.get("acceptance") != "PASS"
             or state.get("technical_decode") != "PASS"
             or any(state.get(key) != value for key, value in inputs.items())
@@ -2728,7 +2794,7 @@ def _checked_subclip_take(film: Path, row: dict, part: dict, take: Path, state: 
             or file_sha256(video) != state.get("download_sha256")
             or file_sha256(last) != state.get("last_frame_sha256")
             or file_sha256(asr) != state.get("asr_sha256")
-            or _subclip_asr(part, asr, row["id"], state["download_sha256"])["verdict"] != "PASS"):
+            or not asr_ok):
         raise ValueError(f"{row['id']}: accepted subclip take or its input binding changed")
     review = read_strict_json(bound_raw_path(film, state["review"]))
     if (review.get("inputs") != subclip_plan.review_inputs(take, state, part)
@@ -3631,6 +3697,13 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                         per_prompt_exhausted = attempt >= (MAX_ATTEMPTS if speech_ladder else cap)
                         shot_cap_exhausted = used >= cap
                         if per_prompt_exhausted or shot_cap_exhausted:
+                            # Duration false-positive: short beats often land on H3 frame-grid
+                            # (e.g. 0.958→1.625). Re-accept when the new gate would pass.
+                            recovered = _try_accept_duration_grid_take(film, sid, provider=provider)
+                            if recovered:
+                                log(sid, "DURATION_KEEP", f"H3-grid/trimable overrun accepted for {sid}")
+                                _clear_shot_failure(path, report, sid)
+                                break
                             # Native-H3 first: keep the mildest visual-PASS take instead of TTS / VO rollback.
                             try:
                                 best = apply_h3_best_effort(film, sid, provider=provider)
