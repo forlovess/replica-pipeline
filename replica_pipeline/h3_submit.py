@@ -3352,20 +3352,29 @@ def _stitch_subclips(videos: list[Path], output: Path, sec: float, size: dict, *
         raise StitchDurationError(f"subclip chain requires excessive retiming ({total_tempo:.3f}x)", repair + 1)
     fitted = counts.copy()
     adjusted = next((i for i in ordered if i + 1 not in (asr_passed or set())), None)
-    tempo = 1.0
+    speeds = [1.0] * len(counts)
     if delta:
         if adjusted is None:
-            raise StitchDurationError("subclip retiming would change passed ASR audio", repair + 1)
-        fitted[adjusted] += delta
-        tempo = counts[adjusted] / fitted[adjusted] if fitted[adjusted] > 0 else math.inf
-        if not .85 <= tempo <= 1.15:
-            raise StitchDurationError(
-                f"subclip part {adjusted + 1} requires excessive retiming ({tempo:.3f}x)", repair + 1)
+            # Every part has locked ASR PASS; share a mild chain-wide tempo so H3 grid
+            # overruns still land on the planned shot duration.
+            chain_tempo = sum(counts) / target
+            if not .85 <= chain_tempo <= 1.15:
+                raise StitchDurationError("subclip retiming would change passed ASR audio", repair + 1)
+            fitted = [max(1, int(round(count / chain_tempo))) for count in counts]
+            fitted[ordered[0]] += target - sum(fitted)
+            speeds = [counts[i] / fitted[i] for i in range(len(counts))]
+        else:
+            fitted[adjusted] += delta
+            tempo = counts[adjusted] / fitted[adjusted] if fitted[adjusted] > 0 else math.inf
+            if not .85 <= tempo <= 1.15:
+                raise StitchDurationError(
+                    f"subclip part {adjusted + 1} requires excessive retiming ({tempo:.3f}x)", repair + 1)
+            speeds[adjusted] = tempo
     width, height = size["width"], size["height"]
     args, filters, streams = [], [], []
     for i, (video, count) in enumerate(zip(videos, fitted)):
         duration = count / FPS
-        speed = tempo if i == adjusted else 1
+        speed = speeds[i]
         audio_tempo = f"atempo={speed}," if speed != 1 else ""
         args.extend(["-i", str(video)])
         filters.extend([
