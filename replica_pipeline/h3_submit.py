@@ -2904,13 +2904,43 @@ def _generate_subclip_part(film: Path, row: dict, part: dict, index: int, plan_s
     attempts = []
     previous = {}
     incoming = file_sha256(images[0]) if index > 1 else None
+    part_digest = subclip_plan.digest(part)
+    root = scopes[0][0].parent
+    # Prefer any prior PASS (incl. mild_asr / prior i2v ASR-mode) for this part before new H3.
+    # Scope digests drift when part_modes clear or prompt version changes; visual-first keep wins.
+    for path in sorted(root.glob("*/take-*/take.task.json"), reverse=True):
+        prior = read_strict_json(path)
+        if (prior.get("acceptance") != "PASS" or prior.get("part") != index
+                or prior.get("part_sha256") != part_digest
+                or prior.get("h3_size") != meta["h3_size"]
+                or type(prior.get("attempt")) is not int or not 0 <= prior["attempt"] < MAX_ATTEMPTS
+                or path.with_name("stitch-rejection.json").is_file()):
+            continue
+        if index > 1 and prior.get("incoming_frame_sha256") not in (None, incoming):
+            continue
+        try:
+            expected = {
+                key: prior[key] for key in (
+                    "mode", "generation_version", "prompt_sha256", "seed", "base_seed", "part",
+                    "part_sha256", "frame_sha256", "h3_size", "image_sha256", "voice_sha256",
+                    "speech_pace", "duration_requested", "generation_mode", "generic_carry",
+                ) if key in prior
+            }
+            if "incoming_frame_sha256" in prior:
+                expected["incoming_frame_sha256"] = prior["incoming_frame_sha256"]
+            _checked_subclip_take(film, row, part, path.parent, prior, expected)
+            log(row["id"], "SUBCLIP", f"reuse PASS part {index} take {prior['attempt'] + 1} "
+                f"({path.parent.relative_to(film)})")
+            return {"attempt": prior["attempt"], "task_sha256": file_sha256(path),
+                    "take_path": str(path.relative_to(film))}, attempts
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
     old_attempts = {}
     if incoming is not None:
-        root = scopes[0][0].parent
         for path in sorted(root.glob("*/take-*/take.task.json")):
             state = read_strict_json(path)
             if (state.get("base_seed") == base_seed and state.get("part") == index
-                    and state.get("part_sha256") == subclip_plan.digest(part)
+                    and state.get("part_sha256") == part_digest
                     and state.get("h3_size") == meta["h3_size"] and "incoming_frame_sha256" in state
                     and type(state.get("attempt")) is int and 0 <= state["attempt"] < MAX_ATTEMPTS):
                 old_attempts.setdefault(state["attempt"], []).append((path, state))

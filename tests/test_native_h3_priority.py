@@ -373,6 +373,62 @@ class H3BestEffortTests(unittest.TestCase):
             marked.assert_called()
             self.assertTrue(result.get("ok"))
 
+    def test_subclip_reuses_prior_mild_pass_across_scope_drift(self):
+        """When part_modes/prompt digest drifts, still reuse a prior mild PASS take."""
+        from replica_pipeline import h3_submit, subclip_plan
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            (film / "shots/candidates/S05/subclips/part-1").mkdir(parents=True)
+            part = {"sec": 2.0, "spoken": "肩带可调", "job": "Hold product."}
+            row = {
+                "id": "S05", "sec": 2.0, "spoken": "肩带可调", "role": "HOST",
+                "beat": {"shot_size": "medium"}, "generation_mode": {"mode": "beat"},
+                "closeness": "other",
+            }
+            old = film / "shots/candidates/S05/subclips/part-1/old-scope/take-03"
+            old.mkdir(parents=True)
+            video = old / "video.mp4"
+            _silent_mp4(video, sec=2.0)
+            digest = file_sha256(video)
+            last = old / "part-1-last.jpg"
+            last.write_bytes(b"\xff\xd8\xff\xd9")
+            asr = old / "asr.json"
+            _write(asr, {"segments": [{"text": "肩带可调节"}], "video_sha256": digest})
+            part_sha = subclip_plan.digest(part)
+            task = {
+                "shot": "S05", "part": 1, "attempt": 2, "acceptance": "PASS",
+                "state": "DOWNLOADED", "technical_decode": "PASS",
+                "mild_asr_accepted": True, "audio_source": "h3_best_effort",
+                "download_sha256": digest, "sha256": digest,
+                "asr_sha256": file_sha256(asr), "last_frame_sha256": file_sha256(last),
+                "part_sha256": part_sha, "frame_sha256": "f" * 64,
+                "mode": "i2v", "generation_version": 15, "prompt_sha256": "p" * 64,
+                "seed": 99, "base_seed": 20029, "h3_size": {"width": 480, "height": 864},
+                "image_sha256": "i" * 64, "voice_sha256": "v" * 64,
+                "speech_pace": "normal", "duration_requested": 2.0,
+                "generation_mode": {"mode": "beat"}, "generic_carry": True,
+                "review": "qa/vlm-raw/fake.json",
+            }
+            _write(old / "take.task.json", task)
+            _write(film / "qa/vlm-raw/fake.json", {
+                "inputs": {"x": 1}, "response": {"ok": True},
+            })
+            scopes = [(film / "shots/candidates/S05/subclips/part-1/new-scope",
+                       {"mode": "ref2v", "generation_version": 8,
+                        "h3_size": {"width": 480, "height": 864}})]
+            with patch.object(h3_submit, "_subclip_scopes", return_value=scopes), \
+                    patch.object(h3_submit, "_checked_subclip_take", return_value=last) as checked, \
+                    patch.object(h3_submit, "_subclip_speech_pace", return_value="normal"):
+                receipt, attempts = h3_submit._generate_subclip_part(
+                    film, row, part, 1, "plan", [film / "qa/x.jpg"], None,
+                    {"mode": "ref2v", "h3_size": {"width": 480, "height": 864},
+                     "generation_version": 8}, 83, "auto",
+                )
+            self.assertEqual(attempts, [])
+            self.assertEqual(receipt["attempt"], 2)
+            self.assertIn("old-scope", receipt["take_path"])
+            checked.assert_called_once()
+
     def test_subclip_best_effort_accepts_mild_asr_take(self):
         from replica_pipeline import h3_submit
         with tempfile.TemporaryDirectory() as directory:
