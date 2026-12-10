@@ -470,7 +470,9 @@ def mark_shot_passed(film: Path, shot_id: str, *, stage: str = "h3_video",
     except ERRORS:
         return
     record = ensure_shot_state(report, shot_id)
-    if record.get("status") == "failed":
+    # Keep intentional abandons failed unless the shot is actually accepted on disk
+    # (Fix1 bootstrap re-accept and VO-repair resumes must be able to clear a stale mark).
+    if record.get("status") == "failed" and not _shot_accepted(film, shot_id):
         return
     record.update(status="passed", video_status="passed", stage="h3_video",
                   stop_reason="", last_failure_category="")
@@ -4682,14 +4684,29 @@ def sync_video_attempt_ledger(film: Path, report: dict) -> None:
         record["video_attempts"] = max(int(record.get("video_attempts") or 0), used)
 
 
+def stage_failed_shot_ids(report: dict, stage: str) -> list[str]:
+    """Failed shots that should abort the named autorun stage.
+
+    Prior H3 isolates must not poison a later 4_stills resume (VO-repair rollback).
+    """
+    failed = []
+    for shot_id, record in (report.get("shots") or {}).items():
+        if not isinstance(record, dict) or record.get("status") != "failed":
+            continue
+        if stage == "4_stills" and record.get("still_status") != "failed":
+            continue
+        failed.append(shot_id)
+    return failed
+
+
 def record_passed_shots(film: Path, report: dict, stage: str) -> None:
     if stage not in {"4_stills", "5_h3"}:
         return
     for shot_id in _plan_shot_ids(film):
         record = ensure_shot_state(report, shot_id)
-        if record.get("status") == "failed":
-            continue
         if stage == "4_stills":
+            if record.get("status") == "failed":
+                continue
             if not _still_passed(film, shot_id):
                 continue
             # Stills pass must not advertise overall / video completion.
@@ -4697,6 +4714,7 @@ def record_passed_shots(film: Path, report: dict, stage: str) -> None:
             continue
         if not _shot_accepted(film, shot_id):
             continue
+        # Reconcile stale failed marks once the take is accepted on disk.
         record.update(status="passed", video_status="passed", stage="h3_video",
                       stop_reason="", last_failure_category="")
 
@@ -5498,7 +5516,7 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                         if stage == "5_h3":
                             sync_video_attempt_ledger(film, report)
                         record_passed_shots(film, report, stage)
-                        failed_ids = failed_shot_ids(report)
+                        failed_ids = stage_failed_shot_ids(report, stage)
                         if failed_ids:
                             raise StageFailure(
                                 "one or more shots failed: " + ", ".join(failed_ids), "shot_isolated",

@@ -432,6 +432,37 @@ class BootstrapVoiceReceiptTests(unittest.TestCase):
             self.assertEqual(file_sha256(Path(preserved["voice_ref"])), seeded_sha)
 
 
+class VoRepairStillsIsolateTests(unittest.TestCase):
+    def test_stage_failed_shot_ids_ignores_prior_h3_isolates_on_stills(self):
+        report = {"shots": {
+            "S01": {**automation.blank_shot_state(), "status": "failed", "still_status": "passed",
+                    "video_status": "failed", "stage": "h3_video", "stop_reason": "bootstrap"},
+            "S03": {**automation.blank_shot_state(), "status": "failed", "still_status": "passed",
+                    "video_status": "failed", "stage": "h3_video", "stop_reason": "duration"},
+            "S05": {**automation.blank_shot_state(), "status": "failed", "still_status": "failed",
+                    "video_status": "running", "stage": "still"},
+        }}
+        self.assertEqual(automation.stage_failed_shot_ids(report, "4_stills"), ["S05"])
+        self.assertEqual(sorted(automation.stage_failed_shot_ids(report, "5_h3")), ["S01", "S03", "S05"])
+    def test_record_passed_shots_clears_stale_failed_when_accepted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            (film / "qa").mkdir(parents=True)
+            (film / "tasks").mkdir()
+            (film / "shots").mkdir()
+            _write(film / automation.PLAN_NAME, {"shots": [{"id": "S01", "sec": 4}]})
+            report = {"shots": {"S01": {
+                **automation.blank_shot_state(), "status": "failed", "video_status": "failed",
+                "stage": "h3_video", "stop_reason": "bootstrap acceptance incomplete",
+            }}}
+            _write(film / "tasks/S01.task.json", {"acceptance": "PASS"})
+            (film / "shots/S01.mp4").write_bytes(b"ok")
+            automation.record_passed_shots(film, report, "5_h3")
+            self.assertEqual(report["shots"]["S01"]["status"], "passed")
+            self.assertEqual(report["shots"]["S01"]["video_status"], "passed")
+            self.assertEqual(report["shots"]["S01"]["stop_reason"], "")
+
+
 class HardCapTtsInsuranceTests(unittest.TestCase):
     def test_hard_cap_insurance_requires_configured_tts_and_mild_take(self):
         with tempfile.TemporaryDirectory() as directory:

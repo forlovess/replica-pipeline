@@ -413,13 +413,19 @@ class AutorunControlTests(unittest.TestCase):
             self.assertEqual(report["shots"]["S01"]["last_failure_category"], "")
             self.assertEqual(report["shots"]["S01"]["video_attempts"], 2)
 
-            # Failed ledger rows stay failed — do not resurrect them as passed.
+            # Failed ledger rows stay failed unless the take is actually accepted on disk.
             write_json(film / automation.REPORT_NAME, {"shots": {"S02": {
                 **automation.blank_shot_state(), "status": "failed", "stop_reason": "cap",
             }}})
             automation.mark_shot_passed(film, "S02")
             self.assertEqual(
                 automation.read_strict_json(film / automation.REPORT_NAME)["shots"]["S02"]["status"], "failed")
+
+            write_json(film / "tasks/S02.task.json", {"acceptance": "PASS"})
+            (film / "shots/S02.mp4").write_bytes(b"fake")
+            automation.mark_shot_passed(film, "S02")
+            self.assertEqual(
+                automation.read_strict_json(film / automation.REPORT_NAME)["shots"]["S02"]["status"], "passed")
 
             # Acceptance finish path must persist passed into AUTORUN.
             write_json(film / automation.REPORT_NAME, {"shots": {"S03": automation.blank_shot_state()}})
