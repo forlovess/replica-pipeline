@@ -42,6 +42,9 @@ class SpokenNormalizeTests(unittest.TestCase):
         self.assertEqual(spoken_normalize.normalize_spoken("上学通勤都行"), "日常通勤都行")
         self.assertEqual(spoken_normalize.normalize_spoken("调节肩带，低调好看"), "调节肩带，低调好看")
         self.assertEqual(spoken_normalize.normalize_spoken("好调节了"), "好调节了")
+        # Phrase rules must not rematch inside already-normalized 可调节.
+        self.assertEqual(spoken_normalize.normalize_spoken("肩带可调节，长短可调节"), "肩带可调节，长短可调节")
+        self.assertEqual(spoken_normalize.normalize_spoken(spoken_normalize.normalize_spoken("肩带能调")), "肩带可调节")
 
     def test_film_normalize_aligns_plan_and_stage6_captions(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -239,6 +242,69 @@ class H3BestEffortTests(unittest.TestCase):
                              "vo_pronunciation_repair" in json.loads((film / "qa/PIPELINE.json").read_text()))
             errors = asr_verify.validate_meaning_lock_data(film, [{"id": "S01"}])
             self.assertEqual(errors, [])
+
+    def test_h3_grid_duration_ok_for_short_script_shots(self):
+        from replica_pipeline import h3_submit
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            video = film / "shots" / "S03.mp4"
+            # Night-batch S03: planned 0.958s, H3 returned 1.625s (delta 0.667 <= 0.75).
+            _silent_mp4(video, sec=1.625)
+            planned = 0.958333
+            self.assertTrue(h3_submit._subclip_duration_ok(
+                video, 1.625, planned, spoken=True))
+            # Script whole-shot path: H3 grid match is accepted even above 1.25x.
+            with patch.object(h3_submit, "_at_h3_grid", return_value=True):
+                self.assertTrue(h3_submit._duration_matches(video, 1.625, planned))
+            # Far overruns without grid/slack still fail.
+            _silent_mp4(video, sec=3.0)
+            self.assertFalse(h3_submit._subclip_duration_ok(
+                video, 3.0, planned, spoken=True))
+
+    def test_subclip_best_effort_accepts_mild_asr_take(self):
+        from replica_pipeline import h3_submit
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            for folder in ("shots", "tasks", "qa", "prompts"):
+                (film / folder).mkdir(parents=True, exist_ok=True)
+            part = {"sec": 2.0, "spoken": "上班逛商场", "job": "Hold product."}
+            row = {
+                "id": "S05", "sec": 2.0, "spoken": "上班逛商场", "role": "HOST",
+                "beat": {"shot_size": "medium"}, "generation_mode": {"mode": "beat"},
+                "closeness": "other",
+            }
+            take = film / "shots/candidates/S05/subclips/part-1/scope/take-01"
+            take.mkdir(parents=True)
+            video = take / "video.mp4"
+            _silent_mp4(video, sec=2.0)
+            digest = file_sha256(video)
+            _write(take / "asr.json", {
+                "segments": [{"text": "上班逛沙场"}],
+                "video_sha256": digest,
+            })
+            task = {
+                "shot": "S05", "part": 1, "attempt": 0, "acceptance": "FAIL",
+                "failure_categories": ["asr_meaning"],
+                "acceptance_error": "subclip ASR failed: changed words: 商 → 沙",
+                "download_sha256": digest, "sha256": digest, "asr_sha256": "a" * 64,
+                "mode": "ref2v", "base_seed": 1, "seed": 1,
+            }
+            _write(take / "take.task.json", task)
+            scopes = [(take.parent, {"mode": "ref2v", "generation_version": 7})]
+            with patch.object(h3_submit, "_review_subclip", return_value=None), \
+                    patch.object(h3_submit, "_subclip_asr",
+                                 return_value=asr_verify.compare_meaning(
+                                     "上班逛商场", "上班逛沙场", strict_additions=True)):
+                receipt, _attempts = h3_submit._try_accept_subclip_best_effort(
+                    film, row, part, 1, "plan", [film / "qa/x.jpg"], None,
+                    {"mode": "ref2v", "h3_size": {"width": 480, "height": 864}}, 1, "auto",
+                    part_mode=None, scopes=scopes, attempts=[],
+                )
+            self.assertIsNotNone(receipt)
+            accepted = json.loads((take / "take.task.json").read_text())
+            self.assertEqual(accepted["acceptance"], "PASS")
+            self.assertEqual(accepted["audio_source"], "h3_best_effort")
+            self.assertTrue(accepted["mild_asr_accepted"])
 
 
 if __name__ == "__main__":

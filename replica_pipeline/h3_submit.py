@@ -525,9 +525,18 @@ def _beat_soundscape(spoken: str) -> str:
             "Use quiet room tone and incidental movement sounds. No narration, whispers or singing.")
 
 
+def _prompt_spoken(film: Path, row: dict) -> str:
+    """Compiled spoken line with polyphone/safety rewrite for H3 dialogue tags."""
+    try:
+        from .spoken_normalize import planned_spoken
+    except ImportError:
+        from spoken_normalize import planned_spoken
+    return planned_spoken(row, film=film)
+
+
 def _beat_prompt(film: Path, row: dict, image_count: int, *, version: int, subclip: bool = False,
                  legacy_back_noun: bool = False, generic_carry: bool = False) -> str:
-    spoken = compile_shot_text(row.get("spoken") or "")["spoken"]
+    spoken = _prompt_spoken(film, row)
     pictures = [f"<Picture {n}>" for n in range(2, image_count + 1)]
     lines = ["subject_definitions", "<Picture 1> is the opening frame for the presenter, clothing, set and product scale."]
     lines.extend(f"{picture} shows the target product's visual identity." for picture in pictures)
@@ -587,7 +596,7 @@ def _beat_prompt(film: Path, row: dict, image_count: int, *, version: int, subcl
 
 def _i2v_subclip_prompt(film: Path, row: dict, *, version: int, legacy_completion: bool = False,
                         whole_shot: bool = False, generic_carry: bool = False) -> str:
-    spoken = compile_shot_text(row.get("spoken") or "")["spoken"]
+    spoken = _prompt_spoken(film, row)
     shot_size = row["beat"]["shot_size"]
     directions = _english_directions(film, row)
     if whole_shot:
@@ -701,7 +710,7 @@ def shot_prompt(film: Path, row: dict, mode: str, image_count: int, *, beat_vers
                                 legacy_back_noun=legacy_back_noun, generic_carry=generic_carry)
     size = read_strict_json(film / "qa/SIZE-LOCK.json")
     if mode == "beat":
-        spoken = compile_shot_text(row.get("spoken") or "")["spoken"]
+        spoken = _prompt_spoken(film, row)
         refs = ", ".join(f"<Picture {i}>" for i in range(2, image_count + 1))
         directions = _beat_direction_source(row)
         if CJK_TEXT.search(directions):
@@ -769,7 +778,7 @@ def shot_prompt(film: Path, row: dict, mode: str, image_count: int, *, beat_vers
     if conflict and not adaptations:
         raise ValueError(f"{row['id']}: unresolved product_conflict")
     job = "" if conflict else (row.get("job") or "")
-    spoken = compile_shot_text(row.get("vo") or row.get("spoken") or "")["spoken"]
+    spoken = _prompt_spoken(film, row)
     silent_directive = "No dialogue, no voice, no speech; ambient sound only."
     if not spoken:
         job = re.sub(re.escape(silent_directive), "", job, flags=re.IGNORECASE)
@@ -1735,6 +1744,15 @@ def _duration_matches(video: Path, actual: float, planned: float) -> bool:
     return _at_h3_grid(video, actual, planned)
 
 
+def _subclip_duration_ok(video: Path, actual: float, planned: float, *, spoken: bool) -> bool:
+    """Subclip duration gate: abs<=0.75 or H3 grid (Stage 6 trims); else keep 1.25x spoken cap."""
+    if not math.isfinite(actual) or actual <= 0:
+        return False
+    if abs(actual - planned) <= 0.75 or _duration_matches(video, actual, planned):
+        return True
+    return not (spoken and actual > planned * 1.25)
+
+
 def _at_h3_grid(video: Path, actual: float, planned: float) -> bool:
     frames = 5 + 17 * math.ceil((round(planned * FPS, 8) - 5) / 17)
     if not math.isclose(actual, frames / FPS, rel_tol=0, abs_tol=0.001):
@@ -1818,9 +1836,12 @@ def _check_downloaded_shot(
     script = "beat" in row
     planned = _planned_shot_sec(film, shot)
     spoken = row.get("silent") is False or (row.get("silent") is not True and bool(role))
-    if ((spoken and duration > planned * 1.25)
-            or (not script and not _duration_matches(video, duration, planned))):
-        raise AttemptFailed(f"{shot}: decoded duration {duration}s disagrees with {planned}s", "duration")
+    # Allow abs<=0.5s or exact H3 frame-grid overrun (Stage 6 / beat normalize trims these).
+    # Script spoken used to hard-fail at 1.25x even when duration was the H3 grid for short beats
+    # (e.g. planned 0.958s → grid 1.625s), burning retries that Stage 6 could have trimmed.
+    if not _duration_matches(video, duration, planned):
+        if (spoken and duration > planned * 1.25) or not script:
+            raise AttemptFailed(f"{shot}: decoded duration {duration}s disagrees with {planned}s", "duration")
     subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-i", str(video), "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"], check=True)
     fields = ("blocking_issues", "minor_issues", "unknown_checks", "policy_version", "policy_sha256")
 
@@ -2734,6 +2755,81 @@ def _subclip_scopes(film: Path, row: dict, part: dict, index: int, plan_sha: str
     return scopes
 
 
+def _try_accept_subclip_best_effort(
+    film: Path, row: dict, part: dict, index: int, plan_sha: str, images: list[Path],
+    voice: Path | None, meta: dict, base_seed: int, provider: str, *,
+    part_mode: str | None, scopes: list, attempts: list,
+) -> tuple[dict | None, list]:
+    """After part retries exhaust, keep the best visual-PASS mild-ASR native take."""
+    ranked: list[tuple[float, float, int, Path, Path, dict, dict]] = []
+    for attempt in range(MAX_ATTEMPTS):
+        name = f"take-{attempt + 1:02d}"
+        folder, take_meta = next(
+            ((folder, variant) for folder, variant in scopes if (folder / name / "take.task.json").is_file()),
+            scopes[0],
+        )
+        take = folder / name
+        taskf, video, asr = take / "take.task.json", take / "video.mp4", take / "asr.json"
+        if not taskf.is_file() or not video.is_file() or not asr.is_file():
+            continue
+        state = read_strict_json(taskf)
+        cats = set(state.get("failure_categories") or [])
+        if state.get("acceptance") == "PASS":
+            return {"attempt": attempt, "task_sha256": file_sha256(taskf)}, attempts
+        if cats != {"asr_meaning"}:
+            continue
+        try:
+            video_sha = file_sha256(video)
+            meaning = _subclip_asr(part, asr, row["id"], video_sha)
+            if meaning["verdict"] == "PASS":
+                actual = ffprobe_duration(video)
+                _review_subclip(film, row, part, take, images, state, actual, provider)
+                state.update(
+                    state="DOWNLOADED", acceptance="PASS", technical_decode="PASS",
+                    asr_sha256=file_sha256(asr), download_sha256=video_sha, sha256=video_sha,
+                    mild_asr_accepted=True, audio_source="h3_best_effort",
+                )
+                state.pop("acceptance_error", None)
+                state.pop("failure_categories", None)
+                state.pop("review_schema_failures", None)
+                _save_task(taskf, state)
+                log(row["id"], "H3_BEST_EFFORT", f"subclip part {index} take {attempt + 1} ASR now PASS")
+                return {"attempt": attempt, "task_sha256": file_sha256(taskf)}, attempts
+            if asr_verify.is_garble_speech_failure(meaning):
+                continue
+            if not asr_verify.is_mild_single_char_asr_issues(meaning.get("issues")):
+                continue
+            actual = ffprobe_duration(video)
+            _review_subclip(film, row, part, take, images, state, actual, provider)
+            ranked.append((
+                float(meaning.get("coverage") or 0), -float(meaning.get("cer") or 1),
+                attempt, take, taskf, state, meaning,
+            ))
+        except (AttemptFailed, ReviewSchemaError, OSError, ValueError, KeyError, TypeError):
+            continue
+    if not ranked:
+        return None, attempts
+    ranked.sort(reverse=True)
+    _, _, attempt, take, taskf, state, meaning = ranked[0]
+    video = take / "video.mp4"
+    asr = take / "asr.json"
+    video_sha = file_sha256(video)
+    best_issues = list(meaning.get("issues") or [])
+    state.update(
+        state="DOWNLOADED", acceptance="PASS", technical_decode="PASS",
+        asr_sha256=file_sha256(asr), download_sha256=video_sha, sha256=video_sha,
+        mild_asr_accepted=True, audio_source="h3_best_effort",
+        best_effort_issues=best_issues,
+    )
+    state.pop("acceptance_error", None)
+    state.pop("failure_categories", None)
+    state.pop("review_schema_failures", None)
+    _save_task(taskf, state)
+    log(row["id"], "H3_BEST_EFFORT",
+        f"subclip part {index} mild ASR keep coverage={meaning.get('coverage')} cer={meaning.get('cer')}")
+    return {"attempt": attempt, "task_sha256": file_sha256(taskf)}, attempts
+
+
 def _generate_subclip_part(film: Path, row: dict, part: dict, index: int, plan_sha: str, images: list[Path],
                            voice: Path | None, meta: dict, base_seed: int, provider: str, *,
                            part_mode: str | None = None, require_incoming: bool = False) -> tuple[dict | None, list]:
@@ -2839,8 +2935,7 @@ def _generate_subclip_part(film: Path, row: dict, part: dict, index: int, plan_s
                                     "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"], check=True)
                 except (ValueError, subprocess.CalledProcessError) as exc:
                     raise AttemptFailed("subclip video and audio decode failed", "technical_decode") from exc
-                if (not math.isfinite(actual) or abs(actual - part["sec"]) > .75
-                        or (part["spoken"] and actual > part["sec"] * 1.25)):
+                if not _subclip_duration_ok(video, actual, part["sec"], spoken=bool(part["spoken"])):
                     raise AttemptFailed(f"subclip duration {actual}s differs from {part['sec']}s", "duration")
                 asr_verify._transcribe(film, row["id"], video, asr, "zh")
                 meaning = _subclip_asr(part, asr, row["id"], video_sha)
@@ -2865,11 +2960,38 @@ def _generate_subclip_part(film: Path, row: dict, part: dict, index: int, plan_s
 
         if state["acceptance"] == "PASS":
             return {"attempt": attempt, "task_sha256": file_sha256(taskf)}, attempts
+        # Re-evaluate prior asr_meaning FAIL with current mild-ASR rules before spending a new take.
+        if (state.get("acceptance") == "FAIL"
+                and set(state.get("failure_categories") or []) <= {"asr_meaning"}
+                and video.is_file() and asr.is_file()):
+            try:
+                video_sha = file_sha256(video)
+                meaning = _subclip_asr(part, asr, row["id"], video_sha)
+                if meaning["verdict"] == "PASS":
+                    actual = ffprobe_duration(video)
+                    if _subclip_duration_ok(video, actual, part["sec"], spoken=bool(part["spoken"])):
+                        _review_subclip(film, row, part, take, images, state, actual, provider)
+                        state.update(
+                            state="DOWNLOADED", acceptance="PASS", technical_decode="PASS",
+                            asr_sha256=file_sha256(asr), download_sha256=video_sha, sha256=video_sha,
+                            mild_asr_accepted=True, audio_source="h3_best_effort",
+                        )
+                        state.pop("acceptance_error", None)
+                        state.pop("failure_categories", None)
+                        _save_task(taskf, state)
+                        log(row["id"], "H3_BEST_EFFORT",
+                            f"subclip part {index} take {attempt + 1} revalidated PASS")
+                        return {"attempt": attempt, "task_sha256": file_sha256(taskf)}, attempts
+            except (AttemptFailed, ReviewSchemaError, OSError, ValueError, KeyError, TypeError):
+                pass
         previous = state
         attempts.append({"part": index, "seed": inputs["seed"], "task_id": state.get("task_id"),
                          "candidate": str(take.relative_to(film)), "issues": [state["acceptance_error"]],
                          "failure_categories": state["failure_categories"]})
-    return None, attempts
+    return _try_accept_subclip_best_effort(
+        film, row, part, index, plan_sha, images, voice, meta, base_seed, provider,
+        part_mode=part_mode, scopes=scopes, attempts=attempts,
+    )
 
 
 def _part_artifacts(film: Path, row: dict, part: dict, index: int, plan_sha: str, images: list[Path],
@@ -3224,12 +3346,6 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
     selected, skipped, reused = [], [], {}
     path = film / FAILURES_NAME
     with _submission_lock(film):
-        # Polyphone / soft-safety rewrite before H3 prompts so audio + Stage-6 captions match.
-        try:
-            from .spoken_normalize import normalize_film_spoken
-        except ImportError:
-            from spoken_normalize import normalize_film_spoken
-        normalize_film_spoken(film)
         pipeline_require(film, "h3_submit")
         rows = _plan_rows(film, shots)
         active_path = active_task_guard(film / "tasks")
@@ -3369,6 +3485,18 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                         if attempts[-1].get("part_retry_pending"):
                             return {"ok": False, "shot": sid, "pending": True, "reason": attempts[-1]["issues"][0],
                                     "attempts": attempts, "subclip_chain": True}
+                        # Subclip parts exhausted: still try whole-shot mild native keep before FAIL.
+                        try:
+                            best = apply_h3_best_effort(film, sid, provider=provider)
+                        except (OSError, ValueError, KeyError, TypeError, RuntimeError,
+                                subprocess.SubprocessError) as best_exc:
+                            log(sid, "H3_BEST_EFFORT", f"subclip-exhausted keep failed: {best_exc}")
+                            best = None
+                        if best and best.get("ok"):
+                            log(sid, "H3_BEST_EFFORT",
+                                f"coverage={best.get('coverage')} cer={best.get('cer')}")
+                            _clear_shot_failure(path, report, sid)
+                            continue
                         report["shots"][sid] = attempts
                         report.pop("repeated_speech_shot", None)
                         report.pop("speech_i2v_shot", None)

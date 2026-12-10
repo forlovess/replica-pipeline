@@ -23,9 +23,12 @@ VO_REMAKE_NAME = "qa/VO-REMAKE.md"
 # Longer phrases first. Keep the table tight — only ecommerce 调 / 学 ambiguity.
 DEFAULT_POLYPHONE_RULES: tuple[tuple[str, str], ...] = (
     ("肩带能调", "肩带可调节"),
+    ("肩带可调", "肩带可调节"),
     ("长短能调", "可调节"),
+    ("长短可调", "可调节"),
     ("好调", "好调节"),  # applied with 低调 / 调节 guards below
     ("能调", "可调节"),
+    ("可调", "可调节"),  # guard skips already-normalized 可调节
 )
 
 # Soft compliance rewrites (default on). Not a hard ban list.
@@ -86,6 +89,13 @@ def _apply_polyphone(text: str, rules: list[tuple[str, str]]) -> str:
             continue
         if src == "能调":
             result = re.sub(r"能调(?!节)", dst, result)
+            continue
+        if src == "可调":
+            result = re.sub(r"可调(?!节)", dst, result)
+            continue
+        # Phrase rules like 肩带可调 must not rematch inside 肩带可调节.
+        if src.endswith("调") and not src.endswith("调节"):
+            result = re.sub(re.escape(src) + r"(?!节)", dst, result)
             continue
         if src in result:
             result = result.replace(src, dst)
@@ -149,7 +159,11 @@ def _rewrite_vo_remake(text: str, *, film: Path | None = None, rules: dict | Non
 
 
 def normalize_film_spoken(film: Path) -> dict:
-    """Normalize plan + VO-REMAKE (+ optional density adaptation response) on disk."""
+    """Normalize plan + VO-REMAKE after Stage 2 lock, before Stage 3 prompts.
+
+    Call only once VO has already PASSED — never mid-VO review, or remake/clause
+    binding will desync. Keeps REBEAT-PLAN, VO-REMAKE, and prompt `<d>` aligned.
+    """
     film = Path(film).resolve()
     rules = load_normalize_rules(film)
     changed_shots: list[str] = []
@@ -157,7 +171,21 @@ def normalize_film_spoken(film: Path) -> dict:
     if plan_path.is_file():
         plan = read_strict_json(plan_path)
         for row in plan.get("shots") or []:
-            if isinstance(row, dict) and normalize_shot_row(row, film=film, rules=rules):
+            if not isinstance(row, dict):
+                continue
+            mutated = normalize_shot_row(row, film=film, rules=rules)
+            spoken = compile_shot_text(row.get("spoken") or row.get("vo") or "")["spoken"]
+            if spoken and ("speech_pace" in row or "clause_mapping" in row):
+                timing = None
+                try:
+                    from .script_lint import vo_speech_timing
+                except ImportError:
+                    from script_lint import vo_speech_timing
+                timing = vo_speech_timing(row, spoken)
+                if row.get("speech_pace") != timing["pace"]:
+                    row["speech_pace"] = timing["pace"]
+                    mutated = True
+            if mutated:
                 changed_shots.append(row.get("id") or "")
         if changed_shots:
             write_json(plan_path, plan)

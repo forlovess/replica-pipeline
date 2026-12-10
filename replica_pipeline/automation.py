@@ -2195,15 +2195,10 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                 return None, (exc, categories, response, reviewed)
             record["status"] = "pass"
             write_json(run_path, {"attempts": history})
+            # _vo_draft already ran spoken_normalize before density/review binding.
             write_json(film / PLAN_NAME, plan)
             (film / "qa/VO-REMAKE.md").write_text(text)
             write_json(film / "qa/vo-density.json", {**density, **evidence, "review": review_evidence, "attempts": attempts})
-            try:
-                from .spoken_normalize import normalize_film_spoken
-            except ImportError:
-                from spoken_normalize import normalize_film_spoken
-            normalize_film_spoken(film)
-            plan = read_strict_json(film / PLAN_NAME)
             if updated is not state:
                 spoken = next(row["spoken"] for row in plan["shots"] if row["id"] == subclip_shot)
                 spent = updated["vo_pronunciation_repair"]["subclip_pronunciation_lines"]
@@ -3757,6 +3752,8 @@ def _replay_script_beat_content(film: Path, row: dict, original: dict, evidence:
 
 def _script_beat_plan(film: Path, provider: str) -> dict:
     path = film / PLAN_NAME
+    # Do not disk-normalize here: Stage 2 locks VO-REMAKE / density receipts.
+    # H3 prompts + captions apply planned_spoken / normalize_spoken on the fly.
     plan = read_strict_json(path)
     rows = visible_outcome_prior_rows(film, plan["shots"])
     inputs = _beat_job_inputs(film, rows)
@@ -4010,13 +4007,6 @@ def beat_plan(film: Path, *, provider: str = "auto") -> dict:
                 evidence[row["id"]] = plan_shot(row, work)
                 write_json(path, plan)
             rows = finish_plan(plan)
-            try:
-                from .spoken_normalize import normalize_film_spoken
-            except ImportError:
-                from spoken_normalize import normalize_film_spoken
-            # Normalize before prompts so H3 dialogue tags match Stage-6 captions.
-            normalize_film_spoken(film)
-            rows = read_strict_json(path)["shots"]
             write_prompts(rows)
             _check_beat_prompts(film)
         except StageFailure as exc:
@@ -4026,12 +4016,6 @@ def beat_plan(film: Path, *, provider: str = "auto") -> dict:
                     if sid in shot_ids:
                         evidence[sid] = plan_shot(row, work, _beat_content_feedback(row, exc))
                 rows = finish_plan(candidate)
-                try:
-                    from .spoken_normalize import normalize_film_spoken
-                except ImportError:
-                    from spoken_normalize import normalize_film_spoken
-                normalize_film_spoken(film)
-                rows = read_strict_json(path)["shots"]
                 _check_beat_prompts(film)
                 write_prompts(rows)
 

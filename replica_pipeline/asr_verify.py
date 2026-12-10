@@ -22,11 +22,11 @@ from pypinyin import Style, pinyin
 
 try:
     from . import review_policy
-    from .script_lint import DIALOGUE_RE, SHOT_RE, compile_shot_text, read_strict_json
+    from .script_lint import DIALOGUE_RE, SHOT_RE, compile_shot_text, read_strict_json, speech_chars
     from .video_qa import audio_db_bins, file_sha256, has_audio_stream
 except ImportError:
     import review_policy
-    from script_lint import DIALOGUE_RE, SHOT_RE, compile_shot_text, read_strict_json
+    from script_lint import DIALOGUE_RE, SHOT_RE, compile_shot_text, read_strict_json, speech_chars
     from video_qa import audio_db_bins, file_sha256, has_audio_stream
 
 
@@ -210,6 +210,7 @@ def _near_same_token(left: str, right: str) -> bool:
 ACOUSTIC_NEAR_READINGS = frozenset({
     frozenset({"kuan", "chuang"}),
     frozenset({"lian", "jian"}),  # 链/键 — common WhisperX miss on zipper lines
+    frozenset({"shang", "sha"}),  # 商/沙 — WhisperX mall/sandbox swap
     frozenset({"de", "di"}),
     frozenset({"zhe", "zhei"}),
     frozenset({"ne", "na"}),
@@ -317,6 +318,33 @@ def _forgive_single_acoustic_near_change(issues: list[str], *, coverage: float, 
 
 # WhisperX sometimes pads short lines with fixed nonsense syllables (not dialogue particles).
 SHORT_LINE_ASR_EDGE_PADS = frozenset({"恭喜", "多喜"})
+
+
+def _forgive_single_echo_insertion(issues: list[str], *, expected: str, coverage: float,
+                                   min_coverage: float, cer: float,
+                                   max_cer: float) -> tuple[list[str], list[str]]:
+    """Drop one redundant non-critical glyph that already exists in expected (ASR echo).
+
+    Example: expected 可调节, recognized 可调节节 → sole issue ``added spoken words: 节``.
+    Novel insertions like 要 (not in expected) still FAIL.
+    """
+    if coverage < min_coverage:
+        return issues, []
+    adds = [issue for issue in issues if issue.startswith("added spoken words:")]
+    others = [issue for issue in issues if not issue.startswith("added spoken words:")]
+    if len(adds) != 1 or any(issue != "excessive speech edit distance" for issue in others):
+        return issues, []
+    fragment = "".join(adds[0].split(":", 1)[1].split())
+    if not re.fullmatch(CJK, fragment) or _is_critical(fragment):
+        return issues, []
+    expected_glyphs = speech_chars(expected)
+    if fragment not in expected_glyphs:
+        return issues, []
+    n_est = max(1, len(expected_glyphs))
+    eff_cer = max(0.0, cer - 1.0 / n_est)
+    if eff_cer > max_cer:
+        return issues, []
+    return [], [fragment]
 
 
 def _forgive_short_line_edge_insertions(issues: list[str], *, expected_len: int, coverage: float,
@@ -555,6 +583,14 @@ def compare_meaning(expected: str, recognized: str, *, min_coverage: float = 0.8
                 row for row in speech_errors
                 if not (row.get("kind") == "replacement" and row.get("fragment") in drop)
             ]
+    # Single redundant glyph that already appears in expected (e.g. 调节 → 调节节).
+    forgiven, echo_hits = _forgive_single_echo_insertion(
+        issues, expected=expected, coverage=coverage, min_coverage=min_coverage,
+        cer=cer, max_cer=max_cer)
+    if echo_hits:
+        issues = forgiven
+        if speech_errors is not None:
+            speech_errors[:] = [row for row in speech_errors if row.get("kind") != "insertion"]
     # Short lines: full ordered coverage with ≤2 edge-insert glyphs often fails CER only
     # because WhisperX pads garble (恭喜/多喜) around a fully matched core.
     forgiven, _ = _forgive_short_line_edge_insertions(
@@ -595,6 +631,39 @@ def is_garble_speech_failure(meaning: dict) -> bool:
         return True
     if non_filler_insertion_chars(meaning.get("issues"), meaning.get("speech_errors")) >= 4:
         return True
+    return False
+
+
+def is_mild_single_char_asr_issues(issues: list[str] | None) -> bool:
+    """True when remaining issues are only one single-char near/echo ASR defect (visual-priority keep)."""
+    bag = [str(issue) for issue in (issues or []) if str(issue).strip()]
+    if not bag:
+        return True
+    if any("违禁" in issue or "banned" in issue.casefold() for issue in bag):
+        return False
+    if any("number or negation changed" in issue for issue in bag):
+        return False
+    change = [issue for issue in bag if issue.startswith("changed words:")]
+    added = [issue for issue in bag if issue.startswith("added spoken words:")]
+    # Allow companion coverage/CER/clause noise that a single-char miss often creates.
+    other = [issue for issue in bag
+             if not issue.startswith(("changed words:", "added spoken words:"))
+             and issue != "low ordered speech coverage"
+             and issue != "excessive speech edit distance"
+             and not issue.startswith("missing or altered clause:")]
+    if other:
+        return False
+    if len(change) == 1 and not added:
+        match = _CHANGED_WORDS_RE.fullmatch(change[0])
+        if match is None:
+            return False
+        missing, extra = match.group(1).split(), match.group(2).split()
+        return (len(missing) == 1 and len(extra) == 1
+                and bool(re.fullmatch(CJK, missing[0])) and bool(re.fullmatch(CJK, extra[0]))
+                and not _is_critical(missing[0]) and not _is_critical(extra[0]))
+    if len(added) == 1 and not change:
+        fragment = "".join(added[0].split(":", 1)[1].split())
+        return bool(re.fullmatch(CJK, fragment)) and not _is_critical(fragment)
     return False
 
 

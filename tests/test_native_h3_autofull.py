@@ -66,6 +66,31 @@ class AcousticNearHomophoneTests(unittest.TestCase):
         self.assertIn("链→键", result["homophones_accepted"])
         self.assertTrue(asr_verify._acoustic_near_pair("链", "键"))
 
+    def test_shang_sha_single_char_passes(self):
+        result = asr_verify.compare_meaning(
+            "上班、逛商场都合适", "上班、逛沙场都合适", strict_additions=True)
+        self.assertEqual(result["verdict"], "PASS", result)
+        self.assertIn("商→沙", result["homophones_accepted"])
+        self.assertTrue(asr_verify._acoustic_near_pair("商", "沙"))
+
+    def test_single_echo_insertion_jie_passes(self):
+        # WhisperX often echoes the 节 in 调节 as an extra glyph.
+        result = asr_verify.compare_meaning(
+            "肩带可调节。日常", "肩带可调节节。日常", strict_additions=True)
+        self.assertEqual(result["verdict"], "PASS", result)
+        self.assertEqual(result["issues"], [])
+        # Novel single-char insertion that is not in expected still fails.
+        novel = asr_verify.compare_meaning(
+            "正面这个口带很好找", "正面这个口带要很好找", strict_additions=True)
+        self.assertEqual(novel["verdict"], "FAIL", novel)
+        self.assertIn("added spoken words: 要", novel["issues"])
+
+    def test_mild_single_char_helper(self):
+        self.assertTrue(asr_verify.is_mild_single_char_asr_issues(["changed words: 商 → 沙"]))
+        self.assertTrue(asr_verify.is_mild_single_char_asr_issues(["added spoken words: 节"]))
+        self.assertFalse(asr_verify.is_mild_single_char_asr_issues(
+            ["changed words: 商 → 沙", "number or negation changed"]))
+
     def test_short_line_edge_garble_passes(self):
         # 3-glyph lines keep full coverage when WhisperX pads a 2-char garble prefix.
         for pad in ("恭喜", "多喜"):

@@ -724,6 +724,10 @@ def align_phrases_to_asr(
 def _default_phrases_for_shot(film: Path, shot_obj: dict[str, Any]) -> list[dict]:
     if shot_obj.get("silent") or shot_obj.get("audio_owner", shot_obj["id"]) != shot_obj["id"]:
         return []
+    try:
+        from .spoken_normalize import normalize_spoken
+    except ImportError:
+        from spoken_normalize import normalize_spoken
     sid = shot_obj["id"]
     pfile = film / "prompts" / f"{sid}.txt"
     planned = str(shot_obj.get("spoken") or shot_obj.get("vo") or "")
@@ -735,11 +739,15 @@ def _default_phrases_for_shot(film: Path, shot_obj: dict[str, Any]) -> list[dict
     for raw in raw_phrases:
         compiled = [raw] if isinstance(raw, dict) else compile_shot_text(raw)["phrases"]
         for phrase in compiled:
+            # Keep burned captions on the same rewritten lines H3 heard.
             if phrase["display"] != phrase["spoken"]:
-                if speech_chars(phrase["spoken"]):
-                    result.append(phrase)
+                spoken = normalize_spoken(phrase["spoken"], film=film)
+                display = normalize_spoken(phrase["display"], film=film)
+                if speech_chars(spoken):
+                    result.append({**phrase, "spoken": spoken, "display": display})
             else:
-                result.extend({"display": part.strip(), "spoken": part.strip()} for part in CLAUSE_SPLIT_RE.split(phrase["spoken"].replace("||", "\n")) if speech_chars(part))
+                spoken = normalize_spoken(phrase["spoken"], film=film)
+                result.extend({"display": part.strip(), "spoken": part.strip()} for part in CLAUSE_SPLIT_RE.split(spoken.replace("||", "\n")) if speech_chars(part))
     return result
 
 
@@ -929,13 +937,6 @@ def assemble_film(
         pipeline_require(film, "assemble")
         if width <= 0 or height <= 0 or width * 16 != height * 9 or width % 2 or height % 2:
             raise ValueError("assembly requires even 9:16 output dimensions")
-
-    # Keep Stage-6 captions on the same rewritten spoken lines H3 heard.
-    try:
-        from .spoken_normalize import normalize_film_spoken
-    except ImportError:
-        from spoken_normalize import normalize_film_spoken
-    normalize_film_spoken(film)
 
     plan_path = film / "qa" / "REBEAT-PLAN.json"
     if not plan_path.is_file():

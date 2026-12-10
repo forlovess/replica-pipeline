@@ -253,6 +253,20 @@ def is_best_effort_eligible(item: dict, meaning: dict | None = None) -> bool:
         return False
     if "违禁" in blob or "banned" in blob.casefold():
         return False
+    # Prefer single-char near/echo defects; still allow other non-garble mild ASR.
+    issue_list = list(item.get("issues") or [])
+    if isinstance(meaning, dict):
+        issue_list.extend(str(x) for x in (meaning.get("issues") or []))
+    if issue_list and not asr_verify.is_mild_single_char_asr_issues(issue_list):
+        # Keep prior behavior for generic mild ASR (coverage/CER drift without red lines).
+        if is_garble_speech_failure({
+            "cer": (meaning or {}).get("cer", item.get("cer", 0)),
+            "coverage": (meaning or {}).get("coverage", item.get("coverage", 1)),
+            "recognized": (meaning or {}).get("recognized", ""),
+            "expected_spoken": (meaning or {}).get("expected_spoken", ""),
+            "issues": issue_list,
+        }):
+            return False
     return True
 
 

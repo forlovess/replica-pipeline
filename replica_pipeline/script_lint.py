@@ -418,8 +418,15 @@ def compile_script_contract(film: Path, *, write: bool = True, check_prompts: bo
         if check_prompts and prompt.is_file():
             paths.append(prompt)
             projected = compile_shot_text(text, default_role=compiled["role"])
+            try:
+                from .spoken_normalize import normalize_spoken
+            except ImportError:
+                from spoken_normalize import normalize_spoken
+            expected_prompt = normalize_spoken(spoken, film=film)
+            prompt_spoken = normalize_spoken(
+                projected["spoken"] if DIALOGUE_RE.search(text) else "", film=film)
             if (projected["role"] != compiled["role"] or
-                    spoken_signature(projected["spoken"] if DIALOGUE_RE.search(text) else "") != spoken_signature(spoken)):
+                    spoken_signature(prompt_spoken) != spoken_signature(expected_prompt)):
                 errors.append(f"{sid}: prompt dialogue or role contradicts REBEAT-PLAN")
             errors.extend(lint_prompt(text, shot_id=sid, shot_sec=row.get("audio_source_sec", row["sec"]), is_first_shot=sid == "S01", rules=rules, silent=not spoken)["errors"])
         result["shots"][sid] = compiled
