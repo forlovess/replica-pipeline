@@ -328,7 +328,9 @@ class ShotMeaningTests(unittest.TestCase):
             self.assertEqual(json.loads(task.read_text())['state'], 'NEEDS_ACCEPTANCE')
             with mock.patch.object(h3_submit, 'pipeline_require'), mock.patch.object(
                 h3_submit, 'review_shot', return_value={**review_policy.evaluate([]), 'status': 'PASS', 'issues': []}
-            ) as review:
+            ) as review, mock.patch.object(h3_submit, 'accepted_shot_errors', return_value=[]):
+                # review_shot is mocked, so the visual lock is not written; the bootstrap
+                # durability check is covered by tests.test_night_batch_exit2_fixes.
                 result = h3_submit.accept_downloaded_shot(film, 'S01')
                 review.assert_called_once_with(film.resolve(), 'S01', provider='auto')
             self.assertTrue(result['ok'])
