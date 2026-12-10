@@ -86,22 +86,41 @@ def _write_reports(out_dir: Path, rows: list[dict[str, Any]], *, started: float)
         f"- failed: {summary['failed']}",
         f"- elapsed_sec: {summary['elapsed_sec']}",
         "",
-        "| film | status | elapsed_sec | stage | reason | export |",
-        "| --- | --- | ---: | --- | --- | --- |",
+        "| film | status | elapsed_sec | stage | reason | export | h3_best_effort |",
+        "| --- | --- | ---: | --- | --- | --- | --- |",
     ]
     for row in rows:
+        best = row.get("h3_best_effort_shots") or []
         lines.append(
-            "| {film} | {status} | {elapsed_sec} | {stage} | {reason} | {export} |".format(
+            "| {film} | {status} | {elapsed_sec} | {stage} | {reason} | {export} | {best} |".format(
                 film=row.get("film", ""),
                 status=row.get("status", ""),
                 elapsed_sec=row.get("elapsed_sec", ""),
                 stage=row.get("failure_stage") or row.get("stage") or "",
                 reason=(row.get("reason") or "").replace("|", "/"),
                 export=row.get("export") or "",
+                best=",".join(best) if best else "",
             )
         )
     (out_dir / "BATCH_REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return summary
+
+
+def _best_effort_shots(film: Path) -> list[str]:
+    path = film / "qa" / "AUTORUN.json"
+    if not path.is_file():
+        return []
+    try:
+        shots = json.loads(path.read_text(encoding="utf-8")).get("shots") or {}
+    except (OSError, ValueError, TypeError):
+        return []
+    found: list[str] = []
+    for sid, record in shots.items():
+        if not isinstance(record, dict):
+            continue
+        if record.get("audio_source") == "h3_best_effort" or record.get("mild_asr_accepted"):
+            found.append(str(sid))
+    return sorted(found)
 
 
 def batch_autorun(
@@ -118,6 +137,7 @@ def batch_autorun(
     master_voice_bank: Path | None = None,
     export_dir: Path | None = None,
     report_dir: Path | None = None,
+    enable_tts_fallback: bool = False,
     require_tts: bool = False,
 ) -> dict[str, Any]:
     """Run autorun serially across films; never abort the queue on a single FAIL."""
@@ -138,6 +158,7 @@ def batch_autorun(
             "reason": None,
             "export": None,
             "verdict": None,
+            "h3_best_effort_shots": [],
         }
         try:
             source = _default_source(film)
@@ -154,6 +175,7 @@ def batch_autorun(
                 presenter_template=presenter_template,
                 master_voice_bank=master_voice_bank,
                 export_dir=export_dir,
+                enable_tts_fallback=enable_tts_fallback,
                 require_tts=require_tts,
             )
             row["verdict"] = result.get("verdict")
@@ -169,6 +191,10 @@ def batch_autorun(
                     row["export"] = read_export_path(export_receipt)
                 except Exception:
                     pass
+            row["h3_best_effort_shots"] = _best_effort_shots(film)
+            if row["h3_best_effort_shots"]:
+                note = "audio_source=h3_best_effort:" + ",".join(row["h3_best_effort_shots"])
+                row["reason"] = f"{row['reason']}; {note}" if row.get("reason") else note
         except Exception as exc:
             row["status"] = "FAIL"
             row["reason"] = str(exc)

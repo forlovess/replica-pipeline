@@ -549,16 +549,24 @@ class HardCapTtsInsuranceTests(unittest.TestCase):
             _write(film / "qa/CANDIDATES.json", {"shots": {"S05": {"items": [
                 {"failure_categories": ["asr_meaning"], "visual_status": "PASS", "issues": ["x"]},
             ]}}})
-            with patch.object(tts_doubao, "configured", return_value=False):
-                self.assertFalse(tts_fallback.should_trigger_tts_before_hard_cap(
-                    film, "S05", used=4, cap=5))
+            # Native-H3 default keeps insurance off even when Doubao is configured.
             with patch.object(tts_doubao, "configured", return_value=True):
                 self.assertFalse(tts_fallback.should_trigger_tts_before_hard_cap(
-                    film, "S05", used=3, cap=5))
-                self.assertTrue(tts_fallback.should_trigger_tts_before_hard_cap(
                     film, "S05", used=4, cap=5))
-                self.assertTrue(tts_fallback.should_trigger_tts_before_hard_cap(
-                    film, "S05", used=5, cap=5))
+            tts_fallback.set_tts_fallback_enabled(True)
+            try:
+                with patch.object(tts_doubao, "configured", return_value=False):
+                    self.assertFalse(tts_fallback.should_trigger_tts_before_hard_cap(
+                        film, "S05", used=4, cap=5))
+                with patch.object(tts_doubao, "configured", return_value=True):
+                    self.assertFalse(tts_fallback.should_trigger_tts_before_hard_cap(
+                        film, "S05", used=3, cap=5))
+                    self.assertTrue(tts_fallback.should_trigger_tts_before_hard_cap(
+                        film, "S05", used=4, cap=5))
+                    self.assertTrue(tts_fallback.should_trigger_tts_before_hard_cap(
+                        film, "S05", used=5, cap=5))
+            finally:
+                tts_fallback.set_tts_fallback_enabled(False)
 
 
 class TtsPreflightTests(unittest.TestCase):

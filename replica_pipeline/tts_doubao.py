@@ -350,6 +350,24 @@ def resolve_speaker(film: Path, *, traits: dict | None = None) -> dict[str, str]
     return match_speaker_from_traits(traits)
 
 
+def apply_phoneme_hints(spoken: str, *, hints: dict[str, str] | None = None) -> str:
+    """Optional SSML <phoneme> wrap for Doubao TTS.
+
+    Default is a no-op so native-H3 mode never injects phoneme markup. Callers
+    that explicitly enable TTS may pass a small word→IPA map when needed.
+    """
+    text = (spoken or "").strip()
+    if not text or not hints:
+        return text
+    result = text
+    # Longer keys first so multi-char phrases win over single glyphs.
+    for word, ipa in sorted(hints.items(), key=lambda item: len(item[0] or ""), reverse=True):
+        if not word or not ipa or word not in result:
+            continue
+        result = result.replace(word, f'<phoneme alphabet="ipa" ph="{ipa}">{word}</phoneme>')
+    return result
+
+
 def cache_key(video_sha: str, spoken: str, speaker: str, rate: float) -> str:
     payload = f"{video_sha}\0{speech_chars(spoken)}\0{speaker}\0{rate:.4f}".encode()
     return hashlib.sha256(payload).hexdigest()[:24]
@@ -499,11 +517,14 @@ def synthesize_to_cache(
     rate: float = 1.0,
     force: bool = False,
     post=None,
+    phoneme_hints: dict[str, str] | None = None,
 ) -> dict:
     """Synthesize spoken line with idempotent qa/tts cache. `post` is injectable for tests."""
     spoken = (spoken or "").strip()
     if not speech_chars(spoken):
         raise DoubaoTTSError(f"{shot}: empty spoken line for Doubao TTS")
+    # Phoneme markup stays opt-in; default native-H3 path never supplies hints.
+    rendered = apply_phoneme_hints(spoken, hints=phoneme_hints)
     digest = cache_key(video_sha, spoken, speaker, rate)
     path = cache_path(film, shot, digest)
     if path.is_file() and not force:
@@ -516,7 +537,7 @@ def synthesize_to_cache(
             "duration_sec": ffprobe_duration(path),
         }
     poster = post or _post_tts
-    audio = poster(spoken, speaker, rate)
+    audio = poster(rendered, speaker, rate)
     path.parent.mkdir(parents=True, exist_ok=True)
     _mp3_to_wav(audio, path)
     return {

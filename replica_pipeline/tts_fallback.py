@@ -46,6 +46,25 @@ except ImportError:
 # retry after the first mild fail, then TTS (within the approved 1–2 budget).
 MILD_SPEECH_RETRIES = 2
 
+# Default = native H3 audio. Doubao TTS remux only when explicitly enabled.
+_TTS_FALLBACK_ENABLED = False
+
+
+def set_tts_fallback_enabled(enabled: bool) -> None:
+    """Process-level switch set by autorun / night-batch CLI flags."""
+    global _TTS_FALLBACK_ENABLED
+    _TTS_FALLBACK_ENABLED = bool(enabled)
+
+
+def tts_fallback_enabled() -> bool:
+    """True only with --enable-tts-fallback / --require-tts or REPLICA_ENABLE_TTS_FALLBACK."""
+    if _TTS_FALLBACK_ENABLED:
+        return True
+    import os
+    return str(os.environ.get("REPLICA_ENABLE_TTS_FALLBACK") or "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
 
 def _copy_artifact(source: Path, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -104,7 +123,8 @@ def mark_audio_source(
     except (OSError, ValueError):
         return
     record = ensure_shot_state(report, shot)
-    if record.get("status") == "failed":
+    # Best-effort native H3 may promote a previously failed isolate; allow the flip.
+    if record.get("status") == "failed" and audio_source != "h3_best_effort":
         return
     record.update(
         status="passed",
@@ -114,6 +134,8 @@ def mark_audio_source(
         last_failure_category="",
         audio_source=audio_source,
     )
+    if audio_source == "h3_best_effort":
+        record["mild_asr_accepted"] = True
     if tts_speaker:
         record["tts_speaker"] = tts_speaker
     if tts_cache_key:
@@ -123,8 +145,12 @@ def mark_audio_source(
     mark_shot_passed(film, shot, stage="h3_video")
 
 
-def _spoken_line(row: dict) -> str:
-    return compile_shot_text(row.get("spoken") or row.get("vo") or "")["spoken"]
+def _spoken_line(row: dict, *, film: Path | None = None) -> str:
+    try:
+        from .spoken_normalize import normalize_spoken
+    except ImportError:
+        from spoken_normalize import normalize_spoken
+    return normalize_spoken(compile_shot_text(row.get("spoken") or row.get("vo") or "")["spoken"], film=film)
 
 
 def _visual_passed_task(task: dict) -> bool:
@@ -174,6 +200,8 @@ def should_trigger_tts_fallback(
     *,
     categories: list[str] | tuple[str, ...] | None = None,
 ) -> bool:
+    if not tts_fallback_enabled():
+        return False
     if not _speech_only_failure(task, categories):
         return False
     meaning = {}
@@ -193,11 +221,165 @@ def should_trigger_tts_fallback(
 
 def should_trigger_tts_before_hard_cap(film: Path, shot: str, *, used: int, cap: int) -> bool:
     """Prefer TTS over burning the final H3 slot when one mild visual-PASS ASR take exists."""
+    if not tts_fallback_enabled():
+        return False
     if used < max(0, cap - 1):
         return False
     if not tts_doubao.configured():
         return False
     return count_mild_speech_failures(film, shot) >= 1
+
+
+def _mild_issue_blob(item: dict, meaning: dict | None) -> str:
+    parts = [str(x) for x in (item.get("issues") or [])]
+    if isinstance(meaning, dict):
+        parts.extend(str(x) for x in (meaning.get("issues") or []))
+    return " ".join(parts)
+
+
+def is_best_effort_eligible(item: dict, meaning: dict | None = None) -> bool:
+    """Visual PASS + mild non-core ASR only — never garble / negation / banned product mangling."""
+    categories = set(item.get("failure_categories") or [])
+    if not categories or not categories <= {"asr_meaning", "audio"}:
+        return False
+    if item.get("visual_status") != "PASS":
+        return False
+    if item.get("visual_issues"):
+        return False
+    if meaning and is_garble_speech_failure(meaning):
+        return False
+    blob = _mild_issue_blob(item, meaning)
+    if "number or negation changed" in blob:
+        return False
+    if "违禁" in blob or "banned" in blob.casefold():
+        return False
+    return True
+
+
+def select_best_effort_h3_candidate(film: Path, shot: str) -> tuple[Path, dict, dict, dict] | None:
+    """Pick the highest-coverage / lowest-CER mild visual-PASS H3 take."""
+    data = load_candidates(film)
+    items = list(data.get("shots", {}).get(shot, {}).get("items") or [])
+    meaning_lock = {}
+    try:
+        meaning_lock = read_strict_json(film / "qa/H3-MEANING.json").get("shots") or {}
+    except (OSError, ValueError, KeyError, TypeError):
+        meaning_lock = {}
+    ranked: list[tuple[float, float, Path, dict, dict, dict]] = []
+    for item in items:
+        if not item.get("video") or not item.get("task"):
+            continue
+        video = film / item["video"]
+        task_path = film / item["task"]
+        if not video.is_file() or not task_path.is_file():
+            continue
+        try:
+            state = read_strict_json(task_path)
+        except (OSError, ValueError):
+            continue
+        meaning = meaning_lock.get(shot) if isinstance(meaning_lock.get(shot), dict) else None
+        if meaning and meaning.get("video_sha256") not in {
+            state.get("download_sha256"), state.get("sha256"), file_sha256(video),
+        }:
+            meaning = None
+        if not is_best_effort_eligible(item, meaning):
+            continue
+        coverage = float((meaning or {}).get("coverage") or item.get("coverage") or 0.0)
+        cer = float((meaning or {}).get("cer") or item.get("cer") or 1.0)
+        ranked.append((coverage, -cer, video, state, item, meaning or {}))
+    if not ranked:
+        return None
+    ranked.sort(reverse=True)
+    _, _, video, state, item, meaning = ranked[0]
+    return video, state, item, meaning
+
+
+def apply_h3_best_effort(film: Path, shot: str, *, provider: str = "auto") -> dict:
+    """Promote the best mild native-H3 take into Stage 6 without TTS remux or VO rollback."""
+    film = Path(film).resolve()
+    selected = select_best_effort_h3_candidate(film, shot)
+    if selected is None:
+        raise ValueError(f"{shot}: no mild visual-PASS H3 candidate for best-effort accept")
+    source_video, state, item, prior_meaning = selected
+    role, bootstrap, _ = voice_requirements(film, shot, verify_bank=False)
+    active_video = film / "shots" / f"{shot}.mp4"
+    _copy_artifact(source_video, active_video)
+    digest = file_sha256(active_video)
+    asr_path = film / "qa" / "asr" / f"{shot}.json"
+    # Prefer candidate ASR if present beside the archived take.
+    cand_asr = source_video.with_name("asr.json")
+    if cand_asr.is_file():
+        _copy_artifact(cand_asr, asr_path)
+    meaning = verify_shot_meaning(film, shot, asr_path=asr_path)
+    best_effort_issues = list(meaning.get("issues") or prior_meaning.get("issues") or item.get("issues") or [])
+    # Keep metrics honest; mark accepted so Stage-5/6 gates can proceed without TTS.
+    meaning = {
+        **meaning,
+        "verdict": "PASS",
+        "issues": [],
+        "blocking_issues": [],
+        "mild_asr_accepted": True,
+        "audio_source": "h3_best_effort",
+        "best_effort_issues": best_effort_issues,
+        "asr_path": str(asr_path.relative_to(film)),
+    }
+    write_meaning(film, shot, meaning)
+    reviewed = state.get("candidate_visual_review")
+    if not isinstance(reviewed, dict) or reviewed.get("status") != "PASS":
+        reviewed = review_shot(film, shot, provider=provider)
+    if reviewed.get("status") != "PASS":
+        raise ValueError(f"{shot}: visual review not PASS for best-effort H3 take")
+    record_shot_review(film, shot, reviewed)
+    task_path = film / "tasks" / f"{shot}.task.json"
+    accepted = {
+        **state,
+        "state": "DOWNLOADED",
+        "acceptance": "PASS",
+        "technical_decode": "PASS",
+        "sha256": digest,
+        "download_sha256": digest,
+        "acceptance_asr_sha256": meaning["asr_sha256"],
+        "role": role,
+        "file": str(active_video),
+        "audio_source": "h3_best_effort",
+        "mild_asr_accepted": True,
+        "best_effort_issues": best_effort_issues,
+    }
+    for key in ("acceptance_error", "failure_categories", "visual_issues", "speech_failure",
+                "track_speech_failure", "review_schema_failures", "tts_speaker", "tts_cache_key"):
+        accepted.pop(key, None)
+    write_json(task_path, accepted)
+    if role and shot == bootstrap:
+        ensure_voice_lock(film, role=role, shot=shot)
+    mark_audio_source(film, shot, audio_source="h3_best_effort")
+    # Persist mild flag on the autorun ledger even if mark_audio_source short-circuits.
+    try:
+        from .automation import REPORT_NAME, ensure_shot_state
+    except ImportError:
+        from automation import REPORT_NAME, ensure_shot_state
+    report_path = film / REPORT_NAME
+    if report_path.is_file():
+        try:
+            report = read_strict_json(report_path)
+            record = ensure_shot_state(report, shot)
+            record.update(
+                status="passed", video_status="passed", stage="h3_video",
+                stop_reason="", last_failure_category="",
+                audio_source="h3_best_effort", mild_asr_accepted=True,
+            )
+            write_json(report_path, report)
+        except (OSError, ValueError):
+            pass
+    return {
+        "ok": True,
+        "shot": shot,
+        "audio_source": "h3_best_effort",
+        "mild_asr_accepted": True,
+        "candidate_id": item.get("candidate_id"),
+        "coverage": meaning.get("coverage"),
+        "cer": meaning.get("cer"),
+        "best_effort_issues": best_effort_issues,
+    }
 
 
 def _select_visual_candidate(film: Path, shot: str, task: dict) -> tuple[Path, dict, dict]:
@@ -232,6 +414,11 @@ def apply_tts_fallback(
     force: bool = False,
 ) -> dict:
     """Replace soundtrack on a visual-passed take, re-verify ASR, and finish acceptance."""
+    if not force and not tts_fallback_enabled():
+        raise DoubaoTTSError(
+            f"{shot}: Doubao TTS fallback disabled (native H3 mode); "
+            "pass --enable-tts-fallback to allow remux"
+        )
     film = Path(film).resolve()
     row = shot_row(film, shot)
     role, bootstrap, _ = voice_requirements(film, shot, verify_bank=False)
@@ -240,7 +427,7 @@ def apply_tts_fallback(
     task_path = film / "tasks" / f"{shot}.task.json"
     task = read_strict_json(task_path) if task_path.is_file() else {}
     source_video, state, item = _select_visual_candidate(film, shot, task)
-    spoken = _spoken_line(row)
+    spoken = _spoken_line(row, film=film)
     if not speech_chars(spoken):
         raise DoubaoTTSError(f"{shot}: empty spoken line")
     person_traits = None
@@ -353,13 +540,15 @@ def maybe_force_host_tts(
     post=None,
 ) -> dict | None:
     """After visual PASS, unify HOST audio onto the locked Doubao speaker."""
+    if not tts_fallback_enabled():
+        return None
     if not role or shot == bootstrap:
         return None
     speaker = host_tts_locked(film)
     if not speaker:
         return None
     row = shot_row(film, shot)
-    spoken = _spoken_line(row)
+    spoken = _spoken_line(row, film=film)
     if not speech_chars(spoken):
         return None
     video_sha = file_sha256(video)

@@ -1230,6 +1230,7 @@ def cmd_night_batch(args: argparse.Namespace) -> int:
         master_voice_bank=Path(args.master_voice_bank) if args.master_voice_bank else None,
         export_dir=Path(args.export_dir) if args.export_dir else None,
         report_dir=Path(args.report_dir) if args.report_dir else None,
+        enable_tts_fallback=bool(getattr(args, "enable_tts_fallback", False)),
         require_tts=bool(getattr(args, "require_tts", False)),
     )
     print(json.dumps({"passed": result["passed"], "failed": result["failed"],
@@ -1277,6 +1278,7 @@ def cmd_automation(args: argparse.Namespace) -> int:
                 presenter_template=Path(args.presenter_template) if getattr(args, "presenter_template", None) else None,
                 master_voice_bank=Path(args.master_voice_bank) if getattr(args, "master_voice_bank", None) else None,
                 export_dir=Path(args.export_dir) if getattr(args, "export_dir", None) else None,
+                enable_tts_fallback=bool(getattr(args, "enable_tts_fallback", False)),
                 require_tts=bool(getattr(args, "require_tts", False)),
             )
             ok = result["verdict"] in {"PASS", "RUNNING"}
@@ -1734,9 +1736,12 @@ def main() -> int:
                            help="Global/template master voice bank directory for S01 timbre lock")
             p.add_argument("--export-dir",
                            help="Archive assembled captioned.mp4 here after QC (default: <parent>/exports)")
+            p.add_argument("--enable-tts-fallback", action="store_true",
+                           help="Allow Doubao TTS remux when native H3 speech fails "
+                                "(default: keep H3 audio; never call macOS say)")
             p.add_argument("--require-tts", action="store_true",
                            help="Fail preflight when Doubao TTS credentials are missing "
-                                "(default: warn and continue with native H3)")
+                                "(also enables --enable-tts-fallback)")
         if name == "make-stills":
             p.add_argument("--attempts", type=int)
 
@@ -1756,9 +1761,11 @@ def main() -> int:
         p.add_argument("--master-voice-bank")
         p.add_argument("--export-dir")
         p.add_argument("--report-dir", help="Where to write BATCH_REPORT.json/md (default: first film parent)")
+        p.add_argument("--enable-tts-fallback", action="store_true",
+                       help="Allow Doubao TTS remux (default: native H3 audio only)")
         p.add_argument("--require-tts", action="store_true",
                        help="Fail preflight when Doubao TTS credentials are missing "
-                            "(default: warn and continue with native H3)")
+                            "(also enables --enable-tts-fallback)")
         p.set_defaults(func=cmd_night_batch)
 
     p = sub.add_parser("extract-bgm")

@@ -209,24 +209,28 @@ class SpeechTriggerTests(unittest.TestCase):
                 "candidate_visual_review": {"status": "PASS"},
                 "download_sha256": "a" * 64,
             }
-            self.assertTrue(tts_fallback.should_trigger_tts_fallback(film, "S01", task))
+            tts_fallback.set_tts_fallback_enabled(True)
+            try:
+                self.assertTrue(tts_fallback.should_trigger_tts_fallback(film, "S01", task))
 
-            mild = {
-                "cer": 0.2, "coverage": 0.9, "recognized": "这款盒",
-                "expected_spoken": "这款包", "issues": ["changed words: 包 → 盒"],
-            }
-            _write_json(film / "qa/H3-MEANING.json", {"shots": {"S01": mild}})
-            _write_json(film / "qa/CANDIDATES.json", {"shots": {"S01": {"items": []}}})
-            self.assertFalse(tts_fallback.should_trigger_tts_fallback(film, "S01", task))
-            _write_json(film / "qa/CANDIDATES.json", {"shots": {"S01": {"items": [
-                {"failure_categories": ["asr_meaning"], "visual_status": "PASS", "issues": ["x"]},
-            ]}}})
-            self.assertFalse(tts_fallback.should_trigger_tts_fallback(film, "S01", task))
-            _write_json(film / "qa/CANDIDATES.json", {"shots": {"S01": {"items": [
-                {"failure_categories": ["asr_meaning"], "visual_status": "PASS", "issues": ["x"]},
-                {"failure_categories": ["asr_meaning"], "visual_status": "PASS", "issues": ["y"]},
-            ]}}})
-            self.assertTrue(tts_fallback.should_trigger_tts_fallback(film, "S01", task))
+                mild = {
+                    "cer": 0.2, "coverage": 0.9, "recognized": "这款盒",
+                    "expected_spoken": "这款包", "issues": ["changed words: 包 → 盒"],
+                }
+                _write_json(film / "qa/H3-MEANING.json", {"shots": {"S01": mild}})
+                _write_json(film / "qa/CANDIDATES.json", {"shots": {"S01": {"items": []}}})
+                self.assertFalse(tts_fallback.should_trigger_tts_fallback(film, "S01", task))
+                _write_json(film / "qa/CANDIDATES.json", {"shots": {"S01": {"items": [
+                    {"failure_categories": ["asr_meaning"], "visual_status": "PASS", "issues": ["x"]},
+                ]}}})
+                self.assertFalse(tts_fallback.should_trigger_tts_fallback(film, "S01", task))
+                _write_json(film / "qa/CANDIDATES.json", {"shots": {"S01": {"items": [
+                    {"failure_categories": ["asr_meaning"], "visual_status": "PASS", "issues": ["x"]},
+                    {"failure_categories": ["asr_meaning"], "visual_status": "PASS", "issues": ["y"]},
+                ]}}})
+                self.assertTrue(tts_fallback.should_trigger_tts_fallback(film, "S01", task))
+            finally:
+                tts_fallback.set_tts_fallback_enabled(False)
 
 
 class HostBootstrapTtsTests(unittest.TestCase):
@@ -319,54 +323,58 @@ class HostBootstrapTtsTests(unittest.TestCase):
                 ),
             })
 
-            with patch.object(tts_fallback, "verify_shot_meaning", side_effect=fake_verify), \
-                 patch.object(tts_fallback, "review_shot", side_effect=fake_review), \
-                 patch.object(tts_fallback, "record_shot_review", return_value=None), \
-                 patch.object(tts_fallback, "ensure_voice_lock", side_effect=lambda film, **kw: (
-                     tts_fallback.annotate_voice_lock_tts(
-                         film, "HOST",
-                         tts_doubao.resolve_speaker(film)["speaker"],
-                     ) or {"wav": "qa/voice-lock/S01-voice.wav"}
-                 )):
-                # ensure_voice_lock mock should also create wav meta; simplify by writing bank.
-                (film / "qa/voice-lock").mkdir(parents=True)
-                _tone_wav(film / "qa/voice-lock" / "S01-voice.wav", sec=0.5)
-                result = tts_fallback.apply_tts_fallback(film, "S01", provider="openai", post=fake_post)
+            tts_fallback.set_tts_fallback_enabled(True)
+            try:
+                with patch.object(tts_fallback, "verify_shot_meaning", side_effect=fake_verify), \
+                     patch.object(tts_fallback, "review_shot", side_effect=fake_review), \
+                     patch.object(tts_fallback, "record_shot_review", return_value=None), \
+                     patch.object(tts_fallback, "ensure_voice_lock", side_effect=lambda film, **kw: (
+                         tts_fallback.annotate_voice_lock_tts(
+                             film, "HOST",
+                             tts_doubao.resolve_speaker(film)["speaker"],
+                         ) or {"wav": "qa/voice-lock/S01-voice.wav"}
+                     )):
+                    # ensure_voice_lock mock should also create wav meta; simplify by writing bank.
+                    (film / "qa/voice-lock").mkdir(parents=True)
+                    _tone_wav(film / "qa/voice-lock" / "S01-voice.wav", sec=0.5)
+                    result = tts_fallback.apply_tts_fallback(film, "S01", provider="openai", post=fake_post)
 
-            self.assertTrue(result["ok"])
-            speaker = result["tts_speaker"]
-            self.assertTrue(speaker)
-            self.assertEqual(tts_fallback.host_tts_locked(film), speaker)
+                self.assertTrue(result["ok"])
+                speaker = result["tts_speaker"]
+                self.assertTrue(speaker)
+                self.assertEqual(tts_fallback.host_tts_locked(film), speaker)
 
-            # S02 gate: voice bank + tts lock present.
-            from replica_pipeline.voice_lock import voice_requirements
-            # Rebuild a valid voice bank entry pointing at current S01.
-            from replica_pipeline.video_qa import file_sha256
-            s01_sha = file_sha256(film / "shots" / "S01.mp4")
-            _write_json(film / "qa/VOICE-LOCK.json", {
-                "roles": {
-                    "HOST": {
-                        "source_shot": "S01",
-                        "source_sha256": s01_sha,
-                        "wav": "qa/voice-lock/S01-voice.wav",
-                        "wav_sha256": file_sha256(film / "qa/voice-lock" / "S01-voice.wav"),
-                        "tts_speaker": speaker,
-                        "audio_source": "tts_fallback",
+                # S02 gate: voice bank + tts lock present.
+                from replica_pipeline.voice_lock import voice_requirements
+                # Rebuild a valid voice bank entry pointing at current S01.
+                from replica_pipeline.video_qa import file_sha256
+                s01_sha = file_sha256(film / "shots" / "S01.mp4")
+                _write_json(film / "qa/VOICE-LOCK.json", {
+                    "roles": {
+                        "HOST": {
+                            "source_shot": "S01",
+                            "source_sha256": s01_sha,
+                            "wav": "qa/voice-lock/S01-voice.wav",
+                            "wav_sha256": file_sha256(film / "qa/voice-lock" / "S01-voice.wav"),
+                            "tts_speaker": speaker,
+                            "audio_source": "tts_fallback",
+                        }
                     }
-                }
-            })
-            role, bootstrap, bank = voice_requirements(film, "S02", verify_bank=True)
-            self.assertEqual(role, "HOST")
-            self.assertEqual(bootstrap, "S01")
-            self.assertIsNotNone(bank)
+                })
+                role, bootstrap, bank = voice_requirements(film, "S02", verify_bank=True)
+                self.assertEqual(role, "HOST")
+                self.assertEqual(bootstrap, "S01")
+                self.assertIsNotNone(bank)
 
-            state = {"duration_requested": 2.0, "download_sha256": file_sha256(film / "shots" / "S02.mp4")}
-            forced = tts_fallback.maybe_force_host_tts(
-                film, "S02", film / "shots" / "S02.mp4", state, "HOST", "S01", post=fake_post,
-            )
-            self.assertIsNotNone(forced)
-            self.assertEqual(forced["speaker"], speaker)
-            self.assertTrue(all(item == speaker for item in calls))
+                state = {"duration_requested": 2.0, "download_sha256": file_sha256(film / "shots" / "S02.mp4")}
+                forced = tts_fallback.maybe_force_host_tts(
+                    film, "S02", film / "shots" / "S02.mp4", state, "HOST", "S01", post=fake_post,
+                )
+                self.assertIsNotNone(forced)
+                self.assertEqual(forced["speaker"], speaker)
+                self.assertTrue(all(item == speaker for item in calls))
+            finally:
+                tts_fallback.set_tts_fallback_enabled(False)
 
 
 if __name__ == "__main__":
