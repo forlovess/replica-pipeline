@@ -895,6 +895,23 @@ def _receipt_voice_candidates(film: Path, state: dict) -> list[Path]:
         refs.append(root / "S01-voice.wav")
         if root.is_dir():
             refs.extend(sorted(root.glob("*.wav")))
+    try:
+        from .presenter_bootstrap import resolve_master_voice_bank
+    except ImportError:
+        from presenter_bootstrap import resolve_master_voice_bank
+    try:
+        resolved_bank = resolve_master_voice_bank()
+    except (OSError, ValueError, TypeError):
+        resolved_bank = None
+    if resolved_bank is not None:
+        refs.append(Path(resolved_bank) / "S01-voice.wav")
+        if Path(resolved_bank).is_dir():
+            refs.extend(sorted(Path(resolved_bank).glob("*.wav")))
+    # Night-batch layouts keep a sibling e2e master bank next to film folders.
+    for sibling in (film.parent / "e2e-master-voice-bank", film.parent.parent / "e2e-master-voice-bank"):
+        if sibling.is_dir():
+            refs.append(sibling / "S01-voice.wav")
+            refs.extend(sorted(sibling.glob("*.wav")))
     # Preserve order while dropping duplicates.
     seen: set[Path] = set()
     unique: list[Path] = []

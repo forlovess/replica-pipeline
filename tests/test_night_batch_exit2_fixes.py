@@ -331,6 +331,27 @@ class BootstrapVoiceReceiptTests(unittest.TestCase):
                 self.assertEqual(h3_submit.accepted_shot_errors(film, {"id": "S01"}), [])
                 bootstrap_errors.assert_called()
 
+    def test_resolve_receipt_voice_from_sibling_e2e_master_bank(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            film = root / "01-film"
+            bank = root / "e2e-master-voice-bank"
+            (film / "qa/voice-lock").mkdir(parents=True)
+            bank.mkdir()
+            seeded = b"sibling-master-timbre"
+            (bank / "S01-voice.wav").write_bytes(seeded)
+            # Film bank already overwritten by extract.
+            (film / "qa/voice-lock/S01-voice.wav").write_bytes(b"extracted")
+            state = {
+                "shot": "S01",
+                "voice_ref": str(film / "qa/voice-lock/S01-voice.wav"),
+                "voice_sha256": _sha(seeded),
+            }
+            resolved = h3_submit._resolve_receipt_voice_wav(film, state)
+            self.assertEqual(resolved, bank / "S01-voice.wav")
+            preserved = h3_submit._preserve_bootstrap_submission_voice(film, "S01", state)
+            self.assertEqual(file_sha256(Path(preserved["voice_ref"])), _sha(seeded))
+
     def test_preserve_and_validate_ignore_extracted_bank_overwrite(self):
         with tempfile.TemporaryDirectory() as directory:
             film = Path(directory)
