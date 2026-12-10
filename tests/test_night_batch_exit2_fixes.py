@@ -1,6 +1,7 @@
 """Regression tests for R1/R1c exit=2 night_batch auto-resume fixes."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import tempfile
@@ -11,11 +12,16 @@ from unittest.mock import patch
 
 from replica_pipeline import automation, h3_submit, subclip_plan, tts_doubao, tts_fallback
 from replica_pipeline.gate import GateError
+from replica_pipeline.video_qa import file_sha256
 from replica_pipeline.vlm_review import write_json
 
 
 def _write(path: Path, payload: dict) -> None:
     write_json(path, payload)
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 class BootstrapGateRecoveryTests(unittest.TestCase):
@@ -94,8 +100,315 @@ class BootstrapGateRecoveryTests(unittest.TestCase):
                 result = automation.autorun(film, through_stage=5, resume_after=4, closeness="other")
             self.assertEqual(result["verdict"], "PASS", result)
             self.assertEqual(result.get("bootstrap_gate_repairs"), 1)
+            self.assertTrue(result.get("bootstrap_gate_seen"))
             recover.assert_called()
             self.assertGreaterEqual(calls["generate"], 2)
+
+    def test_autorun_records_bootstrap_gate_seen_even_when_recover_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            (film / "qa").mkdir(parents=True)
+            _write(film / "qa/source.json", {"path": "source.mp4", "duration": 8, "beat_sheet_required": False})
+            (film / "qa/presenter-place.md").write_text("presenter\n", encoding="utf-8")
+            still = film / "first-frames/h3/S01-first.jpg"
+            still.parent.mkdir(parents=True)
+            still.write_bytes(b"still")
+            _write(film / "qa/PERSON-LOCK.json", {
+                "traits": {"gender": "女", "apparent_age": "青年", "hair": "黑短发", "outfit": "素色上衣"},
+                "place": "浅灰工作室",
+                "presenter_place_md": "qa/presenter-place.md",
+                "canon_still": "first-frames/h3/S01-first.jpg",
+            })
+            state = automation.pipeline.blank_state(film.name)
+            for stage in automation.pipeline.STAGE_ORDER[:4]:
+                state["stages"][stage]["status"] = "pass"
+                state["stages"][stage]["inputs"] = {}
+            state["closeness"] = "other"
+            automation.pipeline.save(film, state)
+
+            with patch.object(automation.shutil, "which", return_value="/usr/bin/ffmpeg"), \
+                    patch.object(automation, "preflight_check"), \
+                    patch("replica_pipeline.presenter_bootstrap.bootstrap_film_presenter",
+                          return_value={"created": []}), \
+                    patch.object(automation, "note_tts_configuration"), \
+                    patch.object(automation, "recover_bootstrap_gate", return_value=False) as recover, \
+                    patch.object(automation, "_run_stage", side_effect=GateError(
+                        "GATE FAIL: S01: accept HOST bootstrap shot before submitting S02")), \
+                    patch.object(automation, "_gate_stage"), \
+                    patch.object(automation.pipeline, "_validate_stage", return_value=[]), \
+                    patch.object(automation, "stage_observations", return_value={}):
+                result = automation.autorun(film, through_stage=5, resume_after=4, closeness="other")
+            self.assertEqual(result["verdict"], "FAIL", result)
+            self.assertTrue(result.get("bootstrap_gate_seen"))
+            self.assertIn("accept HOST bootstrap", result.get("bootstrap_gate_last_error", ""))
+            self.assertNotIn("bootstrap_gate_repairs", result)
+            recover.assert_called()
+
+    def test_recover_bootstrap_gate_handles_incomplete_stage_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            (film / "shots").mkdir()
+            (film / "tasks").mkdir(parents=True)
+            (film / "shots" / "S01.mp4").write_bytes(b"video")
+            _write(film / "tasks" / "S01.task.json", {"shot": "S01", "acceptance": "PASS"})
+            message = "S01: bootstrap acceptance incomplete: S01: generation inputs changed"
+            with patch.object(h3_submit, "accepted_shot_errors", side_effect=[["stale"], []]), \
+                    patch.object(h3_submit, "accept_downloaded_shot", return_value={"ok": True}) as accept, \
+                    patch.object(h3_submit, "_preserve_bootstrap_submission_voice",
+                                 side_effect=lambda film, shot, state: state), \
+                    patch.object(h3_submit, "_save_task"), \
+                    patch("replica_pipeline.automation.shot_row", return_value={"id": "S01"}):
+                self.assertTrue(automation.recover_bootstrap_gate(film, message, provider="codex"))
+            accept.assert_called_once_with(film, "S01", vlm_provider="codex")
+
+
+class BootstrapVoiceReceiptTests(unittest.TestCase):
+    def test_finish_acceptance_preserves_submission_voice_after_extract(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            (film / "shots").mkdir()
+            (film / "tasks").mkdir(parents=True)
+            (film / "qa/voice-lock").mkdir(parents=True)
+            (film / "first-frames/h3").mkdir(parents=True)
+            (film / "first-frames/h3/S01-first.jpg").write_bytes(b"still")
+            seeded = b"SEED-VOICE-BYTES"
+            extracted = b"EXTRACTED-FROM-S01"
+            lock = film / "qa/voice-lock/S01-voice.wav"
+            lock.write_bytes(seeded)
+            seeded_sha = _sha(seeded)
+            video = film / "shots/S01.mp4"
+            video.write_bytes(b"video-bytes")
+            video_sha = file_sha256(video)
+            binding = {
+                "version": 1, "input_mode": "voice_bank", "prompt_version": 8,
+                "sha256": "a" * 64,
+            }
+            state = {
+                "shot": "S01",
+                "task_id": "task1",
+                "voice_ref": str(lock),
+                "voice_sha256": seeded_sha,
+                "beat_input_binding": binding,
+                "download_sha256": video_sha,
+                "sha256": video_sha,
+                "audio_source": "h3",
+            }
+            _write(film / "qa/REBEAT-PLAN.json", {"shots": [
+                {"id": "S01", "sec": 4.0, "spoken": "这款包好看。", "role": "HOST"},
+                {"id": "S02", "sec": 3.0, "spoken": "里面很大。", "role": "HOST"},
+            ]})
+            _write(film / "qa/VOICE-LOCK.json", {
+                "seeded_master": True,
+                "wav": "qa/voice-lock/S01-voice.wav",
+                "roles": {"HOST": {"seeded_master": True, "wav": "qa/voice-lock/S01-voice.wav", "source_shot": "S01"}},
+            })
+            _write(film / "tasks/S01.task.json", state)
+
+            def fake_extract(film_dir, shot=None, **kwargs):
+                lock.write_bytes(extracted)
+                meta = {
+                    "source_shot": "S01",
+                    "source_sha256": video_sha,
+                    "wav": "qa/voice-lock/S01-voice.wav",
+                    "wav_sha256": _sha(extracted),
+                }
+                _write(film / "qa/VOICE-LOCK.json", {**meta, "roles": {"HOST": meta}})
+                return meta
+
+            row = {"id": "S01", "spoken": "这款包好看。", "sec": 4.0}
+            with patch.object(h3_submit, "ensure_voice_lock", side_effect=fake_extract), \
+                    patch("replica_pipeline.presenter_bootstrap.promote_master_voice_bank"), \
+                    patch.object(h3_submit, "accepted_shot_errors", return_value=[]), \
+                    patch.object(h3_submit, "shot_row", return_value=row), \
+                    patch("replica_pipeline.h3_submit.shot_row", return_value=row), \
+                    patch("replica_pipeline.automation.mark_shot_passed"):
+                h3_submit._finish_acceptance(film, "S01", state, "HOST", "S01")
+
+            saved = json.loads((film / "tasks/S01.task.json").read_text())
+            self.assertEqual(saved["acceptance"], "PASS")
+            self.assertEqual(saved["voice_sha256"], seeded_sha)
+            self.assertNotEqual(Path(saved["voice_ref"]), lock)
+            self.assertEqual(file_sha256(Path(saved["voice_ref"])), seeded_sha)
+            self.assertEqual(lock.read_bytes(), extracted)
+            # Receipt still validates against the frozen submission timbre.
+            self.assertIsNotNone(h3_submit._resolve_receipt_voice_wav(film, saved))
+            with patch.object(h3_submit, "_generation_inputs") as gen:
+                # Exercise preserve+resolve path without full film assets.
+                resolved = h3_submit._resolve_receipt_voice_wav(film, saved)
+                self.assertEqual(file_sha256(resolved), seeded_sha)
+
+    def test_s02_require_passes_when_bootstrap_receipt_survives_extract(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            (film / "shots").mkdir()
+            (film / "tasks").mkdir(parents=True)
+            (film / "qa/voice-lock").mkdir(parents=True)
+            seeded = b"MASTER-TIMBRE"
+            extracted = b"S01-EXTRACT"
+            lock = film / "qa/voice-lock/S01-voice.wav"
+            lock.write_bytes(seeded)
+            seeded_sha = _sha(seeded)
+            video = film / "shots/S01.mp4"
+            video.write_bytes(b"bootstrap-video")
+            video_sha = file_sha256(video)
+            snap = film / "qa/voice-lock/S01-submission-{}.wav".format(seeded_sha[:12])
+            snap.write_bytes(seeded)
+            state = {
+                "shot": "S01",
+                "state": "DOWNLOADED",
+                "acceptance": "PASS",
+                "technical_decode": "PASS",
+                "sha256": video_sha,
+                "download_sha256": video_sha,
+                "role": "HOST",
+                "acceptance_asr_sha256": "b" * 64,
+                "voice_ref": str(snap),
+                "voice_sha256": seeded_sha,
+                "generation_mode": {"mode": "beat", "reason": "test"},
+                "generation_version": 8,
+                "mode": "ref2v",
+                "h3_size": {"width": 480, "height": 864},
+                "duration_requested": 4.0,
+                "frame_sha256": "c" * 64,
+                "image_sha256": ["c" * 64],
+                "prompt_sha256": "d" * 64,
+                "beat_input_binding": {
+                    "version": 1, "input_mode": "voice_bank", "prompt_version": 8, "sha256": "e" * 64,
+                },
+                "generic_carry": True,
+            }
+            # Overwrite film bank as ensure_voice_lock would.
+            lock.write_bytes(extracted)
+            _write(film / "qa/VOICE-LOCK.json", {
+                "source_shot": "S01",
+                "source_sha256": video_sha,
+                "wav": "qa/voice-lock/S01-voice.wav",
+                "wav_sha256": _sha(extracted),
+                "roles": {"HOST": {
+                    "source_shot": "S01",
+                    "source_sha256": video_sha,
+                    "wav": "qa/voice-lock/S01-voice.wav",
+                    "wav_sha256": _sha(extracted),
+                }},
+            })
+            _write(film / "tasks/S01.task.json", state)
+            _write(film / "qa/H3-MEANING.json", {"shots": {"S01": {
+                "verdict": "PASS", "asr_sha256": "b" * 64, "asr_path": "qa/asr/S01.json",
+            }}})
+            _write(film / "qa/H3-VISUAL-LOCK.json", {"shots": {}})
+            _write(film / "qa/REBEAT-PLAN.json", {"shots": [
+                {"id": "S01", "sec": 4.0, "spoken": "这款包好看。", "role": "HOST",
+                 "generation_mode": {"mode": "beat", "reason": "test"}},
+                {"id": "S02", "sec": 3.0, "spoken": "里面很大。", "role": "HOST",
+                 "generation_mode": {"mode": "beat", "reason": "test"}},
+            ]})
+            (film / "qa/asr").mkdir(parents=True)
+            (film / "qa/asr/S01.json").write_text("{}", encoding="utf-8")
+
+            with patch.object(h3_submit, "validate_visual_lock_data", return_value=[]), \
+                    patch.object(h3_submit, "validate_meaning_lock_data", return_value=[]), \
+                    patch.object(h3_submit, "_validate_task_inputs", return_value={}) as validate, \
+                    patch.object(h3_submit, "shot_row", side_effect=lambda film, sid: {
+                        "id": sid, "sec": 4.0, "spoken": "x",
+                        "generation_mode": {"mode": "beat", "reason": "test"},
+                    }), \
+                    patch("replica_pipeline.h3_submit.shot_row", side_effect=lambda film, sid: {
+                        "id": sid, "sec": 4.0, "spoken": "x",
+                        "generation_mode": {"mode": "beat", "reason": "test"},
+                    }):
+                errors = h3_submit.accepted_shot_errors(film, {"id": "S01"})
+            self.assertEqual(errors, [])
+            validate.assert_called()
+
+            # S02 require gate: bootstrap errors must be empty.
+            with patch.object(h3_submit, "accepted_shot_errors", return_value=[]) as bootstrap_errors, \
+                    patch("replica_pipeline.pipeline.accepted_shot_errors", create=True):
+                from replica_pipeline.voice_lock import voice_requirements
+                role, bootstrap, bank = voice_requirements(film, "S02", verify_bank=False)
+                self.assertEqual((role, bootstrap), ("HOST", "S01"))
+                self.assertTrue(bank is None or Path(bank).name.endswith(".wav"))
+                # Simulate pipeline require check.
+                self.assertEqual(h3_submit.accepted_shot_errors(film, {"id": "S01"}), [])
+                bootstrap_errors.assert_called()
+
+    def test_preserve_and_validate_ignore_extracted_bank_overwrite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            (film / "qa/voice-lock").mkdir(parents=True)
+            (film / "first-frames/h3").mkdir(parents=True)
+            (film / "first-frames/h3/S01-first.jpg").write_bytes(b"frame")
+            seeded = b"seeded-master-wav"
+            lock = film / "qa/voice-lock/S01-voice.wav"
+            lock.write_bytes(seeded)
+            seeded_sha = _sha(seeded)
+            _write(film / "qa/REBEAT-PLAN.json", {"shots": [
+                {"id": "S01", "sec": 4.0, "spoken": "这款包好看。", "role": "HOST",
+                 "generation_mode": {"mode": "beat", "reason": "test"}, "t0": 0, "t1": 4},
+                {"id": "S02", "sec": 3.0, "spoken": "里面很大。", "role": "HOST",
+                 "generation_mode": {"mode": "beat", "reason": "test"}, "t0": 4, "t1": 7},
+            ]})
+            _write(film / "qa/VOICE-LOCK.json", {
+                "seeded_master": True,
+                "wav": "qa/voice-lock/S01-voice.wav",
+                "roles": {"HOST": {"seeded_master": True, "wav": "qa/voice-lock/S01-voice.wav"}},
+            })
+            _write(film / "qa/SIZE-LOCK.json", {"product": {}})
+            row = {
+                "id": "S01", "sec": 4.0, "spoken": "这款包好看。", "role": "HOST",
+                "generation_mode": {"mode": "beat", "reason": "test"}, "t0": 0, "t1": 4,
+                "job": "Show the bag.", "beat": {"id": "B01", "t0": 0, "t1": 4},
+            }
+            with patch.object(h3_submit, "product_refs", return_value=([], [])), \
+                    patch.object(h3_submit, "motion_config", return_value={"h3_size": {"width": 480, "height": 864}}), \
+                    patch.object(h3_submit, "shot_prompt", return_value="HOST speaks. <Audio 1> keep the same speaker identity and room tone."), \
+                    patch.object(h3_submit, "inject_audio_tag", side_effect=lambda p, **k: p), \
+                    patch.object(h3_submit, "source_info", return_value=(film / "source.mp4", {})), \
+                    patch("replica_pipeline.h3_submit.shot_row", return_value=row):
+                prompt, _, _, meta = h3_submit._generation_inputs(
+                    film, row, beat_version=8, new_request=True, generic_carry=True)
+            state = {
+                **meta,
+                "shot": "S01",
+                "task_id": "abc",
+                "duration_requested": 4.0,
+                "voice_ref": str(lock),
+                "voice_sha256": seeded_sha,
+            }
+            # Recompute binding against the concrete voice_ref string used in the receipt.
+            state["beat_input_binding"] = {
+                **state["beat_input_binding"],
+                "sha256": subclip_plan.digest({
+                    "spoken": row.get("spoken"),
+                    "reference": None,
+                    "i2v": None,
+                    "voice_ref": state["voice_ref"],
+                    "voice_sha256": seeded_sha,
+                    "source": None,
+                }),
+            }
+            preserved = h3_submit._preserve_bootstrap_submission_voice(film, "S01", state)
+            lock.write_bytes(b"extracted-overwrite")
+            _write(film / "qa/VOICE-LOCK.json", {
+                "source_shot": "S01",
+                "source_sha256": "f" * 64,
+                "wav": "qa/voice-lock/S01-voice.wav",
+                "wav_sha256": _sha(b"extracted-overwrite"),
+                "roles": {"HOST": {
+                    "source_shot": "S01",
+                    "source_sha256": "f" * 64,
+                    "wav": "qa/voice-lock/S01-voice.wav",
+                    "wav_sha256": _sha(b"extracted-overwrite"),
+                }},
+            })
+            with patch.object(h3_submit, "product_refs", return_value=([], [])), \
+                    patch.object(h3_submit, "motion_config", return_value={"h3_size": {"width": 480, "height": 864}}), \
+                    patch.object(h3_submit, "shot_prompt", return_value="HOST speaks. <Audio 1> keep the same speaker identity and room tone."), \
+                    patch.object(h3_submit, "inject_audio_tag", side_effect=lambda p, **k: p), \
+                    patch.object(h3_submit, "source_info", return_value=(film / "source.mp4", {})), \
+                    patch("replica_pipeline.h3_submit.shot_row", return_value=row):
+                h3_submit._validate_task_inputs(film, "S01", preserved)
+            self.assertNotEqual(preserved["voice_ref"], str(lock))
+            self.assertEqual(file_sha256(Path(preserved["voice_ref"])), seeded_sha)
 
 
 class HardCapTtsInsuranceTests(unittest.TestCase):

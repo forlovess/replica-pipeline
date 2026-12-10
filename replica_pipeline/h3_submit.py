@@ -42,7 +42,10 @@ try:
         apply_tts_fallback, maybe_force_host_tts, should_trigger_tts_before_hard_cap, should_trigger_tts_fallback,
     )
     from .tts_doubao import DoubaoTTSError
-    from .voice_lock import bound_speech_reference, crop_speech_reference, ensure_voice_lock, voice_bank_source_sha, voice_requirements
+    from .voice_lock import (
+        bound_speech_reference, crop_speech_reference, ensure_voice_lock, voice_bank_source_sha,
+        voice_lock_dir, voice_lock_path, voice_requirements,
+    )
 except ImportError:  # flat `_pipeline/` on disk
     import asr_verify, beats, review_policy, subclip_plan
     from asr_verify import ASRToolError, CJK, validate_meaning_lock_data, verify_shot_meaning, write_meaning
@@ -62,7 +65,10 @@ except ImportError:  # flat `_pipeline/` on disk
         apply_tts_fallback, maybe_force_host_tts, should_trigger_tts_before_hard_cap, should_trigger_tts_fallback,
     )
     from tts_doubao import DoubaoTTSError
-    from voice_lock import bound_speech_reference, crop_speech_reference, ensure_voice_lock, voice_bank_source_sha, voice_requirements
+    from voice_lock import (
+        bound_speech_reference, crop_speech_reference, ensure_voice_lock, voice_bank_source_sha,
+        voice_lock_dir, voice_lock_path, voice_requirements,
+    )
 
 BASE = "http://10.10.254.110:28000"
 FAILURES_NAME = "qa/SHOT-FAILURES.json"
@@ -859,6 +865,99 @@ def _direction_revision_record(meta: dict, prior_prompt: str, error: str) -> dic
             "sentence": _corrected_prompt("", [error]).lstrip("\n")}
 
 
+def _receipt_voice_candidates(film: Path, state: dict) -> list[Path]:
+    """Paths that may still hold the bootstrap submission-time timbre bytes."""
+    sha = state.get("voice_sha256")
+    shot = state.get("shot") or "S01"
+    refs: list[Path] = []
+    ref = state.get("voice_ref")
+    if isinstance(ref, str) and ref:
+        refs.extend([Path(ref), film / ref])
+    if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha):
+        refs.append(voice_lock_dir(film) / f"{shot}-submission-{sha[:12]}.wav")
+    lock_dir = voice_lock_dir(film)
+    if lock_dir.is_dir():
+        refs.extend(sorted(lock_dir.glob("*.wav")))
+    autorun = film / "qa/AUTORUN.json"
+    if autorun.is_file():
+        try:
+            bank = ((read_strict_json(autorun).get("presenter_bootstrap") or {}).get("master_voice_bank"))
+        except (OSError, ValueError, KeyError, TypeError):
+            bank = None
+        if bank:
+            root = Path(bank)
+            refs.append(root / "S01-voice.wav")
+            if root.is_dir():
+                refs.extend(sorted(root.glob("*.wav")))
+    env_bank = os.environ.get("REPLICA_MASTER_VOICE_BANK", "").strip()
+    if env_bank:
+        root = Path(env_bank).expanduser()
+        refs.append(root / "S01-voice.wav")
+        if root.is_dir():
+            refs.extend(sorted(root.glob("*.wav")))
+    # Preserve order while dropping duplicates.
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for path in refs:
+        try:
+            key = path.resolve()
+        except OSError:
+            key = path
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(path)
+    return unique
+
+
+def _resolve_receipt_voice_wav(film: Path, state: dict) -> Path | None:
+    """Locate immutable submission timbre bytes for a bootstrap receipt."""
+    sha = state.get("voice_sha256")
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+        return None
+    for path in _receipt_voice_candidates(film, state):
+        try:
+            if path.is_file() and file_sha256(path) == sha:
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def _preserve_bootstrap_submission_voice(film: Path, shot: str, state: dict) -> dict:
+    """Freeze submission timbre before ensure_voice_lock overwrites the film bank path."""
+    sha = state.get("voice_sha256")
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+        return state
+    src = _resolve_receipt_voice_wav(film, state)
+    if src is None:
+        return state
+    dest_dir = voice_lock_dir(film)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / f"{shot}-submission-{sha[:12]}.wav"
+    if not dest.is_file() or file_sha256(dest) != sha:
+        shutil.copy2(src, dest)
+    new_ref = str(dest)
+    if state.get("voice_ref") == new_ref and isinstance(state.get("beat_input_binding"), dict):
+        return state
+    updated = {**state, "voice_ref": new_ref}
+    binding = updated.get("beat_input_binding")
+    if isinstance(binding, dict) and binding.get("input_mode") == "voice_bank":
+        row = shot_row(film, shot)
+        updated["beat_input_binding"] = {
+            **binding,
+            "sha256": subclip_plan.digest({
+                "spoken": row.get("spoken"),
+                "reference": updated.get("speech_reference"),
+                "i2v": updated.get("speech_i2v"),
+                "voice_ref": new_ref,
+                "voice_sha256": sha,
+                "source": None,
+            }),
+        }
+    return updated
+
+
 def _generation_inputs(film: Path, row: dict, *, beat_version: int = BEAT_PROMPT_VERSION,
                        provider: str | None = "auto",
                        legacy_back_noun: bool = False, new_request: bool = False,
@@ -867,7 +966,8 @@ def _generation_inputs(film: Path, row: dict, *, beat_version: int = BEAT_PROMPT
                        speech_i2v: dict | None = None, replay_binding: bool = False,
                        retry_corrections: list[str] | None = None,
                        direction_revision: str | None = None,
-                       mixed_visual_retry: bool = False, unverified_voice: bool = False) -> tuple[str, list[Path], Path | None, dict]:
+                       mixed_visual_retry: bool = False, unverified_voice: bool = False,
+                       submission_voice: Path | None = None) -> tuple[str, list[Path], Path | None, dict]:
     sid = row["id"]
     mode = row.get("generation_mode", {}).get("mode")
     if mode not in {"motion", "first_frame", "beat"}:
@@ -914,9 +1014,19 @@ def _generation_inputs(film: Path, row: dict, *, beat_version: int = BEAT_PROMPT
             isinstance(entry, dict)
             and (entry.get("seeded_master") or entry.get("master") or meta.get("seeded_master"))
         )
+    # Replay of an already-submitted bootstrap receipt must keep the submission-time timbre
+    # even after ensure_voice_lock replaces the film bank with audio extracted from this take.
+    if submission_voice is not None and sid == bootstrap and not new_request:
+        voice = submission_voice
+        seeded_bootstrap = True
     # Bootstrap normally has no bank yet; a seeded master/template bank may stay as timbre lock.
-    if unverified_voice or (sid == bootstrap and not seeded_bootstrap) or (
+    # Only clear voice on *new* bootstrap requests once the seeded master is gone — never while
+    # replaying a receipt that already recorded submission voice inputs.
+    elif unverified_voice or (sid == bootstrap and not seeded_bootstrap and new_request) or (
             mode == "beat" and beat_version == BEAT_SYLLABLE_NOVOICE_VERSION):
+        voice = None
+    elif sid == bootstrap and not seeded_bootstrap and not new_request and submission_voice is None:
+        # Replay without a recoverable receipt voice: do not invent the extracted bank as input.
         voice = None
     if (mode == "beat" and role and voice is not None
             and compile_shot_text(row.get("spoken") or "")["spoken"]):
@@ -1486,12 +1596,25 @@ def _validate_task_inputs(film: Path, shot: str, state: dict, *, candidate: bool
     speech_reference = state.get("speech_reference")
     if "speech_reference" in state and not isinstance(speech_reference, dict):
         raise ValueError(f"{shot}: invalid speech reference binding")
+    submission_voice = _resolve_receipt_voice_wav(film, state)
     meta = _generation_inputs(film, row, beat_version=version, provider=provider,
                               speech_reference=speech_reference, speech_i2v=speech_i2v,
                               replay_binding=bound, generic_carry=generic_carry, retry_corrections=state.get("retry_corrections"),
                               direction_revision=state.get("direction_revision"),
                               mixed_visual_retry=state.get("mixed_visual_retry", False),
-                              unverified_voice=state.get("unverified_voice", False))[3]
+                              unverified_voice=state.get("unverified_voice", False),
+                              submission_voice=submission_voice)[3]
+    # Receipt may still point at the film bank path that extract later overwrote; once we
+    # relocate to an immutable submission copy, keep comparing against that relocated ref.
+    if submission_voice is not None and state.get("voice_sha256") == file_sha256(submission_voice):
+        if state.get("voice_ref") != str(submission_voice):
+            meta = {
+                **meta,
+                "voice_ref": state.get("voice_ref"),
+                "voice_sha256": state.get("voice_sha256"),
+            }
+            if isinstance(state.get("beat_input_binding"), dict):
+                meta["beat_input_binding"] = state["beat_input_binding"]
     if speech_i2v is not None:
         role, bootstrap, _ = voice_requirements(film, shot)
         if role and bootstrap != shot and accepted_shot_errors(film, shot_row(film, bootstrap)):
@@ -1779,6 +1902,10 @@ def _check_downloaded_shot(
 
 
 def _finish_acceptance(film: Path, shot: str, state: dict, role: str, bootstrap: str) -> dict | None:
+    if role and shot == bootstrap and state.get("voice_sha256"):
+        # Freeze submission timbre before extract overwrites qa/voice-lock/S01-voice.wav.
+        state = _preserve_bootstrap_submission_voice(film, shot, state)
+        _save_task(film / "tasks" / f"{shot}.task.json", state)
     voice = ensure_voice_lock(film, role=role, shot=shot) if role and shot == bootstrap else None
     if state.get("audio_source") == "tts_fallback" and state.get("tts_speaker") and role:
         try:

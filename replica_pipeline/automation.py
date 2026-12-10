@@ -5269,12 +5269,25 @@ def recover_bootstrap_gate(film: Path, message: str, *, provider: str = "auto") 
     """Re-accept a HOST bootstrap shot blocked behind the S02+ gate. Returns True when the gate clears."""
     parsed = parse_bootstrap_gate_error(message)
     if parsed is None:
-        return False
-    bootstrap, _waiting = parsed
+        # StageFailure from _finish_acceptance uses "bootstrap acceptance incomplete".
+        match = re.search(r"(?P<bootstrap>S\d+):\s*bootstrap acceptance incomplete", str(message) or "", re.I)
+        if not match:
+            return False
+        bootstrap = match.group("bootstrap")
+    else:
+        bootstrap, _waiting = parsed
     video = film / "shots" / f"{bootstrap}.mp4"
     task = film / "tasks" / f"{bootstrap}.task.json"
     if not video.is_file() or not task.is_file():
         return False
+    # Relocate submission timbre before re-accept so extract cannot self-invalidate the receipt.
+    try:
+        state = read_strict_json(task)
+        if state.get("voice_sha256"):
+            state = h3_submit._preserve_bootstrap_submission_voice(film, bootstrap, state)
+            h3_submit._save_task(task, state)
+    except ERRORS:
+        pass
     try:
         errors = h3_submit.accepted_shot_errors(film, shot_row(film, bootstrap))
     except ERRORS:
@@ -5578,17 +5591,29 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                         resume_stage(stage)
                         continue
                     return outcome
-                if stage == "5_h3" and bootstrap_gate_repairs < 2 and (
-                        isinstance(exc, GateError)
-                        or (isinstance(exc, StageFailure) and "bootstrap acceptance incomplete" in str(exc))
-                ):
-                    if recover_bootstrap_gate(film, str(exc), provider=provider):
+                bootstrap_gate_message = str(exc)
+                bootstrap_gate_hit = stage == "5_h3" and bootstrap_gate_repairs < 2 and (
+                    parse_bootstrap_gate_error(bootstrap_gate_message) is not None
+                    or "bootstrap acceptance incomplete" in bootstrap_gate_message
+                ) and (
+                    isinstance(exc, GateError)
+                    or isinstance(exc, StageFailure)
+                    or isinstance(exc, ValueError)
+                )
+                if bootstrap_gate_hit:
+                    report["bootstrap_gate_seen"] = True
+                    report["bootstrap_gate_last_error"] = bootstrap_gate_message
+                    failed["bootstrap_gate_seen"] = True
+                    failed["bootstrap_gate_last_error"] = bootstrap_gate_message
+                    write_json(path, report)
+                    if recover_bootstrap_gate(film, bootstrap_gate_message, provider=provider):
                         bootstrap_gate_repairs += 1
                         report["bootstrap_gate_repairs"] = bootstrap_gate_repairs
                         report["verdict"] = "RUNNING"
                         write_json(path, report)
                         resume_stage("5_h3")
                         continue
+                    write_json(path, failed)
                 if stage != "5_h3" or not isinstance(exc, StageFailure):
                     return failed
 
