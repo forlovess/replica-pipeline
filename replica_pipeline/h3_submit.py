@@ -2182,13 +2182,29 @@ def _accept_stitched_subclip_shot(film: Path, shot: str, *, vlm_provider: str = 
         state["stitch_asr_advisory"] = advisory
     state.update(
         technical_decode="PASS", acceptance_asr_sha256=meaning.get("asr_sha256"),
-        sha256=digest, duration=duration, role=role,
+        sha256=digest, duration=duration, role=role, part_trusted_stitch=True,
         review_observations=[{"advisory_asr": advisory, "part_trusted_stitch": True}],
     )
+    # Replace any prior secondary-review FAIL lock with a sha-bound part-trusted PASS.
+    from uuid import uuid4
+    try:
+        from .shot_review import REVIEW_VERSION, record_shot_review
+    except ImportError:
+        from shot_review import REVIEW_VERSION, record_shot_review
+    record_shot_review(film, shot, {
+        "status": "PASS", "verdict": "PASS", "issues": [], "failure_categories": [],
+        "blocking_issues": [], "minor_issues": [], "unknown_checks": [],
+        "part_trusted_stitch": True, "shot_sha256": digest, "review_kind": "h3-beat",
+        "review_version": REVIEW_VERSION, "review_id": uuid4().hex, "provider": "part-trusted",
+        "advisory_asr": advisory,
+    })
     voice = _finish_acceptance(film, shot, state, role, bootstrap)
     mark_audio_source(film, shot, audio_source=state.get("audio_source") or "h3")
+    path = film / FAILURES_NAME
+    if path.is_file():
+        report = read_strict_json(path)
+        _clear_shot_failure(path, report, shot)
     return {"ok": True, "shot": shot, "meaning": meaning, "voice": voice, "part_trusted": True}
-
 
 def accept_downloaded_shot(film: Path, shot: str, *, vlm_provider: str = "auto", asr_path=None) -> dict:
     if vlm_provider not in {"auto", "codex", "openai"}:

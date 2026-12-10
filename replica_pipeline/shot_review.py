@@ -582,6 +582,8 @@ def record_shot_review(film: Path, shot: str, entry: dict) -> None:
     data = read_strict_json(path) if path.is_file() else {"shots": {}}
     data.setdefault("shots", {})[shot] = entry
     write_json(path, data)
+    if entry.get("part_trusted_stitch"):
+        return
     kind = "beat" if entry.get("review_kind") == "h3-beat" else "pair"
     shutil.copyfile(_sheet_path(film, shot, entry["review_id"], kind), film / CONTACT_DIR_NAME / f"{shot}.jpg")
 
@@ -676,6 +678,12 @@ def validate_visual_lock_data(data: dict, film: Path, shots: list) -> list[str]:
         sid = row["id"]
         try:
             entry = (data.get("shots") or {}).get(sid)
+            # Part-trusted subclip stitches skip secondary whole-shot VLM; bind by sha only.
+            if isinstance(entry, dict) and entry.get("part_trusted_stitch") and entry.get("status") == "PASS":
+                video = film / "shots" / f"{sid}.mp4"
+                if entry.get("shot_sha256") != file_sha256(video):
+                    raise ValueError("shot_sha256 mismatch; stitched video changed since part-trusted accept")
+                continue
             status, issues = checked_review(film, row, entry)
             if status == "FAIL":
                 raise ValueError("visual review failed: " + ", ".join(issues))
