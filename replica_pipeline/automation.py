@@ -2198,6 +2198,12 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
             write_json(film / PLAN_NAME, plan)
             (film / "qa/VO-REMAKE.md").write_text(text)
             write_json(film / "qa/vo-density.json", {**density, **evidence, "review": review_evidence, "attempts": attempts})
+            try:
+                from .spoken_normalize import normalize_film_spoken
+            except ImportError:
+                from spoken_normalize import normalize_film_spoken
+            normalize_film_spoken(film)
+            plan = read_strict_json(film / PLAN_NAME)
             if updated is not state:
                 spoken = next(row["spoken"] for row in plan["shots"] if row["id"] == subclip_shot)
                 spent = updated["vo_pronunciation_repair"]["subclip_pronunciation_lines"]
@@ -4004,6 +4010,13 @@ def beat_plan(film: Path, *, provider: str = "auto") -> dict:
                 evidence[row["id"]] = plan_shot(row, work)
                 write_json(path, plan)
             rows = finish_plan(plan)
+            try:
+                from .spoken_normalize import normalize_film_spoken
+            except ImportError:
+                from spoken_normalize import normalize_film_spoken
+            # Normalize before prompts so H3 dialogue tags match Stage-6 captions.
+            normalize_film_spoken(film)
+            rows = read_strict_json(path)["shots"]
             write_prompts(rows)
             _check_beat_prompts(film)
         except StageFailure as exc:
@@ -4013,6 +4026,12 @@ def beat_plan(film: Path, *, provider: str = "auto") -> dict:
                     if sid in shot_ids:
                         evidence[sid] = plan_shot(row, work, _beat_content_feedback(row, exc))
                 rows = finish_plan(candidate)
+                try:
+                    from .spoken_normalize import normalize_film_spoken
+                except ImportError:
+                    from spoken_normalize import normalize_film_spoken
+                normalize_film_spoken(film)
+                rows = read_strict_json(path)["shots"]
                 _check_beat_prompts(film)
                 write_prompts(rows)
 
@@ -5353,9 +5372,16 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
             presenter_template: Path | None = None,
             master_voice_bank: Path | None = None,
             export_dir: Path | None = None,
+            enable_tts_fallback: bool = False,
             require_tts: bool = False) -> dict:
     if not 0 <= resume_after < through_stage <= 5 or assemble and through_stage != 5:
         raise ValueError("Invalid autorun stage range")
+    try:
+        from .tts_fallback import set_tts_fallback_enabled
+    except ImportError:
+        from tts_fallback import set_tts_fallback_enabled
+    # Native-H3 default: Doubao TTS / host remux only with explicit opt-in (or --require-tts).
+    set_tts_fallback_enabled(bool(enable_tts_fallback or require_tts))
     film = film.resolve()
     if source is not None:
         source = source.resolve()

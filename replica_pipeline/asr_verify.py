@@ -601,15 +601,21 @@ def is_garble_speech_failure(meaning: dict) -> bool:
 def _inputs(film: Path, shot: str) -> tuple[Path, Path, str, bool]:
     if not SHOT_RE.fullmatch(shot):
         raise ValueError(f"invalid shot ID: {shot}")
+    try:
+        from .spoken_normalize import normalize_spoken
+    except ImportError:
+        from spoken_normalize import normalize_spoken
     prompt = film / "prompts" / f"{shot}.txt"
     plan = film / "qa/REBEAT-PLAN.json"
     if plan.is_file():
         row = next((row for row in read_strict_json(plan)["shots"] if row["id"] == shot), {})
         if any(key in row for key in ("vo", "spoken", "silent", "audio_owner")):
             raw = row.get("spoken") or row.get("vo") or ""
-            return film / "shots" / f"{shot}.mp4", plan, compile_shot_text(raw)["spoken"], "beat" in row
+            expected = normalize_spoken(compile_shot_text(raw)["spoken"], film=film)
+            return film / "shots" / f"{shot}.mp4", plan, expected, "beat" in row
     raw = prompt.read_text()
     expected = compile_shot_text(raw)["spoken"] if DIALOGUE_RE.search(raw) else ""
+    expected = normalize_spoken(expected, film=film) if expected else expected
     return film / "shots" / f"{shot}.mp4", prompt, expected, False
 
 
@@ -842,12 +848,18 @@ def validate_meaning_lock_data(film: Path, shots: list, *, language: str = "zh")
             row = rows[sid]
             video, prompt, expected, strict_additions = _inputs(film, sid)
             asr = film / row["asr_path"]
-            if row["verdict"] != "PASS" or row.get("issues") != []:
+            best_effort = bool(row.get("mild_asr_accepted")) and row.get("audio_source") == "h3_best_effort"
+            if row["verdict"] != "PASS" or (row.get("issues") != [] and not best_effort):
                 raise ValueError("meaning PASS required")
             if row["expected_spoken"] != expected or any(row.get(key) != file_sha256(path) for key, path in
                     (("video_sha256", video), ("prompt_sha256", prompt), ("asr_sha256", asr))):
                 raise ValueError("meaning evidence stale (video, prompt or ASR changed)")
             recognized = _read_transcript(asr, sid, video_sha=row["video_sha256"])
+            if best_effort:
+                # Native-H3 best-effort: keep mild ASR on ledger without re-failing Stage 5/6.
+                if row.get("recognized") != recognized:
+                    raise ValueError("best-effort meaning ASR changed; re-run acceptance")
+                continue
             comparison = _meaning_comparison(expected, recognized, asr, video, row["video_sha256"],
                                              language=language, strict_additions=strict_additions)
             if any(row.get(key) != comparison[key] for key in ("policy_version", "policy_sha256", "blocking_issues",

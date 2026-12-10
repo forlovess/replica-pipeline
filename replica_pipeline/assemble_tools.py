@@ -930,6 +930,13 @@ def assemble_film(
         if width <= 0 or height <= 0 or width * 16 != height * 9 or width % 2 or height % 2:
             raise ValueError("assembly requires even 9:16 output dimensions")
 
+    # Keep Stage-6 captions on the same rewritten spoken lines H3 heard.
+    try:
+        from .spoken_normalize import normalize_film_spoken
+    except ImportError:
+        from spoken_normalize import normalize_film_spoken
+    normalize_film_spoken(film)
+
     plan_path = film / "qa" / "REBEAT-PLAN.json"
     if not plan_path.is_file():
         raise FileNotFoundError(f"missing {plan_path}")

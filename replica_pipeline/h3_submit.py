@@ -39,7 +39,8 @@ try:
     from .vlm_review import (BOOL, OUTFIT_RULE, PRODUCT_IDENTITY_RULE, _load_person_traits, bound_raw_path,
                              invoke_vlm, product_refs, save_raw, write_json)
     from .tts_fallback import (
-        apply_tts_fallback, maybe_force_host_tts, should_trigger_tts_before_hard_cap, should_trigger_tts_fallback,
+        apply_h3_best_effort, apply_tts_fallback, maybe_force_host_tts,
+        should_trigger_tts_before_hard_cap, should_trigger_tts_fallback, tts_fallback_enabled,
     )
     from .tts_doubao import DoubaoTTSError
     from .voice_lock import (
@@ -62,7 +63,8 @@ except ImportError:  # flat `_pipeline/` on disk
     from vlm_review import (BOOL, OUTFIT_RULE, PRODUCT_IDENTITY_RULE, _load_person_traits, bound_raw_path,
                             invoke_vlm, product_refs, save_raw, write_json)
     from tts_fallback import (
-        apply_tts_fallback, maybe_force_host_tts, should_trigger_tts_before_hard_cap, should_trigger_tts_fallback,
+        apply_h3_best_effort, apply_tts_fallback, maybe_force_host_tts,
+        should_trigger_tts_before_hard_cap, should_trigger_tts_fallback, tts_fallback_enabled,
     )
     from tts_doubao import DoubaoTTSError
     from voice_lock import (
@@ -3222,6 +3224,12 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
     selected, skipped, reused = [], [], {}
     path = film / FAILURES_NAME
     with _submission_lock(film):
+        # Polyphone / soft-safety rewrite before H3 prompts so audio + Stage-6 captions match.
+        try:
+            from .spoken_normalize import normalize_film_spoken
+        except ImportError:
+            from spoken_normalize import normalize_film_spoken
+        normalize_film_spoken(film)
         pipeline_require(film, "h3_submit")
         rows = _plan_rows(film, shots)
         active_path = active_task_guard(film / "tasks")
@@ -3416,7 +3424,7 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                         )
                         cap = video_attempt_cap(film, sid)
                         used = video_attempts_used(film, sid, items, active)
-                        prefer_tts = bool(prior_task) and (
+                        prefer_tts = bool(prior_task) and tts_fallback_enabled() and (
                             should_trigger_tts_fallback(
                                 film, sid, prior_task, categories=prior_task.get("failure_categories"))
                             or should_trigger_tts_before_hard_cap(film, sid, used=used, cap=cap)
@@ -3437,15 +3445,28 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                         try:
                             submission = _submission_inputs(film, row, items, provider, base_seed=base_seed)
                         except SpeechRetryStopped as stop:
+                            if tts_fallback_enabled():
+                                try:
+                                    tts_result = apply_tts_fallback(film, sid, provider=provider)
+                                except (DoubaoTTSError, OSError, ValueError, KeyError, TypeError, RuntimeError,
+                                        subprocess.SubprocessError) as tts_exc:
+                                    log(sid, "TTS_FALLBACK", f"speech-ladder exhausted; TTS failed: {tts_exc}")
+                                    tts_result = None
+                                if tts_result and tts_result.get("ok"):
+                                    log(sid, "TTS_FALLBACK",
+                                        f"speaker={tts_result.get('tts_speaker')} "
+                                        f"cache={tts_result.get('tts_cache_key')}")
+                                    _clear_shot_failure(path, report, sid)
+                                    break
                             try:
-                                tts_result = apply_tts_fallback(film, sid, provider=provider)
-                            except (DoubaoTTSError, OSError, ValueError, KeyError, TypeError, RuntimeError,
-                                    subprocess.SubprocessError) as tts_exc:
-                                log(sid, "TTS_FALLBACK", f"speech-ladder exhausted; TTS failed: {tts_exc}")
+                                best = apply_h3_best_effort(film, sid, provider=provider)
+                            except (OSError, ValueError, KeyError, TypeError, RuntimeError,
+                                    subprocess.SubprocessError) as best_exc:
+                                log(sid, "H3_BEST_EFFORT", f"speech-ladder exhausted; native keep failed: {best_exc}")
                                 return _write_speech_retry_report(film, sid, stop)
-                            if tts_result.get("ok"):
-                                log(sid, "TTS_FALLBACK",
-                                    f"speaker={tts_result.get('tts_speaker')} cache={tts_result.get('tts_cache_key')}")
+                            if best.get("ok"):
+                                log(sid, "H3_BEST_EFFORT",
+                                    f"coverage={best.get('coverage')} cer={best.get('cer')}")
                                 _clear_shot_failure(path, report, sid)
                                 break
                             return _write_speech_retry_report(film, sid, stop)
@@ -3482,6 +3503,31 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                         per_prompt_exhausted = attempt >= (MAX_ATTEMPTS if speech_ladder else cap)
                         shot_cap_exhausted = used >= cap
                         if per_prompt_exhausted or shot_cap_exhausted:
+                            # Native-H3 first: keep the mildest visual-PASS take instead of TTS / VO rollback.
+                            try:
+                                best = apply_h3_best_effort(film, sid, provider=provider)
+                            except (OSError, ValueError, KeyError, TypeError, RuntimeError,
+                                    subprocess.SubprocessError) as best_exc:
+                                log(sid, "H3_BEST_EFFORT", f"hard-cap keep failed: {best_exc}")
+                                best = None
+                            if best and best.get("ok"):
+                                log(sid, "H3_BEST_EFFORT",
+                                    f"coverage={best.get('coverage')} cer={best.get('cer')}")
+                                _clear_shot_failure(path, report, sid)
+                                break
+                            if tts_fallback_enabled():
+                                try:
+                                    tts_result = apply_tts_fallback(film, sid, provider=provider)
+                                except (DoubaoTTSError, OSError, ValueError, KeyError, TypeError, RuntimeError,
+                                        subprocess.SubprocessError) as tts_exc:
+                                    log(sid, "TTS_FALLBACK", f"hard-cap TTS failed: {tts_exc}")
+                                    tts_result = None
+                                if tts_result and tts_result.get("ok"):
+                                    log(sid, "TTS_FALLBACK",
+                                        f"speaker={tts_result.get('tts_speaker')} "
+                                        f"cache={tts_result.get('tts_cache_key')}")
+                                    _clear_shot_failure(path, report, sid)
+                                    break
                             pool = failed or [item for item in items if item.get("issues")] or [{
                                 "seed": base_seed, "video": "", "task": "", "issues": ["video attempt cap reached"],
                                 "failure_categories": ["tool_error"],
