@@ -240,6 +240,21 @@ def duration_matches(beat: dict, value: str, seconds: float) -> bool:
     return math.isfinite(seconds) and abs(seconds - elapsed) <= elapsed * tolerance(value) + 1e-6
 
 
+def h3_grid_sec(planned: float, *, fps: float = 24.0) -> float:
+    """H3 native frame-grid duration for a planned beat length (5 + 17n frames)."""
+    frames = 5 + 17 * math.ceil((round(planned * fps, 8) - 5) / 17)
+    return frames / fps
+
+
+def stage6_trimable(planned: float, actual: float, *, slack: float = 0.75) -> bool:
+    """True when Stage 6 / beat trim can absorb a mild overrun (abs slack or exact H3 grid)."""
+    if not (math.isfinite(planned) and planned > 0 and math.isfinite(actual) and actual > 0):
+        return False
+    if abs(actual - planned) <= slack + 1e-6:
+        return True
+    return math.isclose(actual, h3_grid_sec(planned), rel_tol=0, abs_tol=0.001)
+
+
 def visual_hook_required(beat: dict) -> bool:
     label = (beat.get("visual_hook_type") or "").strip().casefold()
     return beat["t0"] < 3 and label not in {"", "无", "none", "n/a", "无视觉钩子"}

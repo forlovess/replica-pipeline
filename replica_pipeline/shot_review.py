@@ -163,7 +163,11 @@ def beat_decision(response: dict, inputs: dict, *, policy: dict | None = None, l
     if inputs["beat"]["product_visible"] and not any(visible):
         computed.append(review_policy.issue("product_not_visible", "Required target product is absent throughout.",
                                             "Show the target product clearly during the beat."))
-    if not beats.duration_matches(inputs["beat"], inputs["closeness"], inputs["actual_sec"]):
+    planned = inputs["beat"]["t1"] - inputs["beat"]["t0"]
+    # Short beats often land on the H3 frame grid (e.g. 0.958→1.625). Stage 6 trims these;
+    # do not hard-fail visual review solely on that mild overrun.
+    if (not beats.duration_matches(inputs["beat"], inputs["closeness"], inputs["actual_sec"])
+            and not beats.stage6_trimable(planned, inputs["actual_sec"])):
         computed.append(review_policy.issue("beat_duration", f"Decoded duration {inputs['actual_sec']:.3f}s "
                                             f"exceeds the {beats.tolerance(inputs['closeness']):.0%} beat tolerance.",
                                             "Generate at the bound beat duration."))

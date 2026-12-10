@@ -1739,7 +1739,7 @@ def accepted_shot_errors(film: Path, row: dict) -> list[str]:
 def _duration_matches(video: Path, actual: float, planned: float) -> bool:
     if not math.isfinite(actual) or actual <= 0:
         return False
-    if abs(actual - planned) <= 0.5:
+    if abs(actual - planned) <= 0.5 or beats.stage6_trimable(planned, actual, slack=0.5):
         return True
     return _at_h3_grid(video, actual, planned)
 
@@ -3305,8 +3305,23 @@ def _generate_subclip_chain(film: Path, row: dict, entry: dict, base_seed: int, 
                 videos.append(part_video)
                 images[0] = last
             chain = {"plan_sha256": plan_sha, "base_seed": base_seed, "parts": receipts}
-            passed = {i for i, part_video in enumerate(videos, 1)
-                      if part_video.with_name("asr.json").is_file()}
+            # Lock strict ASR PASS parts against retiming; mild_asr / h3_best_effort may still
+            # be tempo-fitted so the chain can land on the planned shot duration.
+            passed = set()
+            for i, part_video in enumerate(videos, 1):
+                if not part_video.with_name("asr.json").is_file():
+                    continue
+                task_path = part_video.with_name("take.task.json")
+                mild = False
+                if task_path.is_file():
+                    try:
+                        take_state = read_strict_json(task_path)
+                        mild = bool(take_state.get("mild_asr_accepted")
+                                    or take_state.get("audio_source") == "h3_best_effort")
+                    except (OSError, ValueError, KeyError, TypeError):
+                        mild = False
+                if not mild:
+                    passed.add(i)
             retryable = {i for i, receipt in enumerate(receipts, 1) if receipt["attempt"] + 1 < MAX_ATTEMPTS}
             video.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".subclip-stitch-", dir=video.parent) as directory:

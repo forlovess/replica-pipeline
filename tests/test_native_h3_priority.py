@@ -244,7 +244,7 @@ class H3BestEffortTests(unittest.TestCase):
             self.assertEqual(errors, [])
 
     def test_h3_grid_duration_ok_for_short_script_shots(self):
-        from replica_pipeline import h3_submit
+        from replica_pipeline import beats, h3_submit, shot_review
         with tempfile.TemporaryDirectory() as directory:
             film = Path(directory)
             video = film / "shots" / "S03.mp4"
@@ -254,12 +254,79 @@ class H3BestEffortTests(unittest.TestCase):
             self.assertTrue(h3_submit._subclip_duration_ok(
                 video, 1.625, planned, spoken=True))
             # Script whole-shot path: H3 grid match is accepted even above 1.25x.
-            with patch.object(h3_submit, "_at_h3_grid", return_value=True):
-                self.assertTrue(h3_submit._duration_matches(video, 1.625, planned))
+            self.assertTrue(beats.stage6_trimable(planned, 1.625))
+            self.assertTrue(h3_submit._duration_matches(video, 1.625, planned))
+            # VLM beat review must not hard-fail solely on that grid overrun.
+            inputs = {
+                "beat": {"t0": 0.0, "t1": planned, "product_visible": True,
+                         "shot_size": "medium", "subject": "bag", "intent": "show",
+                         "action_category": "hold", "visual_hook_type": "",
+                         "presenter_visible": True, "opening_composition": ""},
+                "closeness": "other", "strict_hook": False, "actual_sec": 1.625,
+                "generated_times": [0.0, 0.3, 0.6, 0.9, 1.2, 1.5], "size": {},
+            }
+            scale = {"mode": "detail", "carry": "not_worn", "measurements": [],
+                     "bottom_above_waist": None}
+            evidence = {
+                **dict.fromkeys((*shot_review.BEAT_FLAGS, *shot_review.PRODUCT_FLAGS), True),
+                "opening_composition_match": True, "shot_size_delta": 0,
+                "identity_ok": [True] * 6, "scale": [scale] * 6, "issues": [],
+                "product_visible": [True] * 6,
+            }
+            self.assertEqual(shot_review.beat_decision(evidence, inputs)["status"], "PASS")
+            self.assertNotIn(
+                "beat_duration",
+                shot_review.beat_decision(evidence, inputs)["failure_categories"],
+            )
             # Far overruns without grid/slack still fail.
             _silent_mp4(video, sec=3.0)
             self.assertFalse(h3_submit._subclip_duration_ok(
                 video, 3.0, planned, spoken=True))
+            self.assertFalse(beats.stage6_trimable(planned, 3.0))
+
+    def test_mild_asr_part_does_not_lock_subclip_stitch_retiming(self):
+        """mild_asr_accepted parts stay retime-eligible so stitch can hit planned duration."""
+        from replica_pipeline import h3_submit
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            videos = []
+            # Part1 exact; part2 mild overrun that still fits 0.85–1.15x tempo when fitted.
+            for index, (sec, mild) in enumerate([(2.0, False), (3.2, True)], 1):
+                take = film / f"part-{index}"
+                take.mkdir(parents=True)
+                video = take / "video.mp4"
+                _silent_mp4(video, sec=sec)
+                digest = file_sha256(video)
+                _write(take / "asr.json", {"segments": [{"text": "ok"}], "video_sha256": digest})
+                task = {
+                    "acceptance": "PASS", "download_sha256": digest, "sha256": digest,
+                    "mild_asr_accepted": mild,
+                    "audio_source": "h3_best_effort" if mild else "h3",
+                }
+                _write(take / "take.task.json", task)
+                videos.append(video)
+            # Mimic _generate_subclip_chain's passed-set construction.
+            passed = set()
+            for i, part_video in enumerate(videos, 1):
+                take_state = json.loads(part_video.with_name("take.task.json").read_text())
+                mild = bool(take_state.get("mild_asr_accepted")
+                            or take_state.get("audio_source") == "h3_best_effort")
+                if part_video.with_name("asr.json").is_file() and not mild:
+                    passed.add(i)
+            self.assertEqual(passed, {1})
+            out = film / "stitched.mp4"
+            # If mild part stayed locked, stitch would raise "retiming would change passed ASR".
+            durations = h3_submit._stitch_subclips(
+                videos, out, 5.0, {"width": 480, "height": 864},
+                planned_parts=[2.0, 3.0], asr_passed=passed, retryable={1, 2},
+            )
+            self.assertTrue(out.is_file())
+            self.assertAlmostEqual(sum(durations), 5.0, places=1)
+            with self.assertRaises(h3_submit.StitchDurationError):
+                h3_submit._stitch_subclips(
+                    videos, film / "locked.mp4", 5.0, {"width": 480, "height": 864},
+                    planned_parts=[2.0, 3.0], asr_passed={1, 2}, retryable={1, 2},
+                )
 
     def test_subclip_best_effort_accepts_mild_asr_take(self):
         from replica_pipeline import h3_submit
