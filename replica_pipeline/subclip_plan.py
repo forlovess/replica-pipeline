@@ -22,30 +22,78 @@ except ImportError:
     from vlm_review import bound_raw_path
 
 SUBCLIP_PLANS_NAME = "qa/SUBCLIP-PLANS.json"
-SUBCLIP_PLAN_VERSION = 2
+SUBCLIP_PLAN_VERSION = 3
 SUBCLIP_SPLIT_SCHEMA = object_schema(parts={"type": "array", "items": object_schema(
     sec={"type": "number"}, spoken={"type": "string"}, job={"type": "string"},
 )})
 MAX_VISUAL_REPAIRS = 3
 MAX_I2V_VISUAL_REPAIRS = 2
+# i2v parts longer than this tend to collapse into talking-head micro-nod loops.
+MAX_I2V_PART_SEC = 4.0
+MIN_PART_SEC = 2.5
 SUBCLIP_VISUAL_FLAGS = {"identity_ok": True, "person_consistent": True, "no_baked_captions": True,
                        "no_hallucinated_tags": True, "product_visible": True, "job_achieved": True,
-                       "opening_continuity": True, "impossible_contact": False, "size_out_of_tolerance": False}
+                       "opening_continuity": True, "impossible_contact": False, "size_out_of_tolerance": False,
+                       "low_motion_loop": False}
+
+# Generic spoken→interaction buckets (cross-category: apparel, bags, beauty, electronics, housewares).
+# Prefer coarse hand/upper-body outcomes; never product-SKU keywords.
+_INTERACTION_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(
+        r"搭|背|穿|戴|肩|出门|日常|外出|怎么用|上身|佩戴|"
+        r"\b(?:wear|worn|carry|shoulder|outfit|daily|go[- ]?out|put\s+on|slip\s+on)\b", re.I),
+     "Slip one strap or the near wear point onto the body and lightly settle it so the worn/carry pose reads clearly."),
+    (re.compile(
+        r"细节|装饰|点缀|俏皮|特写|指|摸|轻触|看清|纹理|缝线|"
+        r"\b(?:detail|accent|feature|texture|stitch|point|touch|tap|highlight)\b", re.I),
+     "Raise the free hand to lightly touch or point at the front surface detail so that feature reads clearly."),
+    (re.compile(
+        r"打开|拉开|里面|口袋|分层|分区|内里|拉链|"
+        r"\b(?:open|unzip|reveal|inside|interior|pocket|compartment|zip)\b", re.I),
+     "Open or part the near compartment with one hand and hold the interior briefly visible to camera."),
+    (re.compile(
+        r"调|调节|长短|松紧|扣|旋钮|开关|"
+        r"\b(?:adjust|tune|loosen|tighten|dial|switch|buckle|slider)\b", re.I),
+     "Use one hand to adjust the near fit control (strap, dial, or buckle) until a clear change is visible."),
+    (re.compile(
+        r"颜色|外观|整体|样子|提着|正面|转|侧|"
+        r"\b(?:color|look|style|front|angle|turn|tilt|display|show)\b", re.I),
+     "Tilt or turn the product with both hands so a new face catches the light, then settle into a brief front hold."),
+)
+_DEFAULT_INTERACTIONS = (
+    "Raise the free hand to lightly touch or point at the front surface detail so that feature reads clearly.",
+    "Slip one strap or the near wear point onto the body and lightly settle it so the worn/carry pose reads clearly.",
+    "Open or part the near compartment with one hand and hold the interior briefly visible to camera.",
+)
+_STATIC_HOLD_JOB = re.compile(
+    r"\b(?:hold(?:s|ing)?|held|keep(?:s|ing)?|kept|remain(?:s|ing)?|stay(?:s|ing)?|steady|static)\b"
+    r"[^.]{0,80}\b(?:chest|torso|handle|grip|pose|camera|still|level)\b"
+    r"|\b(?:both\s+straps?\s+hang|straps?\s+hang(?:ing)?\s+naturally)\b"
+    r"|\b(?:no\s+(?:hand|arm|body)\s+(?:move|motion|change)|stands?\s+still|talking[- ]?head)\b",
+    re.I,
+)
 
 
 def valid_visual_response(response: object, *, require_gap: bool = False) -> bool:
-    flags = SUBCLIP_VISUAL_FLAGS.keys()
-    if (not isinstance(response, dict) or not flags <= response.keys() <= flags | {"job_gap", "size_evidence"}
-            or any(type(response[key]) is not bool for key in flags)):
+    if not isinstance(response, dict):
         return False
-    if "size_evidence" in response:
-        evidence = response["size_evidence"]
-        if not isinstance(evidence, str) or bool(evidence.strip()) != response["size_out_of_tolerance"]:
+    # Legacy receipts may omit newly added negative flags; default them to the expected PASS value.
+    normalized = dict(response)
+    for key, expected in SUBCLIP_VISUAL_FLAGS.items():
+        if key not in normalized and expected is False:
+            normalized[key] = False
+    flags = SUBCLIP_VISUAL_FLAGS.keys()
+    if (not flags <= normalized.keys() <= flags | {"job_gap", "size_evidence"}
+            or any(type(normalized[key]) is not bool for key in flags)):
+        return False
+    if "size_evidence" in normalized:
+        evidence = normalized["size_evidence"]
+        if not isinstance(evidence, str) or bool(evidence.strip()) != normalized["size_out_of_tolerance"]:
             return False
-    if "job_gap" not in response:
+    if "job_gap" not in normalized:
         return not require_gap
-    gap = response["job_gap"]
-    return isinstance(gap, str) and (gap == "" if response["job_achieved"] else bool(gap.strip()))
+    gap = normalized["job_gap"]
+    return isinstance(gap, str) and (gap == "" if normalized["job_achieved"] else bool(gap.strip()))
 
 
 def digest(value: dict) -> str:
@@ -59,7 +107,60 @@ def eligible(row: dict) -> bool:
 
 
 def part_count(row: dict) -> int:
-    return min(3, max(2, math.ceil(row["sec"] / 7.5)))
+    # Cap each planned part near MAX_I2V_PART_SEC so i2v tails do not hard-hold 6s+ loops.
+    return min(4, max(2, math.ceil(float(row["sec"]) / MAX_I2V_PART_SEC)))
+
+
+def interaction_job_for_spoken(spoken: str, *, part_index: int, prior_jobs: list[str] | None = None) -> str:
+    """Map part spoken semantics to a coarse hand/upper-body interaction (category-agnostic)."""
+    text = spoken or ""
+    prior = [job.strip().casefold() for job in (prior_jobs or []) if isinstance(job, str)]
+    candidates: list[str] = []
+    for pattern, job in _INTERACTION_RULES:
+        if pattern.search(text):
+            candidates.append(job)
+    if not candidates:
+        candidates.append(_DEFAULT_INTERACTIONS[(max(part_index, 1) - 1) % len(_DEFAULT_INTERACTIONS)])
+    for job in candidates:
+        if job.strip().casefold() not in prior:
+            return job
+    # Rotate defaults until distinct from prior parts.
+    for offset in range(len(_DEFAULT_INTERACTIONS)):
+        job = _DEFAULT_INTERACTIONS[(max(part_index, 1) - 1 + offset) % len(_DEFAULT_INTERACTIONS)]
+        if job.strip().casefold() not in prior:
+            return job
+    return candidates[0]
+
+
+def job_is_static_hold(job: str) -> bool:
+    return bool(isinstance(job, str) and _STATIC_HOLD_JOB.search(job))
+
+
+def ensure_interaction_jobs(parts: list[dict]) -> list[dict]:
+    """Force part2+ to carry a distinct interaction; rewrite vague hold/display clones."""
+    if not isinstance(parts, list) or not parts:
+        return parts
+    updated: list[dict] = []
+    for index, part in enumerate(parts, 1):
+        if not isinstance(part, dict):
+            updated.append(part)
+            continue
+        job = part.get("job")
+        prior = [item.get("job", "") for item in updated if isinstance(item, dict)]
+        needs = index > 1 and (
+            job_is_static_hold(str(job or ""))
+            or (isinstance(job, str) and any(
+                job.strip().casefold() == str(prev or "").strip().casefold() for prev in prior))
+        )
+        if needs:
+            updated.append({
+                **part,
+                "job": interaction_job_for_spoken(
+                    str(part.get("spoken") or ""), part_index=index, prior_jobs=prior),
+            })
+        else:
+            updated.append(part)
+    return updated
 
 
 def opening(film: Path, row: dict) -> Path:
@@ -80,12 +181,13 @@ def evidence_inputs(row: dict, binding: dict, plan_sha: str) -> dict:
 def validate_parts(row: dict, parts: object) -> list[dict]:
     if not isinstance(parts, list) or len(parts) != part_count(row):
         raise ValueError("subclip split has the wrong part count")
+    prior_jobs: list[str] = []
     for i, part in enumerate(parts, 1):
         if not isinstance(part, dict) or part.keys() != {"sec", "spoken", "job"}:
             raise ValueError("subclip part requires sec, spoken and job")
         sec, spoken, job = part["sec"], part["spoken"], part["job"]
-        if type(sec) not in (int, float) or not 2.5 <= sec <= 7.8:
-            raise ValueError("subclip part duration must be in [2.5, 7.8]")
+        if type(sec) not in (int, float) or not MIN_PART_SEC <= sec <= MAX_I2V_PART_SEC:
+            raise ValueError(f"subclip part duration must be in [{MIN_PART_SEC}, {MAX_I2V_PART_SEC}]")
         if not isinstance(spoken, str) or not spoken_signature(spoken) or any(c in spoken for c in "<>"):
             raise ValueError("subclip part requires plain spoken text")
         if (not isinstance(job, str) or not re.search(r"[A-Za-z]", job)
@@ -93,6 +195,9 @@ def validate_parts(row: dict, parts: object) -> list[dict]:
                 or any(unicodedata.name(char, "").startswith(
                     ("CJK", "HIRAGANA", "KATAKANA", "HANGUL", "BOPOMOFO", "HALFWIDTH KATAKANA")) for char in job)):
             raise ValueError("subclip part requires plain English job directions without cuts")
+        if i > 1 and (job_is_static_hold(job) or job.strip().casefold() in prior_jobs):
+            raise ValueError("subclip part2+ requires a distinct interaction job, not a static hold/display")
+        prior_jobs.append(job.strip().casefold())
         spoken = compile_shot_text(spoken)["spoken"]
         try:
             vo_speech_timing({"id": f"{row['id']}-P{i}", "sec": sec, "beat": row["beat"]}, spoken)
@@ -437,7 +542,8 @@ def current(film: Path, row: dict) -> dict | None:
                 raise ValueError("subclip split evidence requires the original job")
             if inputs["job"] != row["job"]:
                 return None
-        if _replay_visual_repairs(film, row, entry, response["parts"]) != entry["parts"]:
+        replayed = ensure_interaction_jobs(_replay_visual_repairs(film, row, entry, response["parts"]))
+        if replayed != entry["parts"]:
             raise ValueError("subclip split evidence differs from the current shot or saved parts")
         validate_parts(row, entry["parts"])
         _validate_part_modes(film, row, entry)

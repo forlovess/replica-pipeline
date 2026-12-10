@@ -67,6 +67,7 @@ PRODUCT_SCHEMA = object_schema(
 BEAT_FLAGS = {
     "beat_intent_shown": "beat_intent",
     "action_category_present": "beat_action", "visual_hook_match": "hook_strength",
+    "no_low_motion_loop": "low_motion_loop",
 }
 BEAT_SCHEMA = object_schema(
     **PRODUCT_SCHEMA["properties"], **dict.fromkeys(BEAT_FLAGS, BOOL), opening_composition_match=BOOL,
@@ -136,6 +137,10 @@ def beat_decision(response: dict, inputs: dict, *, policy: dict | None = None, l
                   scope_source_location: bool = True) -> dict:
     if not isinstance(response, dict):
         raise ValueError("Missing structured beat review fields")
+    # Legacy beat receipts predate no_low_motion_loop; default to PASS (true).
+    response = dict(response)
+    if "no_low_motion_loop" not in response:
+        response["no_low_motion_loop"] = True
     fields = BEAT_SCHEMA["properties"].keys()
     legacy_flag = "shot_size_match" if legacy and "shot_size_delta" not in response else None
     if legacy_flag:
@@ -398,9 +403,12 @@ def _review_beat(film: Path, row: dict, video: Path, provider: str, *, record: b
         "promptly and becoming obvious can satisfy an action-based product reveal. "
         f"Tight opening composition required: {inputs['strict_hook']}. When false, return opening_composition_match true "
         "and do not report hook_composition. "
-        "Use the check names beat_intent, beat_action, hook_strength and hook_composition with visible "
-        "evidence for any failed corresponding flag. "
+        "Use the check names beat_intent, beat_action, hook_strength, hook_composition and low_motion_loop "
+        "with visible evidence for any failed corresponding flag. "
         "Check opening_composition_match by spatial relationships for an own hook or true otherwise. "
+        "Set no_low_motion_loop false (check low_motion_loop) when a non-freeze shot lasting over about "
+        "3 seconds shows a standing-still talking-head loop: hands and product stay nearly motionless while "
+        "only the head repeats a mechanical micro-nod. Freeze/detail holds that intentionally keep still are fine. "
         f"{beats.visual_directions(row, source_intent_context=target_job_intent)} Target visual plan: {row['job']}. "
         f"{intent_rule}"
         f"Documented feature substitution: {row['adaptation_reason'] or 'none'}. "

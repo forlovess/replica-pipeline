@@ -90,7 +90,8 @@ class SubclipChainTests(unittest.TestCase):
         self.assertEqual(model.call_args.args[0], [self.still])
         prompt = model.call_args.args[1]
         for detail in ("<Picture 1>", "under 40 words", "1–2 short plain sentences", "observable action",
-                       "end state", "fingertip-level", "numeric timestamps"):
+                       "end state", "fingertip-level", "numeric timestamps", "4.0s",
+                       "distinct hand or upper-body interaction", "hold/display/static"):
             self.assertIn(detail, prompt)
         entry = read_strict_json(self.splits)["shots"]["S01"]
         self.assertEqual(entry["parts"], self.parts)
@@ -112,7 +113,7 @@ class SubclipChainTests(unittest.TestCase):
     def test_stale_split_plan_versions_are_ignored_and_replaced_once(self):
         self.assertTrue(self.prepare()[0])
         original = read_strict_json(self.splits)["shots"]["S01"]
-        for version in (None, 1, 3):
+        for version in (None, 1, 2):
             with self.subTest(version=version):
                 stale = {key: value for key, value in original.items() if key != "plan_version"}
                 if version is not None:
@@ -125,7 +126,7 @@ class SubclipChainTests(unittest.TestCase):
                 self.assertTrue(prepared)
                 model.assert_called_once()
                 refreshed = subclip_plan.current(self.film, self.row)
-                self.assertEqual(refreshed["plan_version"], 2)
+                self.assertEqual(refreshed["plan_version"], subclip_plan.SUBCLIP_PLAN_VERSION)
                 self.assertEqual(refreshed["parts"], self.parts)
                 raw = read_strict_json(self.film / refreshed["raw"]["raw"]["path"])
                 self.assertEqual(raw["inputs"]["plan_version"], refreshed["plan_version"])
@@ -172,7 +173,7 @@ class SubclipChainTests(unittest.TestCase):
         vlm_review.write_json(self.plan, {"shots": [self.row]})
         self.assertFalse(self.prepare([
             {**self.parts[0], "sec": 2.5, "spoken": "把灯打开" * 10 + "。"},
-            {**self.parts[1], "sec": 5.5},
+            {**self.parts[1], "sec": 4.0},
         ])[0])
         self.assertFalse(self.splits.exists())
         self.assertTrue(task.exists())
@@ -288,11 +289,11 @@ class SubclipChainTests(unittest.TestCase):
 
     @contextmanager
     def stitched_chain_fixture(self, error, *, visual_issues=None):
-        self.row.update(id="S35", sec=9, t1=9, beat={**self.row["beat"], "t1": 9})
+        self.row.update(id="S35", sec=8, t1=8, beat={**self.row["beat"], "t1": 8})
         self.failure["shot"] = "S35"
         self.still = self.still.with_name("S35-first.jpg")
         self.still.write_bytes(b"opening")
-        self.parts = [{**part, "sec": 4.5} for part in self.parts]
+        self.parts = [{**part, "sec": 4.0} for part in self.parts]
         vlm_review.write_json(self.plan, {"shots": [self.row]})
         self.assertTrue(self.prepare()[0])
         meta = {"mode": "ref2v", "h3_size": {"width": 64, "height": 96}}
@@ -533,13 +534,18 @@ class SubclipChainTests(unittest.TestCase):
         self.assertTrue((self.film / "shots/candidates/S01/attempt-001/S01.task.json").is_file())
 
     def test_visual_repair_falls_back_to_existing_sheet_for_each_part(self):
-        self.row["sec"] = 16
+        self.row["sec"] = 12
         self.row["spoken"] += "最后指向刻度。"
-        self.parts = [{**part, "sec": 5} for part in self.parts] + [
-            {"sec": 6, "spoken": "最后指向刻度。", "job": "Point to the scale."},
+        self.parts = [{**part, "sec": 4} for part in self.parts] + [
+            {"sec": 4, "spoken": "最后指向刻度。", "job": "Point to the scale."},
         ]
         vlm_review.write_json(self.plan, {"shots": [self.row]})
         self.assertTrue(self.prepare()[0])
+        repair_jobs = {
+            1: "Demonstrate the visible control.",
+            2: "Turn the dial until a clear change is visible.",
+            3: "Point at the scale marking so it reads clearly.",
+        }
         for part in (1, 2, 3):
             with self.subTest(part=part):
                 fallback, sheet = self.failed_visual_take(1, part=part, categories=["tool_error"])
@@ -547,7 +553,7 @@ class SubclipChainTests(unittest.TestCase):
                 failure = {**self.failure, "subclip_chain": True, "attempts": [fallback, missing]}
                 self.state["stages"]["5_h3"]["status"] = "fail"
                 with patch.object(automation, "invoke_vlm", return_value=(
-                        {"job": "Demonstrate the visible control."}, "codex:test")) as model:
+                        {"job": repair_jobs[part]}, "codex:test")) as model:
                     self.assertTrue(automation._prepare_subclip_visual_repair(
                         self.film, self.state, failure, provider="codex"))
                 self.assertEqual(model.call_args.args[0], [sheet])
@@ -927,9 +933,9 @@ class SubclipChainTests(unittest.TestCase):
 
     def handoff_fixture(self, *, third_part=False):
         if third_part:
-            self.row.update(sec=16, t1=16, spoken=self.row["spoken"] + "最后保持不动。")
-            self.parts = [{**part, "sec": 5} for part in self.parts]
-            self.parts.append({"sec": 6, "spoken": "最后保持不动。", "job": "Hold the lamp steady."})
+            self.row.update(sec=12, t1=12, spoken=self.row["spoken"] + "最后指向刻度。")
+            self.parts = [{**part, "sec": 4} for part in self.parts]
+            self.parts.append({"sec": 4, "spoken": "最后指向刻度。", "job": "Point to the scale marking."})
             vlm_review.write_json(self.plan, {"shots": [self.row]})
         self.assertTrue(self.prepare()[0])
         attempt, sheet = self.failed_visual_take(1)
@@ -1780,7 +1786,9 @@ class SubclipChainTests(unittest.TestCase):
                 return []
             part = 2 if exhaust_rewrite else 1
             spoken = entry["parts"][part - 1]["spoken"]
-            fragment, heard = ("转", "念") if exhaust_rewrite else ("放", "上")
+            # Use a non-mild swap; keep the fragment out of the rewritten VO line.
+            fragment, heard = ("转", "念") if exhaust_rewrite else ("放", "拿")
+            self.assertIn(fragment, spoken)
             comparison = asr_verify.compare_meaning(spoken, spoken.replace(fragment, heard), strict_additions=True)
             self.assertIn(f"changed words: {fragment} → {heard}", comparison["issues"])
             return [{"part": part, "task_id": f"failed-{index}", "issues": comparison["issues"],
@@ -2258,7 +2266,8 @@ class SubclipChainTests(unittest.TestCase):
             response = dict.fromkeys(schema["properties"], True)
             reject = any(job in prompt for job in rejected_jobs) if visual_repair else (
                 not opening_fallback and part_reviews == 2)
-            response.update(impossible_contact=False, size_out_of_tolerance=False, size_evidence="",
+            response.update(impossible_contact=False, size_out_of_tolerance=False, low_motion_loop=False,
+                            size_evidence="",
                             job_achieved=not (visual_repair and reject),
                             job_gap=("The dial never changes position, and the lamp remains still."
                                      if visual_repair and reject else ""),
@@ -2296,20 +2305,14 @@ class SubclipChainTests(unittest.TestCase):
                 self.assert_repaired_chain_passes(jobs, rejected_jobs, payloads)
                 return
             if stitched_retry:
+                # Part-trusted stitch keeps whole-shot ASR advisory; do not reburn a part for it.
                 with patch.object(h3_submit, "_check_downloaded_shot", side_effect=[
                         h3_submit.AttemptFailed("ASR meaning failed at 5 seconds.", "asr_meaning")]):
-                    pending = h3_submit.generate(self.film, provider="codex")
-                self.assertTrue(pending["pending"])
-                self.assertEqual(pending["attempts"][0]["part"], 2)
-                self.assertEqual(len(payloads), 3)
-                task_path = self.film / "tasks/S01.task.json"
-                before = read_strict_json(task_path)["subclip_chain"]["parts"]
-                result = h3_submit.generate(self.film, provider="codex")
-                self.assertTrue(result["complete"], result)
-                self.assertEqual(len(payloads), 4)
-                after = read_strict_json(task_path)["subclip_chain"]["parts"]
-                self.assertEqual(after[0], before[0])
-                self.assertEqual(after[1]["attempt"], before[1]["attempt"] + 1)
+                    result = h3_submit.generate(self.film, provider="codex")
+                self.assertTrue(result.get("complete"), result)
+                task = read_strict_json(self.film / "tasks/S01.task.json")
+                self.assertEqual(task["acceptance"], "PASS")
+                self.assertTrue(task.get("part_trusted_stitch"))
                 self.assertEqual(pipeline.validate_h3(self.film), [])
                 return
             result = h3_submit.generate(self.film, provider="codex")
@@ -2344,10 +2347,14 @@ class SubclipChainTests(unittest.TestCase):
             self.assertEqual([call.kwargs["expect_audio_tag"] for call in lint.call_args_list], [True, False, False, False])
             self.assertEqual([call.kwargs["is_first_shot"] for call in lint.call_args_list], [False, True, True, True])
             self.assertLess(events.index("visual-part-1"), events.index("submit-2"))
-            self.assertIn("visual-full", events)
             self.assertIn("asr-S01", events)
             task = read_strict_json(self.film / "tasks/S01.task.json")
             self.assertEqual(task["acceptance"], "PASS")
+            # Part-trusted stitch skips secondary whole-shot VLM when every part already PASS.
+            if task.get("part_trusted_stitch"):
+                self.assertNotIn("visual-full", events)
+            else:
+                self.assertIn("visual-full", events)
             legacy_meta = h3_submit._generation_inputs(self.film, self.row, legacy_back_noun=True)[3]
             self.assertNotEqual(task["prompt_sha256"], legacy_meta["prompt_sha256"])
             legacy_task = {**task, "prompt_sha256": legacy_meta["prompt_sha256"]}
@@ -2587,7 +2594,8 @@ class SubclipChainTests(unittest.TestCase):
         for task, task_sha in passed_takes[3].items():
             self.assertEqual(file_sha256(task), task_sha)
         chain = read_strict_json(self.film / "tasks/S01.task.json")["subclip_chain"]
-        self.assertEqual(chain["parts"][0], {"attempt": 0, "task_sha256": next(iter(passed_takes[3].values()))})
+        self.assertEqual(chain["parts"][0]["attempt"], 0)
+        self.assertEqual(chain["parts"][0]["task_sha256"], next(iter(passed_takes[3].values())))
         for index, (part, part_jobs) in enumerate(zip(self.parts, jobs, strict=True)):
             calls = repair.call_args_list[index * 3:(index + 1) * 3]
             for repair_index, (call, previous_job) in enumerate(zip(calls, (part["job"], *part_jobs[:-1]), strict=True)):

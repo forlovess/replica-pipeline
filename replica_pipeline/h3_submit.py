@@ -829,7 +829,7 @@ def shot_prompt(film: Path, row: dict, mode: str, image_count: int, *, beat_vers
 VISUAL_RETRY_CATEGORIES = {
     "beat_action", "beat_intent", "beat_duration", "gross_framing", "framing", "size_out_of_tolerance", "worn_rule",
     "identity", "person", "captions", "product_not_visible", "action_match", "carry_pose", "shot_size",
-    "hook_composition", "impossible_contact",
+    "hook_composition", "impossible_contact", "low_motion_loop",
 }
 
 
@@ -2077,7 +2077,7 @@ def _save_schema_failure(task: Path, state: dict, exc: ReviewSchemaError) -> Non
 _STITCHED_SECONDARY_REVIEW_CATS = frozenset({
     "asr_meaning", "beat_intent", "beat_action", "identity", "hook_composition", "hook_strength",
     "size_out_of_tolerance", "framing", "gross_framing", "product_not_visible", "visual",
-    "gate_error", "subclip_visual",
+    "gate_error", "subclip_visual", "impossible_contact", "low_motion_loop", "job_achieved",
 })
 
 
@@ -2213,9 +2213,15 @@ def accept_downloaded_shot(film: Path, shot: str, *, vlm_provider: str = "auto",
     pipeline_require(film, "h3_submit", shot=shot)
     task = film / "tasks" / f"{shot}.task.json"
     state = read_strict_json(task) if task.is_file() else {}
-    # Subclip chains already passed per-part visual+ASR; skip secondary whole-shot VLM/ASR.
-    if isinstance(state.get("subclip_chain"), dict) and state["subclip_chain"].get("parts"):
-        return _accept_stitched_subclip_shot(film, shot, vlm_provider=vlm_provider)
+    # Subclip chains whose parts still bind PASS takes skip secondary whole-shot VLM/ASR.
+    chain = state.get("subclip_chain") if isinstance(state.get("subclip_chain"), dict) else None
+    if chain and chain.get("parts"):
+        try:
+            row = shot_row(film, shot)
+        except (OSError, ValueError, KeyError, TypeError):
+            row = None
+        if row is not None and _chain_parts_trustworthy(film, row, chain):
+            return _accept_stitched_subclip_shot(film, shot, vlm_provider=vlm_provider)
     role, bootstrap, _ = voice_requirements(film, shot)
     video = film / "shots" / f"{shot}.mp4"
     if state.get("review_schema_failures", 0) >= 2:
@@ -2856,9 +2862,13 @@ def _subclip_visual_failures(row: dict, response: object, *, require_gap: bool =
     if not subclip_plan.valid_visual_response(response, require_gap=require_gap):
         return ["invalid structured response"]
     expected = dict(SUBCLIP_VISUAL_FLAGS)
-    if not row["beat"]["product_visible"] and type(response["product_visible"]) is bool:
-        expected["product_visible"] = response["product_visible"]
-    return [name for name, value in expected.items() if response[name] is not value]
+    normalized = dict(response)
+    for key, default in SUBCLIP_VISUAL_FLAGS.items():
+        if key not in normalized and default is False:
+            normalized[key] = False
+    if not row["beat"]["product_visible"] and type(normalized["product_visible"]) is bool:
+        expected["product_visible"] = normalized["product_visible"]
+    return [name for name, value in expected.items() if normalized[name] is not value]
 
 
 def _review_subclip(film: Path, row: dict, part: dict, take: Path, images: list[Path],
@@ -2886,6 +2896,9 @@ def _review_subclip(film: Path, row: dict, part: dict, take: Path, images: list[
         "Reject any newly added price tags, stickers or hangtags. "
         "Check for impossible contact such as intersection with hands or props, or unsupported objects "
         "floating, levitating, or sliding on their own without visible hand grip or physical support. "
+        "Set low_motion_loop true when this non-freeze part lasts over about 3 seconds and the subject stands "
+        "still with nearly zero hand or product displacement while only the head repeats a mechanical micro-nod "
+        "(talking-head loop). Intentional brief holds after a completed action are fine. "
         f"Set size_out_of_tolerance when product scale visibly falls outside the {tolerance:.0%} tolerance for "
         f"the locked product size {json.dumps(size, ensure_ascii=False)} and the opening anchor. "
         "For size_evidence, name the numbered GEN frame showing the mismatch and the anthropometric cue "
@@ -2915,6 +2928,9 @@ def _review_subclip(film: Path, row: dict, part: dict, take: Path, images: list[
             failures[failures.index("size_out_of_tolerance")] = f"size_out_of_tolerance: {detail}"
         raise AttemptFailed(f"subclip visual review failed: {', '.join(failures)}",
                             "subclip_visual", "size_out_of_tolerance")
+    if "low_motion_loop" in failures:
+        raise AttemptFailed(f"subclip visual review failed: {', '.join(failures)}",
+                            "subclip_visual", "low_motion_loop")
     if failures:
         raise AttemptFailed(f"subclip visual review failed: {', '.join(failures)}", "subclip_visual")
 
@@ -3541,7 +3557,12 @@ def _generate_subclip_chain(film: Path, row: dict, entry: dict, base_seed: int, 
             # is re-accepted via the part-trusted stitch path inside accept_downloaded_shot.
             if cats and cats <= {"tool_error", "technical_decode", "duration"}:
                 raise AttemptFailed(task["acceptance_error"], *task["failure_categories"])
-            log(shot, "SUBCLIP", "re-accepting stitched shot; part gates already passed")
+            if (cats & _STITCHED_SECONDARY_REVIEW_CATS) and _chain_parts_trustworthy(film, row, chain):
+                log(shot, "SUBCLIP", "re-accepting stitched shot; part gates already passed")
+            else:
+                raise AttemptFailed(
+                    task.get("acceptance_error") or f"{shot}: subclip acceptance failed",
+                    *(task.get("failure_categories") or ["tool_error"]))
         accept_downloaded_shot(film, shot, vlm_provider=provider)
     except ShotStopped:
         raise

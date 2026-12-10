@@ -159,9 +159,8 @@ class ReviewPolicyTests(unittest.TestCase):
                 "product_box": [.1, .1, .4, .4], "clean_refs_ok": [True], **opening})
         yield (shot_review.beat_decision,
                {**context, "review_kind": "h3-beat", "actual_sec": 3, "generated_times": [0]},
-               {**dict.fromkeys(("beat_intent_shown", "action_category_present", "visual_hook_match",
-                                 *shot_review.PRODUCT_FLAGS), True), "scale": [scale],
-                "identity_ok": [True], "product_visible": [True], **opening})
+               {**dict.fromkeys((*shot_review.BEAT_FLAGS, *shot_review.PRODUCT_FLAGS), True),
+                "scale": [scale], "identity_ok": [True], "product_visible": [True], **opening})
 
     def test_carry_only_blocks_unnatural_and_is_required_for_fresh_reviews(self):
         for decide, context, response in self.visual_review_cases():

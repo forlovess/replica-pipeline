@@ -2883,11 +2883,17 @@ def _split_subclip_shot(film: Path, state: dict, row: dict, *, provider: str) ->
     prompt = (
         f"Split this one continuous shot into exactly {k} sequential H3 sub-clips. "
         "Partition the spoken line verbatim, in exact order, at natural clause or sentence boundaries. "
-        "Give each part a duration from 3.0 to 7.5 seconds that fits its speech and preserves the total shot duration. "
+        f"Give each part a duration from {subclip_plan.MIN_PART_SEC:.1f} to {subclip_plan.MAX_I2V_PART_SEC:.1f} "
+        "seconds that fits its speech and preserves the total shot duration. Never plan a part longer than "
+        f"{subclip_plan.MAX_I2V_PART_SEC:.1f}s — split leftover speech into another part with its own action. "
         "Partition the visual job into one or two continuous actions per part that fit its duration. "
         "Keep the required visual outcomes in their original order. Use under 40 words per job in "
         "1–2 short plain sentences in English. Focus on the core observable action and its visible end state. "
         "Omit fingertip-level choreography and exact numeric timestamps from the job. "
+        "Part 2 and later MUST each introduce a distinct hand or upper-body interaction derived from that "
+        "part's spoken meaning (wear/carry, touch/point a surface detail, open/reveal a compartment, "
+        "adjust a fit control, or tilt/turn for a new face). Do not let later parts inherit Part 1's vague "
+        "hold/display/static pose or a talking-head standstill. "
         "Keep the presenter, product, camera framing and setting continuous throughout. "
         "Describe no cuts or media tags in the jobs. Part 1 starts from the shot's opening still. "
         "Each later part starts directly from the preceding part's final visual state, supplied as <Picture 1>. "
@@ -2898,7 +2904,7 @@ def _split_subclip_shot(film: Path, state: dict, row: dict, *, provider: str) ->
     response, raw = ask(film, sid, "subclip-split", [still] if still.is_file() else [], prompt,
                         SUBCLIP_SPLIT_SCHEMA, provider, subclip_plan.evidence_inputs(row, binding, plan_sha))
     try:
-        parts = subclip_plan.validate_parts(row, response["parts"])
+        parts = subclip_plan.validate_parts(row, subclip_plan.ensure_interaction_jobs(response["parts"]))
     except ValueError:
         return False
     if file_sha256(path) != plan_sha or subclip_plan.shot_binding(film, row) != binding:

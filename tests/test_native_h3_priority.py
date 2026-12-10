@@ -560,6 +560,109 @@ class H3BestEffortTests(unittest.TestCase):
             self.assertEqual(accepted["audio_source"], "h3_best_effort")
             self.assertTrue(accepted["mild_asr_accepted"])
 
+    def test_low_motion_loop_blocks_subclip_best_effort(self):
+        """Visual low_motion_loop must never promote via h3_best_effort."""
+        from replica_pipeline import h3_submit
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            (film / "shots/candidates/S05/subclips/part-2/scope").mkdir(parents=True)
+            (film / "qa").mkdir(parents=True)
+            row = {
+                "id": "S05", "sec": 3.2, "spoken": "日常或出去玩，你会怎么搭？", "role": "HOST",
+                "beat": {"shot_size": "medium", "product_visible": True},
+                "generation_mode": {"mode": "beat"}, "closeness": "other",
+            }
+            part = {"sec": 3.2, "spoken": row["spoken"], "job": "Slip one strap onto the shoulder."}
+            take = film / "shots/candidates/S05/subclips/part-2/scope/take-01"
+            take.mkdir(parents=True)
+            video = take / "video.mp4"
+            _silent_mp4(video, sec=3.2)
+            digest = file_sha256(video)
+            _write(take / "asr.json", {"segments": [{"text": row["spoken"]}], "video_sha256": digest})
+            _write(take / "take.task.json", {
+                "shot": "S05", "part": 2, "attempt": 0, "acceptance": "FAIL",
+                "failure_categories": ["asr_meaning"],
+                "download_sha256": digest, "sha256": digest, "asr_sha256": "a" * 64,
+                "mode": "i2v", "base_seed": 1, "seed": 1,
+            })
+            scopes = [(take.parent, {"mode": "i2v", "generation_version": 7})]
+
+            def fail_loop(*_args, **_kwargs):
+                raise h3_submit.AttemptFailed(
+                    "subclip visual review failed: low_motion_loop",
+                    "subclip_visual", "low_motion_loop")
+
+            with patch.object(h3_submit, "_review_subclip", side_effect=fail_loop), \
+                    patch.object(h3_submit, "_subclip_asr",
+                                 return_value={"verdict": "FAIL", "issues": ["added spoken words: 人"],
+                                               "coverage": 0.9, "cer": 0.05}):
+                receipt, _attempts = h3_submit._try_accept_subclip_best_effort(
+                    film, row, part, 2, "plan", [film / "qa/x.jpg"], None,
+                    {"mode": "i2v", "h3_size": {"width": 480, "height": 864}}, 1, "auto",
+                    part_mode="i2v", scopes=scopes, attempts=[],
+                )
+            self.assertIsNone(receipt)
+            self.assertEqual(json.loads((take / "take.task.json").read_text())["acceptance"], "FAIL")
+
+
+class SubclipMotionPlanTests(unittest.TestCase):
+    def test_part_count_and_duration_cap_at_4s(self):
+        from replica_pipeline import subclip_plan
+        row = {
+            "id": "S05", "sec": 9.416667, "spoken": "再看包身。提着看。日常怎么搭？",
+            "silent": False, "job": "Show the bag.",
+            "beat": {"t0": 0, "t1": 9.416667, "shot_size": "medium", "product_visible": True},
+        }
+        self.assertEqual(subclip_plan.part_count(row), 3)
+        self.assertEqual(subclip_plan.MAX_I2V_PART_SEC, 4.0)
+        good = [
+            {"sec": 3.1, "spoken": "再看包身。", "job": "Angle the bag to catch edge light."},
+            {"sec": 3.1, "spoken": "提着看。",
+             "job": "Tilt or turn the product with both hands so a new face catches the light, then settle into a brief front hold."},
+            {"sec": 3.216667, "spoken": "日常怎么搭？",
+             "job": "Slip one strap or the near wear point onto the body and lightly settle it so the worn/carry pose reads clearly."},
+        ]
+        self.assertEqual(subclip_plan.validate_parts(row, good), good)
+        with self.assertRaisesRegex(ValueError, r"\[2\.5, 4\.0\]"):
+            subclip_plan.validate_parts(row, [
+                {**good[0], "sec": 4.5}, {**good[1], "sec": 2.5}, {**good[2], "sec": 2.416667},
+            ])
+
+    def test_part2_static_hold_gets_distinct_interaction(self):
+        from replica_pipeline import subclip_plan
+        parts = [
+            {"sec": 3.2, "spoken": "再看包身，走线细。",
+             "job": "Angle the backpack so edge stitching catches the light."},
+            {"sec": 3.2, "spoken": "日常或出去玩，你会怎么搭？",
+             "job": "Facing the camera, she holds the backpack steady by its top handle at chest level."},
+            {"sec": 3.0, "spoken": "包上两团装饰挺俏皮。",
+             "job": "Facing the camera, she holds the backpack steady by its top handle at chest level."},
+        ]
+        enriched = subclip_plan.ensure_interaction_jobs(parts)
+        self.assertEqual(enriched[0]["job"], parts[0]["job"])
+        self.assertNotEqual(enriched[1]["job"], parts[1]["job"])
+        self.assertNotEqual(enriched[2]["job"], parts[2]["job"])
+        self.assertNotEqual(enriched[1]["job"], enriched[2]["job"])
+        self.assertIn("strap", enriched[1]["job"].casefold())
+        self.assertRegex(enriched[2]["job"], r"touch|point|detail")
+        with self.assertRaisesRegex(ValueError, "distinct interaction"):
+            subclip_plan.validate_parts(
+                {"id": "S05", "sec": 9.4, "spoken": "".join(p["spoken"] for p in parts),
+                 "beat": {"t0": 0, "t1": 9.4}},
+                parts,
+            )
+
+    def test_interaction_mapping_is_category_agnostic(self):
+        from replica_pipeline import subclip_plan
+        wear = subclip_plan.interaction_job_for_spoken("日常出门怎么背怎么搭？", part_index=2)
+        detail = subclip_plan.interaction_job_for_spoken("正面细节和装饰更俏皮。", part_index=2)
+        open_job = subclip_plan.interaction_job_for_spoken("拉开里面分区更好找。", part_index=2)
+        adjust = subclip_plan.interaction_job_for_spoken("肩带长短可调节。", part_index=2)
+        self.assertIn("strap", wear.casefold())
+        self.assertRegex(detail, r"touch|point")
+        self.assertRegex(open_job, r"Open|compartment|interior")
+        self.assertRegex(adjust, r"adjust|fit|buckle|strap")
+
 
 if __name__ == "__main__":
     unittest.main()
