@@ -118,6 +118,7 @@ def batch_autorun(
     master_voice_bank: Path | None = None,
     export_dir: Path | None = None,
     report_dir: Path | None = None,
+    require_tts: bool = False,
 ) -> dict[str, Any]:
     """Run autorun serially across films; never abort the queue on a single FAIL."""
     queue = discover_films(films)
@@ -153,6 +154,7 @@ def batch_autorun(
                 presenter_template=presenter_template,
                 master_voice_bank=master_voice_bank,
                 export_dir=export_dir,
+                require_tts=require_tts,
             )
             row["verdict"] = result.get("verdict")
             row["status"] = "PASS" if result.get("verdict") == "PASS" else "FAIL"

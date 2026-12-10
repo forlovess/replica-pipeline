@@ -363,6 +363,39 @@ def part_mode(entry: dict | None, index: int, default: str) -> str:
     return default
 
 
+def clear_stale_part1_asr_mode(film: Path, row: dict) -> bool:
+    """Drop a Part 1 ASR-i2v binding whose take/transcript evidence no longer validates.
+
+    Returns True when the binding was removed so callers can replan without the stale mode.
+    """
+    path = film / SUBCLIP_PLANS_NAME
+    plans = load(film)
+    sid = row["id"]
+    entry = plans["shots"].get(sid)
+    if not isinstance(entry, dict):
+        return False
+    modes = dict(entry.get("part_modes") or {})
+    mode = modes.get("1")
+    if not (isinstance(mode, dict) and mode.keys() == {"mode", "take_task", "take_sha256", "asr_sha256"}
+            and mode.get("mode") == "i2v"):
+        return False
+    try:
+        _validate_asr_part_mode(film, row, entry, mode)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    else:
+        return False
+    modes.pop("1", None)
+    updated = {**entry}
+    if modes:
+        updated["part_modes"] = modes
+    else:
+        updated.pop("part_modes", None)
+    plans["shots"][sid] = updated
+    path.write_text(json.dumps(plans, ensure_ascii=False, indent=2) + "\n")
+    return True
+
+
 def current(film: Path, row: dict) -> dict | None:
     if not eligible(row):
         return None

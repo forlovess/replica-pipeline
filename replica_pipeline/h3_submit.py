@@ -38,7 +38,9 @@ try:
                            has_audio_stream, scan_audio_glitches, validate_visual_lock_data, write_jpeg)
     from .vlm_review import (BOOL, OUTFIT_RULE, PRODUCT_IDENTITY_RULE, _load_person_traits, bound_raw_path,
                              invoke_vlm, product_refs, save_raw, write_json)
-    from .tts_fallback import apply_tts_fallback, maybe_force_host_tts, should_trigger_tts_fallback
+    from .tts_fallback import (
+        apply_tts_fallback, maybe_force_host_tts, should_trigger_tts_before_hard_cap, should_trigger_tts_fallback,
+    )
     from .tts_doubao import DoubaoTTSError
     from .voice_lock import bound_speech_reference, crop_speech_reference, ensure_voice_lock, voice_bank_source_sha, voice_requirements
 except ImportError:  # flat `_pipeline/` on disk
@@ -49,14 +51,16 @@ except ImportError:  # flat `_pipeline/` on disk
     from gate import require as pipeline_require
     from reference_clip import FPS, PLAN_NAME, SOURCE_REGIONS_NAME, prepare_reference_clip, shot_row, source_info, object_schema
     from script_lint import (SHOT_RE, compile_shot_text, estimate_zh_speech, lint_prompt, load_brief_rules,
-                             non_dialogue_cjk, read_strict_json, speech_chars, validate_action_adaptations)
+                              non_dialogue_cjk, read_strict_json, speech_chars, validate_action_adaptations)
     from shot_review import ReviewSchemaError, checked_review, rebind_beat_review, record_shot_review, review_shot
     from still_qa import build_review_sheet, extract_review_frame
     from video_qa import (CONTACT_DIR_NAME, JPEG_FULL_RANGE, VISUAL_LOCK_NAME, ffprobe_duration, file_sha256,
                           has_audio_stream, scan_audio_glitches, validate_visual_lock_data, write_jpeg)
     from vlm_review import (BOOL, OUTFIT_RULE, PRODUCT_IDENTITY_RULE, _load_person_traits, bound_raw_path,
                             invoke_vlm, product_refs, save_raw, write_json)
-    from tts_fallback import apply_tts_fallback, maybe_force_host_tts, should_trigger_tts_fallback
+    from tts_fallback import (
+        apply_tts_fallback, maybe_force_host_tts, should_trigger_tts_before_hard_cap, should_trigger_tts_fallback,
+    )
     from tts_doubao import DoubaoTTSError
     from voice_lock import bound_speech_reference, crop_speech_reference, ensure_voice_lock, voice_bank_source_sha, voice_requirements
 
@@ -1807,6 +1811,18 @@ def _finish_acceptance(film: Path, shot: str, state: dict, role: str, bootstrap:
         tts_speaker=state.get("tts_speaker"),
         tts_cache_key=state.get("tts_cache_key"),
     )
+    if role and shot == bootstrap:
+        errors = accepted_shot_errors(film, shot_row(film, shot))
+        if errors:
+            try:
+                from .automation import StageFailure
+            except ImportError:
+                from automation import StageFailure
+            raise StageFailure(
+                f"{shot}: bootstrap acceptance incomplete: " + "; ".join(errors),
+                "gate_error",
+                evidence={"bootstrap": shot, "errors": list(errors)},
+            )
     return voice
 
 
@@ -1839,11 +1855,18 @@ def accept_downloaded_shot(film: Path, shot: str, *, vlm_provider: str = "auto",
     _reset_acceptance(state, shot)
     _save_task(task, state)
     try:
+        from .automation import StageFailure
+    except ImportError:
+        from automation import StageFailure
+    try:
         meaning, _ = _check_downloaded_shot(film, shot, video, state, role, vlm_provider, asr_path=asr_path)
         voice = _finish_acceptance(film, shot, state, role, bootstrap)
         return {"ok": True, "shot": shot, "meaning": meaning, "voice": voice}
     except ReviewSchemaError as exc:
         _save_schema_failure(task, state, exc)
+        raise
+    except StageFailure:
+        # Bootstrap durability check runs after PASS is written; do not roll it back.
         raise
     except Exception as exc:
         state.pop("track_speech_failure", None)
@@ -1861,8 +1884,12 @@ def _planned_shot_sec(film: Path, shot: str) -> float:
 
 def _accept_attempt(film: Path, shot: str, provider: str) -> None:
     try:
+        from .automation import StageFailure
+    except ImportError:
+        from automation import StageFailure
+    try:
         accept_downloaded_shot(film, shot, vlm_provider=provider)
-    except (ASRToolError, AttemptFailed, ReviewSchemaError):
+    except (ASRToolError, AttemptFailed, ReviewSchemaError, StageFailure):
         raise
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         raise AttemptFailed(str(exc)) from exc
@@ -2998,6 +3025,38 @@ def _generate_subclip_chain(film: Path, row: dict, entry: dict, base_seed: int, 
     return []
 
 
+def _subclip_stage_failure(shot: str, exc: BaseException):
+    try:
+        from .automation import StageFailure
+    except ImportError:
+        from automation import StageFailure
+    return StageFailure(
+        f"{shot}: {exc}",
+        "tool_error",
+        evidence={"h3_exhaustion": {
+            "ok": False, "shot": shot, "subclip_chain": True,
+            "attempts": [{"issues": [str(exc)], "failure_categories": ["tool_error"]}],
+        }},
+    )
+
+
+def _current_subclip_plan(film: Path, row: dict) -> dict | None:
+    """Load the active subclip plan, clearing stale Part 1 ASR bindings when needed."""
+    sid = row["id"]
+    try:
+        return subclip_plan.current(film, row)
+    except ValueError as exc:
+        message = str(exc)
+        if "Part 1 ASR" in message or "invalid subclip split evidence" in message:
+            if subclip_plan.clear_stale_part1_asr_mode(film, row):
+                log(sid, "SUBCLIP", "cleared stale Part 1 ASR mode binding")
+                try:
+                    return subclip_plan.current(film, row)
+                except ValueError as retry:
+                    raise _subclip_stage_failure(sid, retry) from retry
+        raise _subclip_stage_failure(sid, exc) from exc
+
+
 def _stopped_generation(path: Path, report: dict, shot: str, task: dict, issue: str,
                         categories: list[str]) -> dict:
     attempts = [{"seed": task.get("seed"), "task_id": task.get("task_id"), "issues": [issue],
@@ -3123,7 +3182,9 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                     reused[sid] = rechecked["candidate_id"]
                     _clear_shot_failure(path, report, sid)
                     continue
-                split = None if resume_i2v or _pending_task(film, sid, active) else subclip_plan.current(film, row)
+                split = None
+                if not (resume_i2v or _pending_task(film, sid, active)):
+                    split = _current_subclip_plan(film, row)
                 if split is not None:
                     try:
                         attempts = _generate_subclip_chain(film, row, split, base_seed, provider)
@@ -3183,7 +3244,8 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                             if archived and not any(item["candidate_id"] == archived["candidate_id"] for item in items):
                                 items.append(archived)
                         # If prior visual-pass takes already exhausted the mild ASR budget,
-                        # cut to Doubao TTS before spending another H3 generation.
+                        # cut to Doubao TTS before spending another H3 generation. Also prefer
+                        # TTS over burning the final hard-cap slot when at least one mild take exists.
                         prior_task = next(
                             (
                                 read_strict_json(film / item["task"])
@@ -3194,8 +3256,14 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                             ),
                             {},
                         )
-                        if prior_task and should_trigger_tts_fallback(
-                                film, sid, prior_task, categories=prior_task.get("failure_categories")):
+                        cap = video_attempt_cap(film, sid)
+                        used = video_attempts_used(film, sid, items, active)
+                        prefer_tts = bool(prior_task) and (
+                            should_trigger_tts_fallback(
+                                film, sid, prior_task, categories=prior_task.get("failure_categories"))
+                            or should_trigger_tts_before_hard_cap(film, sid, used=used, cap=cap)
+                        )
+                        if prefer_tts:
                             try:
                                 tts_result = apply_tts_fallback(film, sid, provider=provider)
                             except (DoubaoTTSError, OSError, ValueError, KeyError, TypeError, RuntimeError,

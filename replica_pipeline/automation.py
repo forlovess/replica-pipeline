@@ -17,6 +17,7 @@ import time
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unicodedata
 from uuid import uuid4
@@ -34,7 +35,7 @@ try:
     from .person_lock import REQUIRED_TRAITS, apply_person_review, build_person_lock
     from .product_kit import KIT_RECEIPT, install_product_kit, load_product_kit
     from .reference_clip import (CONTINUITY_RULE, CUT_REVIEW_SCHEMA, PLAN_NAME, cut_review_inputs, load_source_regions,
-                                 object_schema, replacement_action_at, select_generation_mode, shot_interval,
+                                 object_schema, replacement_action_at, select_generation_mode, shot_interval, shot_row,
                                  source_info, unresolved_cut_times)
     from .script_lint import (SHOT_RE, compile_remake_text, compile_script_contract, compile_shot_text, estimate_zh_speech,
                               lint_claims, lint_film_prompts, load_brief_rules, read_strict_json, reviewed_vo_row,
@@ -66,7 +67,7 @@ except ImportError:
     from person_lock import REQUIRED_TRAITS, apply_person_review, build_person_lock
     from product_kit import KIT_RECEIPT, install_product_kit, load_product_kit
     from reference_clip import (CONTINUITY_RULE, CUT_REVIEW_SCHEMA, PLAN_NAME, cut_review_inputs, load_source_regions,
-                                object_schema, replacement_action_at, select_generation_mode, shot_interval,
+                                object_schema, replacement_action_at, select_generation_mode, shot_interval, shot_row,
                                 source_info, unresolved_cut_times)
     from script_lint import (SHOT_RE, compile_remake_text, compile_script_contract, compile_shot_text, estimate_zh_speech,
                              lint_claims, lint_film_prompts, load_brief_rules, read_strict_json, reviewed_vo_row,
@@ -5251,6 +5252,68 @@ def _pending_h3_progress(film: Path, shot: str) -> tuple:
     return tuple((path, file_sha256(path)) for path in (task, *takes) if path.is_file())
 
 
+_BOOTSTRAP_GATE_RE = re.compile(
+    r"(?:GATE FAIL:\s*)?(?P<bootstrap>S\d+):\s*accept\s+\w+\s+bootstrap shot before submitting\s+(?P<waiting>S\d+)",
+    re.IGNORECASE,
+)
+
+
+def parse_bootstrap_gate_error(message: str) -> tuple[str, str] | None:
+    match = _BOOTSTRAP_GATE_RE.search(str(message) or "")
+    if not match:
+        return None
+    return match.group("bootstrap"), match.group("waiting")
+
+
+def recover_bootstrap_gate(film: Path, message: str, *, provider: str = "auto") -> bool:
+    """Re-accept a HOST bootstrap shot blocked behind the S02+ gate. Returns True when the gate clears."""
+    parsed = parse_bootstrap_gate_error(message)
+    if parsed is None:
+        return False
+    bootstrap, _waiting = parsed
+    video = film / "shots" / f"{bootstrap}.mp4"
+    task = film / "tasks" / f"{bootstrap}.task.json"
+    if not video.is_file() or not task.is_file():
+        return False
+    try:
+        errors = h3_submit.accepted_shot_errors(film, shot_row(film, bootstrap))
+    except ERRORS:
+        errors = ["bootstrap acceptance check failed"]
+    if errors:
+        try:
+            h3_submit.accept_downloaded_shot(film, bootstrap, vlm_provider=provider)
+        except ERRORS:
+            return False
+        try:
+            errors = h3_submit.accepted_shot_errors(film, shot_row(film, bootstrap))
+        except ERRORS:
+            return False
+    return not errors
+
+
+def note_tts_configuration(film: Path, report: dict, *, require_tts: bool = False) -> None:
+    """Record TTS readiness on the autorun ledger; warn by default, hard-fail only with --require-tts."""
+    try:
+        from . import tts_doubao
+    except ImportError:
+        import tts_doubao
+    tts_doubao.load_tts_dotenv()
+    configured = bool(tts_doubao.configured())
+    report["tts_configured"] = configured
+    write_json(film / REPORT_NAME, report)
+    if configured:
+        return
+    warning = ("WARNING: Doubao TTS is not configured; continuing with native H3 only. "
+               "Pass --require-tts to fail preflight when TTS credentials are missing.")
+    print(f"[replica-pipeline] {warning}", file=sys.stderr)
+    if require_tts:
+        raise StageFailure(
+            "Doubao TTS is required but not configured (--require-tts)",
+            "gate_error",
+            evidence={"stage": "preflight", "stop_reason": "tts_required", "tts_configured": False},
+        )
+
+
 def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None = None, provider: str = "auto",
             seed: int = 83, assemble: bool = False,
             through_stage: int = 5, resume_after: int = 0,
@@ -5258,7 +5321,8 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
             allow_action_swap: bool = False,
             presenter_template: Path | None = None,
             master_voice_bank: Path | None = None,
-            export_dir: Path | None = None) -> dict:
+            export_dir: Path | None = None,
+            require_tts: bool = False) -> dict:
     if not 0 <= resume_after < through_stage <= 5 or assemble and through_stage != 5:
         raise ValueError("Invalid autorun stage range")
     film = film.resolve()
@@ -5333,7 +5397,18 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                       "failure_categories": exc.categories}
             write_json(path, failed)
             return failed
+        if through_stage >= 5:
+            try:
+                note_tts_configuration(film, report, require_tts=require_tts)
+            except StageFailure as exc:
+                reason = (exc.evidence or {}).get("stop_reason") or str(exc)
+                failed = {**report, "verdict": "FAIL", "stage": "preflight", "failure_stage": "preflight",
+                          "stop_reason": reason, "reason": str(exc), "failure_category": exc.categories[0],
+                          "failure_categories": exc.categories, "tts_configured": False}
+                write_json(path, failed)
+                return failed
         start_at = 0
+        bootstrap_gate_repairs = 0
         while True:
             stage = None
             try:
@@ -5503,6 +5578,17 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                         resume_stage(stage)
                         continue
                     return outcome
+                if stage == "5_h3" and bootstrap_gate_repairs < 2 and (
+                        isinstance(exc, GateError)
+                        or (isinstance(exc, StageFailure) and "bootstrap acceptance incomplete" in str(exc))
+                ):
+                    if recover_bootstrap_gate(film, str(exc), provider=provider):
+                        bootstrap_gate_repairs += 1
+                        report["bootstrap_gate_repairs"] = bootstrap_gate_repairs
+                        report["verdict"] = "RUNNING"
+                        write_json(path, report)
+                        resume_stage("5_h3")
+                        continue
                 if stage != "5_h3" or not isinstance(exc, StageFailure):
                     return failed
 

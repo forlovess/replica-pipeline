@@ -191,6 +191,15 @@ def should_trigger_tts_fallback(
     return count_mild_speech_failures(film, shot) >= MILD_SPEECH_RETRIES
 
 
+def should_trigger_tts_before_hard_cap(film: Path, shot: str, *, used: int, cap: int) -> bool:
+    """Prefer TTS over burning the final H3 slot when one mild visual-PASS ASR take exists."""
+    if used < max(0, cap - 1):
+        return False
+    if not tts_doubao.configured():
+        return False
+    return count_mild_speech_failures(film, shot) >= 1
+
+
 def _select_visual_candidate(film: Path, shot: str, task: dict) -> tuple[Path, dict, dict]:
     video = film / "shots" / f"{shot}.mp4"
     if video.is_file() and _visual_passed_task(task):

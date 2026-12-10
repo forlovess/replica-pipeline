@@ -158,9 +158,17 @@ def _parse_dotenv(text: str) -> dict[str, str]:
     return values
 
 
-def load_tts_dotenv(*, force: bool = False, paths: list[Path] | None = None) -> tuple[Path, ...]:
-    """Load first existing .env files into os.environ without overriding export'ed values.
+_TTS_DOTENV_KEYS = frozenset(
+    _API_KEY_NAMES + _APP_ID_NAMES + _ACCESS_TOKEN_NAMES + _RESOURCE_ID_NAMES + _BASE_URL_NAMES
+    + ("REPLICA_DOTENV", "REPLICA_ENV_FILE")
+)
 
+
+def load_tts_dotenv(*, force: bool = False, paths: list[Path] | None = None) -> tuple[Path, ...]:
+    """Load Doubao/Volc TTS keys from .env into os.environ without overriding exports.
+
+    Only TTS credential keys are applied so autorun preflight cannot leak unrelated
+    film settings (for example a master voice bank path) into the process environment.
     Returns the files that contributed at least one new key. Safe to call repeatedly.
     """
     global _DOTENV_LOADED, _DOTENV_FILES
@@ -176,6 +184,8 @@ def load_tts_dotenv(*, force: bool = False, paths: list[Path] | None = None) -> 
             continue
         contributed = False
         for key, value in payload.items():
+            if key not in _TTS_DOTENV_KEYS:
+                continue
             if key in os.environ and str(os.environ.get(key) or "").strip():
                 continue
             if not str(value).strip():
