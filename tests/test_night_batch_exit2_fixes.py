@@ -462,6 +462,80 @@ class VoRepairStillsIsolateTests(unittest.TestCase):
             self.assertEqual(report["shots"]["S01"]["video_status"], "passed")
             self.assertEqual(report["shots"]["S01"]["stop_reason"], "")
 
+    def test_duration_drift_raises_beat_prompt_or_frame_changed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            (film / "qa").mkdir(parents=True)
+            (film / "first-frames/h3").mkdir(parents=True)
+            (film / "first-frames/h3/S03-first.jpg").write_bytes(b"frame")
+            row = {
+                "id": "S03", "sec": 0.958333, "spoken": "小物分开放。",
+                "generation_mode": {"mode": "beat"},
+            }
+            state = {
+                "duration_requested": 1.7,
+                "generation_version": h3_submit.BEAT_PROMPT_VERSION,
+                "generation_mode": {"mode": "beat"},
+                "prompt_sha256": "a" * 64,
+                "frame_sha256": "b" * 64,
+                "image_sha256": ["b" * 64],
+                "h3_size": {"width": 480, "height": 864},
+                "voice_sha256": "c" * 64,
+                "voice_ref": str(film / "qa/voice.wav"),
+                "beat_input_binding": {
+                    "version": h3_submit.BEAT_INPUT_BINDING_VERSION,
+                    "input_mode": "voice_bank",
+                    "sha256": "d" * 64,
+                },
+            }
+            with patch.object(h3_submit, "shot_row", return_value=row), \
+                    patch.object(h3_submit, "_generation_inputs", return_value=(
+                        "prompt", [], None, {
+                            "prompt_sha256": state["prompt_sha256"],
+                            "frame_sha256": state["frame_sha256"],
+                            "image_sha256": state["image_sha256"],
+                            "h3_size": state["h3_size"],
+                            "voice_sha256": state["voice_sha256"],
+                            "voice_ref": state["voice_ref"],
+                            "beat_input_binding": state["beat_input_binding"],
+                            "generation_mode": {"mode": "beat"},
+                        })), \
+                    patch.object(h3_submit, "_planned_shot_sec", return_value=0.958333), \
+                    patch.object(h3_submit, "_resolve_receipt_voice_wav", return_value=None), \
+                    patch.object(h3_submit, "_saved_generic_carry", return_value=False):
+                with self.assertRaises(h3_submit.BeatPromptOrFrameChanged) as caught:
+                    h3_submit._validate_task_inputs(film, "S03", state)
+            self.assertIn("generation inputs changed", str(caught.exception))
+
+    def test_generate_reconciles_stale_failed_when_shot_accepted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            (film / "qa").mkdir(parents=True)
+            (film / "tasks").mkdir()
+            (film / "shots").mkdir()
+            row = {"id": "S01", "sec": 4.0, "spoken": "hello", "generation_mode": {"mode": "beat"}}
+            _write(film / automation.PLAN_NAME, {"shots": [row]})
+            _write(film / "tasks/S01.task.json", {"acceptance": "PASS"})
+            (film / "shots/S01.mp4").write_bytes(b"ok")
+            report = {"shots": {"S01": {
+                **automation.blank_shot_state(), "status": "failed", "video_status": "failed",
+                "still_status": "passed", "stage": "h3_video",
+                "stop_reason": "S01: generation inputs changed since submission",
+            }}}
+            _write(film / automation.REPORT_NAME, report)
+            with patch.object(h3_submit, "pipeline_require", return_value=None), \
+                    patch.object(h3_submit, "_plan_rows", return_value=[row]), \
+                    patch.object(h3_submit, "active_task_guard", return_value=None), \
+                    patch.object(h3_submit, "motion_config", return_value={"h3_size": {"width": 480, "height": 864}}), \
+                    patch.object(h3_submit, "accepted_shot_errors", return_value=[]), \
+                    patch.object(h3_submit, "_autorun_shot_record", return_value=report["shots"]["S01"]):
+                result = h3_submit.generate(film, shots=["S01"])
+            self.assertTrue(result["ok"])
+            self.assertIn("S01", result["skipped"])
+            after = json.loads((film / automation.REPORT_NAME).read_text())
+            self.assertEqual(after["shots"]["S01"]["status"], "passed")
+            self.assertEqual(after["shots"]["S01"]["video_status"], "passed")
+
 
 class HardCapTtsInsuranceTests(unittest.TestCase):
     def test_hard_cap_insurance_requires_configured_tts_and_mild_take(self):

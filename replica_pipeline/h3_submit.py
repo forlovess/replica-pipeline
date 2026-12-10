@@ -1677,7 +1677,11 @@ def _validate_task_inputs(film: Path, shot: str, state: dict, *, candidate: bool
             changed.discard("prompt_sha256")
     if changed or duration_changed:
         message = f"{shot}: generation inputs changed since submission; archive before reroll"
-        if not duration_changed and meta["generation_mode"]["mode"] == "beat":
+        # VO-repair / beat replan often shifts audio_source_sec; treat like a prompt
+        # change so generate archives and rerolls instead of aborting the film.
+        if duration_changed:
+            raise BeatPromptOrFrameChanged(message)
+        if meta["generation_mode"]["mode"] == "beat":
             old_frame = state.get("frame_sha256")
             if ({"frame_sha256", "image_sha256"} <= changed and isinstance(old_frame, str)
                     and state.get("image_sha256") == [old_frame, *meta["image_sha256"][1:]]):
@@ -3260,6 +3264,16 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                 continue
             selected.append(sid)
             if _autorun_shot_record(film, sid).get("status") == "failed":
+                # Stale autorun isolates must not hide an already-accepted take
+                # (bootstrap gate / VO-repair resume), but intentional failures stay skipped.
+                if not accepted_shot_errors(film, row):
+                    skipped.append(sid)
+                    _clear_shot_failure(path, report, sid)
+                    try:
+                        from .automation import mark_shot_passed
+                    except ImportError:
+                        from automation import mark_shot_passed
+                    mark_shot_passed(film, sid, stage="h3_video")
                 continue
             if not accepted_shot_errors(film, row):
                 skipped.append(sid)
