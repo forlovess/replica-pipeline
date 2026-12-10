@@ -3111,10 +3111,12 @@ def _part_artifacts(film: Path, row: dict, part: dict, index: int, plan_sha: str
             if prior_path is None:
                 break
             state = read_strict_json(task)
-            # Cross-scope mild PASS: bind against the take's own saved inputs, not current meta.
+            # Cross-scope PASS (mild / prior seed / mode): bind against the take's own saved inputs.
             if state.get("acceptance") == "PASS" and (
                     state.get("mild_asr_accepted") or state.get("audio_source") == "h3_best_effort"
-                    or state.get("mode") != meta.get("mode")):
+                    or state.get("mode") != meta.get("mode")
+                    or state.get("base_seed") != base_seed
+                    or prior_path is not None):
                 expected = {
                     key: state[key] for key in (
                         "mode", "generation_version", "prompt_sha256", "seed", "base_seed", "part",
