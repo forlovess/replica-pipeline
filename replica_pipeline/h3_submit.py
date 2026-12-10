@@ -3100,9 +3100,10 @@ def _part_artifacts(film: Path, row: dict, part: dict, index: int, plan_sha: str
     name = f"take-{receipt['attempt'] + 1:02d}"
     prior_path = film / receipt["take_path"] if "take_path" in receipt else None
     if prior_path is not None and (
-            index <= 1 or prior_path.name != "take.task.json" or prior_path.parent.name != name
+            prior_path.name != "take.task.json" or prior_path.parent.name != name
             or not prior_path.resolve().is_relative_to(scopes[0][0].parent.resolve())):
         raise ValueError(f"{row['id']}: invalid reused subclip path")
+    take_meta = scopes[0][1]
     for folder, take_meta in scopes:
         take = prior_path.parent if prior_path is not None else folder / name
         task = take / "take.task.json"
@@ -3110,20 +3111,38 @@ def _part_artifacts(film: Path, row: dict, part: dict, index: int, plan_sha: str
             if prior_path is None:
                 break
             state = read_strict_json(task)
+            # Cross-scope mild PASS: bind against the take's own saved inputs, not current meta.
+            if state.get("acceptance") == "PASS" and (
+                    state.get("mild_asr_accepted") or state.get("audio_source") == "h3_best_effort"
+                    or state.get("mode") != meta.get("mode")):
+                expected = {
+                    key: state[key] for key in (
+                        "mode", "generation_version", "prompt_sha256", "seed", "base_seed", "part",
+                        "part_sha256", "frame_sha256", "h3_size", "image_sha256", "voice_sha256",
+                        "speech_pace", "duration_requested", "generation_mode", "generic_carry",
+                    ) if key in state
+                }
+                if "incoming_frame_sha256" in state:
+                    expected["incoming_frame_sha256"] = state["incoming_frame_sha256"]
+                try:
+                    last = _checked_subclip_take(film, row, part, take, state, expected)
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+                return take / "video.mp4", last
             _, expected = _subclip_take_inputs(
                 film, row, part, index, receipt["attempt"], plan_sha, images, voice, take_meta, base_seed,
                 part_mode=part_mode, saved_prompt_sha256=state.get("prompt_sha256"),
                 saved_version=state.get("generation_version"), corrections=state.get("retry_corrections"))
-            if (state.get("incoming_frame_sha256") == file_sha256(images[0])
+            if ((index <= 1 or state.get("incoming_frame_sha256") == file_sha256(images[0]))
                     and all(state.get(key) == value for key, value in expected.items())):
                 break
     else:
         raise ValueError(f"{row['id']}: subclip task hash changed")
     state = read_strict_json(task)
-    _, inputs = _subclip_take_inputs(film, row, part, index, receipt["attempt"], plan_sha, images, voice, take_meta,
-                                    base_seed, part_mode=part_mode, saved_prompt_sha256=state.get("prompt_sha256"),
-                                    saved_version=state.get("generation_version"),
-                                    corrections=state.get("retry_corrections"))
+    _, inputs = _subclip_take_inputs(
+        film, row, part, index, receipt["attempt"], plan_sha, images, voice, take_meta,
+        base_seed, part_mode=part_mode, saved_prompt_sha256=state.get("prompt_sha256"),
+        saved_version=state.get("generation_version"), corrections=state.get("retry_corrections"))
     last = _checked_subclip_take(film, row, part, take, state, inputs)
     return take / "video.mp4", last
 
