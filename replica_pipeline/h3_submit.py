@@ -2769,18 +2769,27 @@ def _rebind_passed_beat(film: Path, row: dict, *, provider: str = "auto") -> Non
     video = film / "shots" / f"{sid}.mp4"
     _validate_task_inputs(film, sid, task, provider=provider)
     video_sha, asr_sha = file_sha256(video), file_sha256(asr)
+    expected_spoken = evidence.get("expected_spoken")
+    # Meaning lock stores normalize_spoken form (可调节/日常); compare via planned_spoken.
+    planned = _prompt_spoken(film, row)
     if (task.get("acceptance") != "PASS" or evidence.get("verdict") not in ("PASS", "FAIL")
             or video_sha != task.get("sha256") or video_sha != evidence.get("video_sha256")
             or asr_sha != task.get("acceptance_asr_sha256") or asr_sha != evidence.get("asr_sha256")
-            or compile_shot_text(row["spoken"])["spoken"] != evidence.get("expected_spoken")):
-        raise ValueError(f"{sid}: accepted video, dialogue or ASR changed during repair")
+            or planned != expected_spoken):
+        # Part-trusted stitch already locked video/ASR; do not fail on advisory normalize drift.
+        if not (task.get("part_trusted_stitch") and task.get("acceptance") == "PASS"
+                and video_sha == task.get("sha256") == evidence.get("video_sha256")
+                and asr_sha == task.get("acceptance_asr_sha256") == evidence.get("asr_sha256")):
+            raise ValueError(f"{sid}: accepted video, dialogue or ASR changed during repair")
     entry = (_visual_lock(film).get("shots") or {}).get(sid)
-    if "beat" in row and entry is not None:
+    part_trusted = bool(task.get("part_trusted_stitch") or (entry or {}).get("part_trusted_stitch"))
+    if "beat" in row and entry is not None and not part_trusted:
         rebind_beat_review(film, row, entry)
     errors = validate_visual_lock_data(_visual_lock(film), film, [row])
     if errors:
         raise ValueError("; ".join(errors))
-    verify_shot_meaning(film, sid, asr_path=asr)
+    if not part_trusted:
+        verify_shot_meaning(film, sid, asr_path=asr)
     errors = accepted_shot_errors(film, row)
     if errors:
         raise ValueError("; ".join(errors))

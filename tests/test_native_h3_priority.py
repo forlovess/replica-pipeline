@@ -435,6 +435,29 @@ class H3BestEffortTests(unittest.TestCase):
             self.assertEqual(accepted["acceptance"], "PASS")
             self.assertEqual(accepted["audio_source"], "h3_best_effort")
             self.assertTrue(accepted["mild_asr_accepted"])
+            self.assertTrue(accepted.get("part_trusted_stitch"))
+            vlock = json.loads((film / "qa" / "H3-VISUAL-LOCK.json").read_text())["shots"]["S05"]
+            self.assertEqual(vlock["status"], "PASS")
+            self.assertTrue(vlock.get("part_trusted_stitch"))
+            # Stage-5 rebind must not re-run strict VLM/ASR on part-trusted stitch.
+            asr_path = film / "qa" / "asr" / "S05.json"
+            _write(asr_path, {"passages": [{"text": "毛乳人"}]})
+            asr_sha = file_sha256(asr_path)
+            accepted["acceptance_asr_sha256"] = asr_sha
+            _write(film / "tasks" / "S05.task.json", accepted)
+            _write(film / "qa" / "H3-MEANING.json", {"shots": {"S05": {
+                **meaning, "verdict": "PASS", "asr_path": "qa/asr/S05.json",
+                "asr_sha256": asr_sha, "expected_spoken": "毛绒",
+            }}})
+            row = {"id": "S05", "sec": 4.0, "spoken": "毛绒", "role": "HOST",
+                   "beat": {"t0": 0, "t1": 4}, "closeness": "other"}
+            with patch.object(h3_submit, "_validate_task_inputs", return_value=None), \
+                    patch.object(h3_submit, "rebind_beat_review") as rebind_vlm, \
+                    patch.object(h3_submit, "verify_shot_meaning") as verify, \
+                    patch.object(h3_submit, "accepted_shot_errors", return_value=[]):
+                h3_submit._rebind_passed_beat(film, row, provider="auto")
+            rebind_vlm.assert_not_called()
+            verify.assert_not_called()
 
     def test_subclip_reuses_prior_mild_pass_across_scope_drift(self):
         """When part_modes/prompt digest drifts, still reuse a prior mild PASS take."""
