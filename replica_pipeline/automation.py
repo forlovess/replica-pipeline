@@ -1156,7 +1156,14 @@ def set_beat_duration(row: dict, spoken: str) -> None:
     base = round(row["t1"] - row["t0"], 9)
     fast = estimate_zh_speech(spoken, pace="fast")["estimated_sec"]
     natural = estimate_zh_speech(spoken)["estimated_sec"]
-    needed = max(base, fast, round(natural / 1.25 + .001, 3))
+    # Expand enough that sayable budget (sec − tail headroom) still fits the line.
+    try:
+        from .script_lint import speech_headroom_sec
+    except ImportError:
+        from script_lint import speech_headroom_sec  # type: ignore
+    # Headroom grows with the candidate duration; iterate once from natural/fast floors.
+    floor = max(fast, round(natural / 1.25 + .001, 3))
+    needed = max(base, floor + speech_headroom_sec(max(base, floor + 0.4)))
     # Long VO can expand the beat within the closeness band. An overlong draft is revised.
     if needed > base and beats.duration_matches(row["beat"], row["closeness"], needed) and needed <= beats.MAX_SEC:
         row["sec"] = needed

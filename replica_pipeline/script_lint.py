@@ -34,6 +34,31 @@ PACE_RATES_ZH = {
     "fast": 5.6,
 }
 
+# Natural tail breath reserved so H3 finishes the last syllable before the cut.
+# Short showcase shots (<=2s) keep a slightly larger cushion.
+SPEECH_TAIL_HEADROOM_SEC = 0.40
+SHORT_SHOT_SEC = 2.0
+SHORT_SHOT_HEADROOM_SEC = 0.50
+# Mild planning derate (~12%) so density targets sit under the hard ceiling.
+SPEECH_PLANNING_DERATE = 0.88
+
+
+def speech_sayable_budget(shot_sec: float) -> float:
+    """Effective speakable seconds after reserving a natural tail headroom.
+
+    Caps VO density so Stage 5 H3 is not planned flush to the slice end
+    (which truncates the final syllable on short showcase cuts).
+    """
+    sec = max(0.0, float(shot_sec))
+    headroom = SHORT_SHOT_HEADROOM_SEC if sec <= SHORT_SHOT_SEC + 1e-9 else SPEECH_TAIL_HEADROOM_SEC
+    return max(0.15, round(sec - headroom, 3))
+
+
+def speech_headroom_sec(shot_sec: float) -> float:
+    """Seconds reserved as unspoken tail buffer for a shot duration."""
+    sec = max(0.0, float(shot_sec))
+    return round(max(0.0, sec - speech_sayable_budget(sec)), 3)
+
 # Incomplete sentence tails that indicate careless mid-thought truncation.
 DANGLING_TAILS = (
     "再一个就是",
@@ -348,13 +373,29 @@ def validate_vo_coverage(film: Path, *, draft: tuple[dict, str] | None = None) -
 
 
 def vo_speech_timing(row: dict, spoken: str) -> dict:
+    """Estimate VO timing against the sayable budget (shot sec minus tail headroom)."""
     normal = estimate_zh_speech(spoken)["estimated_sec"]
-    budget = row["sec"] if "beat" in row else min(row["sec"], row["t1"] - row["t0"])
-    pace = "fast" if normal > budget else "normal"
+    raw_budget = row["sec"] if "beat" in row else min(row["sec"], row["t1"] - row["t0"])
+    budget = speech_sayable_budget(raw_budget)
+    # Planning derate: treat the sayable window as slightly tighter so drafts
+    # leave breathing room even when estimate sits near the headroom edge.
+    planning_budget = round(budget * SPEECH_PLANNING_DERATE, 3)
+    pace = "fast" if normal > planning_budget else "normal"
     estimate = estimate_zh_speech(spoken, pace=pace)["estimated_sec"]
-    if estimate > budget or normal > row["sec"] * 1.25:
-        raise ValueError(f"{row['id']}: VO estimates {estimate}s at {pace} pace for {budget:g}s")
-    return {"estimated_sec": estimate, "normal_sec": normal, "pace": pace, "budget_sec": budget}
+    if estimate > budget or normal > raw_budget * 1.25:
+        raise ValueError(
+            f"{row['id']}: VO estimates {estimate}s at {pace} pace for "
+            f"{budget:g}s sayable ({raw_budget:g}s shot − {speech_headroom_sec(raw_budget):g}s tail)"
+        )
+    return {
+        "estimated_sec": estimate,
+        "normal_sec": normal,
+        "pace": pace,
+        "budget_sec": budget,
+        "raw_budget_sec": round(float(raw_budget), 3),
+        "headroom_sec": speech_headroom_sec(raw_budget),
+        "planning_budget_sec": planning_budget,
+    }
 
 
 def compile_script_contract(film: Path, *, write: bool = True, check_prompts: bool = True,
@@ -689,11 +730,19 @@ def lint_prompt(
 
         if shot_sec is not None and speech_info is not None:
             est = speech_info["estimated_sec"]
-            # Allow up to ~1.25x fast margin, flag anything severely overcrowded
-            if est > shot_sec * 1.25:
+            sayable = speech_sayable_budget(shot_sec)
+            headroom = speech_headroom_sec(shot_sec)
+            # Hard fail when speech overflows the sayable window (shot − tail headroom).
+            if est > sayable:
                 errors.append(
                     f"{shot_id}: dialogue estimates ~{est:.1f}s ({speech_info['units']:.0f} units "
-                    f"at {pace}) > shot duration {shot_sec}s — risk of rushed/clipped speech"
+                    f"at {pace}) > sayable {sayable:g}s "
+                    f"({shot_sec:g}s shot − {headroom:g}s tail) — risk of clipped final syllable"
+                )
+            elif est > sayable * SPEECH_PLANNING_DERATE:
+                warnings.append(
+                    f"{shot_id}: tight timing (~{est:.1f}s vs {sayable:g}s sayable); "
+                    f"shorten copy or leave silent showcase on <= {SHORT_SHOT_SEC:g}s cuts"
                 )
             elif est > shot_sec * 1.05:
                 warnings.append(

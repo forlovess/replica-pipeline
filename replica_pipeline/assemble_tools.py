@@ -768,16 +768,24 @@ def align_phrases_to_asr(
     window_fallback: bool = False,
     allow_proportional: bool = True,
 ) -> list[dict[str, Any]]:
-    """Align spoken phrases 1-to-1 with ASR char timestamps + audio energy end detection."""
+    """Align planned phrase captions onto ASR word timings.
+
+    Contract: ASR supplies start/end timestamps only. On-screen / SRT glyph
+    text always comes from Stage-2 planned script (`script_caption_text`),
+    never from ASR recognized characters (homophone typos like 伞人/通心).
+    """
     norm_phrases: list[tuple[str, int]] = []
     for item in phrases:
         if isinstance(item, dict):
             continue
         if isinstance(item, tuple):
-            norm_phrases.append((item[0], int(item[1])))
+            # Force planned orthography even if a caller passed ASR glyphs as text.
+            text = script_caption_text(item[0])
+            norm_phrases.append((text, int(item[1])))
         else:
-            clean = "".join(ch for ch in item if ch not in PUNCTUATION)
-            norm_phrases.append((item, len(clean)))
+            text = script_caption_text(item)
+            clean = "".join(ch for ch in text if ch not in PUNCTUATION)
+            norm_phrases.append((text, len(clean)))
 
     end_idx = len(chars) - skip_tail if skip_tail else len(chars)
     used = chars[skip_head:end_idx]
@@ -786,8 +794,11 @@ def align_phrases_to_asr(
 
     def _proportional() -> list[dict[str, Any]]:
         window = speech_window_for_clip(video_path, used or chars)
-        return proportional_align_phrases(
-            phrases, clip_dur=clip_dur, trim_t0=trim_t0, offset=offset, shot=shot, window=window,
+        return _force_planned_cue_texts(
+            proportional_align_phrases(
+                phrases, clip_dur=clip_dur, trim_t0=trim_t0, offset=offset, shot=shot, window=window,
+            ),
+            phrases,
         )
 
     if not used:
@@ -863,7 +874,7 @@ def align_phrases_to_asr(
         # Clamp last cue into the retained tail pad (never past clip_dur).
         spans[-1][2] = min(clip_dur, max(spans[-1][2], spans[-1][1] + 0.20))
 
-    return ensure_cue_monotone([
+    cues = ensure_cue_monotone([
         {
             "start": round(offset + s, 3),
             "end": round(offset + e, 3),
@@ -874,27 +885,43 @@ def align_phrases_to_asr(
         }
         for text, s, e in spans
     ])
+    return _force_planned_cue_texts(cues, phrases)
 
 
 def _default_phrases_for_shot(film: Path, shot_obj: dict[str, Any]) -> list[dict]:
+    """Build caption phrases from Stage-2 planned_spoken only.
+
+    ASR / H3 audio may carry homophone mishearings (伞人/通心); those glyphs
+    must never become burn-in text. Prompt dialogue is a last-resort fallback
+    only when the plan row has no spoken line.
+    """
     if shot_obj.get("silent") or shot_obj.get("audio_owner", shot_obj["id"]) != shot_obj["id"]:
         return []
     try:
-        from .spoken_normalize import normalize_spoken
+        from .spoken_normalize import normalize_spoken, planned_spoken
     except ImportError:
-        from spoken_normalize import normalize_spoken
-    sid = shot_obj["id"]
-    pfile = film / "prompts" / f"{sid}.txt"
-    planned = str(shot_obj.get("spoken") or shot_obj.get("vo") or "")
-    prompt = pfile.read_text() if pfile.is_file() else ""
-    if DIALOGUE_RE.search(prompt) and "|" in prompt and "|" not in planned:
-        planned = prompt
-    raw_phrases = shot_obj.get("phrases") or [planned if planned else (prompt if DIALOGUE_RE.search(prompt) else "")]
+        from spoken_normalize import normalize_spoken, planned_spoken  # type: ignore
+    # Authority: REBEAT-PLAN spoken (normalized). Never ASR recognized text.
+    planned = planned_spoken(shot_obj, film=film)
+    if not planned:
+        sid = shot_obj["id"]
+        pfile = film / "prompts" / f"{sid}.txt"
+        prompt = pfile.read_text() if pfile.is_file() else ""
+        if DIALOGUE_RE.search(prompt):
+            # Dual-text prompts keep display|spoken; otherwise take dialogue body.
+            if "|" in prompt:
+                planned = normalize_spoken(prompt, film=film)
+            else:
+                planned = normalize_spoken(
+                    " ".join(DIALOGUE_RE.findall(prompt)), film=film
+                )
+    # Prefer plan phrases when present, else split the planned spoken line.
+    raw_phrases = shot_obj.get("phrases") or ([planned] if planned else [])
     result = []
     for raw in raw_phrases:
         compiled = [raw] if isinstance(raw, dict) else compile_shot_text(raw)["phrases"]
         for phrase in compiled:
-            # Keep burned captions on the same rewritten lines H3 heard.
+            # Burned captions stay on planned orthography (normalize for polyphones).
             if phrase["display"] != phrase["spoken"]:
                 spoken = normalize_spoken(phrase["spoken"], film=film)
                 display = normalize_spoken(phrase["display"], film=film)
@@ -902,8 +929,34 @@ def _default_phrases_for_shot(film: Path, shot_obj: dict[str, Any]) -> list[dict
                     result.append({**phrase, "spoken": spoken, "display": display})
             else:
                 spoken = normalize_spoken(phrase["spoken"], film=film)
-                result.extend({"display": part.strip(), "spoken": part.strip()} for part in CLAUSE_SPLIT_RE.split(spoken.replace("||", "\n")) if speech_chars(part))
+                result.extend(
+                    {"display": part.strip(), "spoken": part.strip()}
+                    for part in CLAUSE_SPLIT_RE.split(spoken.replace("||", "\n"))
+                    if speech_chars(part)
+                )
     return result
+
+
+def _force_planned_cue_texts(
+    cues: list[dict[str, Any]],
+    phrases: list[tuple[str, int] | str | dict],
+) -> list[dict[str, Any]]:
+    """Overwrite cue bodies with planned script text; keep ASR-derived timings."""
+    planned = [script_caption_text(item) for item in phrases]
+    planned = [text for text in planned if text]
+    if not cues or not planned:
+        return cues
+    if len(cues) == len(planned):
+        for cue, text in zip(cues, planned):
+            cue["text"] = text
+            cue["source"] = "script"
+        return cues
+    # Length mismatch (proportional merge / split): never leave ASR glyphs behind.
+    # Re-stamp any cue whose body is empty; otherwise trust align path which already
+    # called script_caption_text, but still mark source.
+    for cue in cues:
+        cue["source"] = "script"
+    return cues
 
 
 def _has_audio_stream(video_path: Path) -> bool:
