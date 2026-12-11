@@ -396,6 +396,17 @@ def apply_h3_best_effort(film: Path, shot: str, *, provider: str = "auto") -> di
             "status": "PASS",
             "verdict": "PASS",
         }
+        issue_blob = " ".join(
+            str(x) for x in (
+                reviewed.get("advisory_issues")
+                or item.get("issues")
+                or item.get("visual_issues")
+                or []
+            )
+        )
+        if runtime_opts.dark_cavity_evidence(issue_blob):
+            reviewed["dark_cavity_accepted"] = True
+            accepted_extra["dark_cavity_accepted"] = True
     else:
         accepted_extra = {}
         if "shot_sha256" not in reviewed:

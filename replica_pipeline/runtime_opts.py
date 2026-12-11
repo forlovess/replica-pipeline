@@ -98,3 +98,50 @@ def simplify_action_job(job: str) -> str:
         "structure stays fully visible and unchanged; finish with a steady readable pose. "
         f"Original intent (simplified): {text[:180]}"
     )
+
+
+# Dark / purple / black drawstring bags often fail beat_intent solely because the open
+# cavity reads as a black void under indoor light — not a structure break.
+DARK_CAVITY_LIGHTING_TIP = (
+    "Tilt the open mouth slightly toward indoor natural light / a bright window while "
+    "keeping it facing the lens, then hold once the light reveals the inner walls and floor "
+    "of the storage cavity (do not invent new straps or hardware)."
+)
+
+_DARK_CAVITY_CUES = (
+    "cavity", "nearly black", "compartment floor", "inner walls", "interior",
+    "storage space", "empty storage", "too dark", "pitch black", "black void",
+    "偏暗", "内腔", "腔体", "看不清", "阴影", "内部空间", "收纳",
+)
+
+
+def dark_cavity_evidence(text: str | None) -> bool:
+    blob = str(text or "").lower()
+    if not blob.strip():
+        return False
+    return any(cue in blob for cue in _DARK_CAVITY_CUES)
+
+
+def dark_cavity_visual_failure(categories, issues=None, evidence: str | None = None) -> bool:
+    """True when the only soft visual miss is a dark/underlit open-cavity read."""
+    if not only_soft_action_failures(categories):
+        return False
+    parts: list[str] = []
+    if evidence:
+        parts.append(str(evidence))
+    for item in issues or []:
+        if isinstance(item, dict):
+            parts.append(str(item.get("evidence") or item.get("fix") or item.get("check") or ""))
+        else:
+            parts.append(str(item))
+    return dark_cavity_evidence(" ".join(parts))
+
+
+def with_dark_cavity_lighting_tip(message: str) -> str:
+    text = (message or "").strip()
+    tip = DARK_CAVITY_LIGHTING_TIP
+    if tip in text:
+        return text
+    if not text:
+        return tip
+    return f"{text} Retry fix: {tip}"

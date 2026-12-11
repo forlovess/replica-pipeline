@@ -1578,11 +1578,17 @@ def _visual_retry_prompt(film: Path, row: dict, items: list[dict], base_seed: in
             prior_corrections = list(old_meta.get("retry_corrections") or [])
             # After the first soft micro-action miss, degrade to a stable single-step showcase.
             if runtime_opts.only_soft_action_failures(cats) and not prior_corrections:
-                simplified = runtime_opts.simplify_action_job(row.get("job") or error)
-                error = (
-                    f"Simplify to one stable showcase action (no multi-step milestones): {simplified}"
-                )
-                log(row["id"], "ACTION_DEGRADE", error[:120])
+                if runtime_opts.dark_cavity_visual_failure(cats, task.get("visual_issues"), error):
+                    error = runtime_opts.with_dark_cavity_lighting_tip(error)
+                    log(row["id"], "DARK_CAVITY_RETRY", runtime_opts.DARK_CAVITY_LIGHTING_TIP[:120])
+                else:
+                    simplified = runtime_opts.simplify_action_job(row.get("job") or error)
+                    error = (
+                        f"Simplify to one stable showcase action (no multi-step milestones): {simplified}"
+                    )
+                    log(row["id"], "ACTION_DEGRADE", error[:120])
+            elif runtime_opts.dark_cavity_evidence(error):
+                error = runtime_opts.with_dark_cavity_lighting_tip(error)
             revised, renewed = _with_corrections(old_prompt, old_meta, [error])
             renewed["retry_corrections"] = [*prior_corrections, error]
             if "beat" in row:
@@ -2160,8 +2166,30 @@ def _check_downloaded_shot(
         except ImportError:
             import runtime_opts  # type: ignore
         cats = reviewed.get("failure_categories") or ["gate_error"]
+        issue_text = "; ".join(str(x) for x in (reviewed.get("issues") or []))
+        blocking = reviewed.get("blocking_issues") or []
+        # Dark open-cavity reads: force one lighting retry before soft-accept / best-effort.
+        prior_cavity = bool(
+            state.get("dark_cavity_lighting_retried")
+            or any(
+                runtime_opts.DARK_CAVITY_LIGHTING_TIP in str(item)
+                for item in (state.get("retry_corrections") or [])
+            )
+        )
+        if (runtime_opts.dark_cavity_visual_failure(cats, reviewed.get("issues"), issue_text)
+                and not prior_cavity
+                and not (set(cats) & runtime_opts.HARD_VISUAL_CATEGORIES)):
+            tip = runtime_opts.DARK_CAVITY_LIGHTING_TIP
+            state["dark_cavity_lighting_retried"] = True
+            state["visual_issues"] = list(reviewed.get("issues") or [])
+            message = runtime_opts.with_dark_cavity_lighting_tip(
+                "VLM video review failed: " + (issue_text or "dark open cavity")
+            )
+            errors += [message]
+            checks += list(cats)
+            log(shot, "DARK_CAVITY_RETRY", tip[:120])
         # Soft micro-action milestones: keep take when hard structure/loop gates are clean.
-        if runtime_opts.only_soft_action_failures(cats) and not (
+        elif runtime_opts.only_soft_action_failures(cats) and not (
                 set(cats) & runtime_opts.HARD_VISUAL_CATEGORIES):
             reviewed = {
                 **reviewed,
@@ -2179,12 +2207,18 @@ def _check_downloaded_shot(
                     for c in cats if c in runtime_opts.SOFT_ACTION_CATEGORIES
                 ],
             }
+            if runtime_opts.dark_cavity_visual_failure(cats, blocking, issue_text) or prior_cavity:
+                reviewed["dark_cavity_accepted"] = True
+                state["dark_cavity_accepted"] = True
             state["soft_action_accepted"] = True
             state["soft_action_categories"] = list(cats)
             log(shot, "SOFT_ACTION", ",".join(cats))
         else:
             state["visual_issues"] = reviewed["issues"]
-            errors += ["VLM video review failed: " + ", ".join(reviewed["issues"])]
+            message = "VLM video review failed: " + ", ".join(reviewed["issues"])
+            if runtime_opts.dark_cavity_evidence(issue_text):
+                message = runtime_opts.with_dark_cavity_lighting_tip(message)
+            errors += [message]
             checks += cats
     if errors:
         if (not candidate and "beat_input_binding" in state
@@ -2466,16 +2500,48 @@ def accept_downloaded_shot(film: Path, shot: str, *, vlm_provider: str = "auto",
     video = film / "shots" / f"{shot}.mp4"
     if state.get("review_schema_failures", 0) >= 2:
         raise ReviewSchemaError(state["acceptance_error"])
+    # Preserve cavity-lighting retry marker across _reset_acceptance.
+    cavity_retried = bool(state.get("dark_cavity_lighting_retried"))
+    prior_corrections = list(state.get("retry_corrections") or [])
     _reset_acceptance(state, shot)
+    if cavity_retried:
+        state["dark_cavity_lighting_retried"] = True
+    if prior_corrections:
+        state["retry_corrections"] = prior_corrections
     _save_task(task, state)
     try:
         from .automation import StageFailure
     except ImportError:
         from automation import StageFailure
     try:
-        meaning, _ = _check_downloaded_shot(film, shot, video, state, role, vlm_provider, asr_path=asr_path)
+        meaning, reviewed = _check_downloaded_shot(
+            film, shot, video, state, role, vlm_provider, asr_path=asr_path)
+        # Critical: soft-demoted / PASS reviews must land in VISUAL-LOCK before task PASS.
+        # review_shot(record=True) may have written a pre-demotion FAIL; overwrite it here.
+        if isinstance(reviewed, dict) and reviewed.get("status") == "PASS":
+            if state.get("soft_action_accepted"):
+                reviewed = {**reviewed, "soft_action_accepted": True, "status": "PASS", "verdict": "PASS"}
+            if state.get("dark_cavity_accepted"):
+                reviewed = {**reviewed, "dark_cavity_accepted": True}
+            if "shot_sha256" not in reviewed and video.is_file():
+                reviewed = {**reviewed, "shot_sha256": file_sha256(video)}
+            record_shot_review(film, shot, reviewed)
         voice = _finish_acceptance(film, shot, state, role, bootstrap)
-        return {"ok": True, "shot": shot, "meaning": meaning, "voice": voice}
+        # Unified ledger: never leave task PASS while Stage-5 visual gate still fails.
+        gate_errors = accepted_shot_errors(film, shot_row(film, shot))
+        if gate_errors:
+            state.update(
+                state="NEEDS_ACCEPTANCE",
+                acceptance="FAIL",
+                acceptance_error="; ".join(gate_errors),
+                failure_categories=["gate_error"],
+            )
+            _save_task(task, state)
+            raise AttemptFailed(
+                f"{shot}: acceptance/visual ledger split: " + "; ".join(gate_errors),
+                "gate_error",
+            )
+        return {"ok": True, "shot": shot, "meaning": meaning, "voice": voice, "reviewed": reviewed}
     except ReviewSchemaError as exc:
         _save_schema_failure(task, state, exc)
         raise
