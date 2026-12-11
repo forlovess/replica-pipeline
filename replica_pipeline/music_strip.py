@@ -348,9 +348,24 @@ def strip_film_shots(
     return summary
 
 
-def clip_afade_filter(*, duration: float, fade: float = 0.02) -> str:
-    """Deterministic 20ms micro fade-in/out filter string for Stage 6 shot audio."""
+def clip_afade_filter(
+    *,
+    duration: float,
+    fade: float = 0.02,
+    fade_in: bool = True,
+    fade_out: bool = True,
+) -> str:
+    """Deterministic 20ms micro fade-in/out filter string for Stage 6 shot audio.
+
+    When speech runs to the clip edge (no tail pad), callers should pass
+    fade_out=False so the out-ramp does not swallow the last syllable.
+    """
     fade = max(0.0, float(fade))
     duration = max(fade * 2 + 1e-3, float(duration))
-    out_st = max(0.0, duration - fade)
-    return f"afade=t=in:st=0:d={fade:.3f},afade=t=out:st={out_st:.3f}:d={fade:.3f}"
+    parts: list[str] = []
+    if fade_in and fade > 0:
+        parts.append(f"afade=t=in:st=0:d={fade:.3f}")
+    if fade_out and fade > 0:
+        out_st = max(0.0, duration - fade)
+        parts.append(f"afade=t=out:st={out_st:.3f}:d={fade:.3f}")
+    return ",".join(parts) if parts else "anull"

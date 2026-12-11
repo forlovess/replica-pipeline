@@ -13,7 +13,10 @@ sys.path.insert(0, str(ROOT))
 
 from replica_pipeline.assemble_tools import (  # noqa: E402
     CLIP_AFADE_SEC,
+    SPEECH_HEAD_PAD_SEC,
+    SPEECH_TAIL_PAD_SEC,
     align_phrases_to_asr,
+    detect_trim_window,
     ensure_cue_monotone,
     proportional_align_phrases,
     recommended_font_size,
@@ -197,6 +200,75 @@ class ClipAfadeTests(unittest.TestCase):
         self.assertIn("afade=t=in:st=0:d=0.020", filt)
         self.assertIn("afade=t=out:st=", filt)
 
+    def test_clip_afade_skips_out_when_no_tail_pad(self) -> None:
+        # Speech flush to clip end: keep fade-in only so last syllable is not ramped away.
+        filt = clip_afade_filter(duration=4.0, fade=0.02, fade_out=False)
+        self.assertEqual(filt, "afade=t=in:st=0:d=0.020")
+        self.assertNotIn("afade=t=out", filt)
+
+
+class SpeechTailPadTests(unittest.TestCase):
+    def test_spoken_trim_keeps_020s_tail_pad(self) -> None:
+        self.assertEqual(SPEECH_TAIL_PAD_SEC, 0.20)
+        self.assertEqual(SPEECH_HEAD_PAD_SEC, 0.05)
+        # Speech long enough that min_clip_sec does not dominate the tail pad.
+        chars = [
+            {"text": "里", "start": 0.40, "end": 0.55},
+            {"text": "面", "start": 0.55, "end": 0.70},
+            {"text": "怎", "start": 1.80, "end": 2.00},
+        ]
+        audio = {
+            "duration": 3.00,
+            "segments": [(0.40, 2.00)],
+            "leading_glitch": None,
+        }
+        with mock.patch("replica_pipeline.assemble_tools.scan_audio_glitches", return_value=audio):
+            win = detect_trim_window(Path("S01.mp4"), chars)
+        self.assertTrue(win["trimmed_tail"])
+        self.assertAlmostEqual(win["last_word_end"], 2.00)
+        # Force ≥0.20s after last word, clamped inside source duration.
+        self.assertGreaterEqual(win["t1"] - win["last_word_end"], 0.20 - 1e-6)
+        self.assertAlmostEqual(win["t1"], 2.20)
+        self.assertAlmostEqual(win["tail_pad_applied"], SPEECH_TAIL_PAD_SEC)
+        self.assertLessEqual(win["t1"], audio["duration"] + 1e-9)
+        self.assertAlmostEqual(win["t0"], max(0.0, 0.40 - SPEECH_HEAD_PAD_SEC))
+
+    def test_tail_pad_clamps_to_source_end_when_short(self) -> None:
+        chars = [
+            {"text": "喜", "start": 0.20, "end": 0.40},
+            {"text": "欢", "start": 0.40, "end": 0.90},
+        ]
+        # Only 0.08s left after last word — pad must clamp, never past dur.
+        audio = {
+            "duration": 0.98,
+            "segments": [(0.20, 0.90)],
+            "leading_glitch": None,
+        }
+        with mock.patch("replica_pipeline.assemble_tools.scan_audio_glitches", return_value=audio):
+            win = detect_trim_window(Path("S13.mp4"), chars)
+        self.assertLessEqual(win["t1"], audio["duration"] + 1e-9)
+        self.assertAlmostEqual(win["t1"], 0.98)
+        self.assertGreaterEqual(win["tail_pad_applied"], 0.0)
+        self.assertLessEqual(win["tail_pad_applied"], SPEECH_TAIL_PAD_SEC + 1e-6)
+
+    def test_vad_cannot_end_before_last_word(self) -> None:
+        # VAD ends early; pad must still be measured from the later word end.
+        chars = [
+            {"text": "走", "start": 0.30, "end": 0.50},
+            {"text": "线", "start": 1.80, "end": 2.00},
+        ]
+        audio = {
+            "duration": 3.00,
+            "segments": [(0.30, 1.50)],  # VAD short of last word end
+            "leading_glitch": None,
+        }
+        with mock.patch("replica_pipeline.assemble_tools.scan_audio_glitches", return_value=audio):
+            win = detect_trim_window(Path("S12.mp4"), chars)
+        self.assertGreaterEqual(win["t1"], 2.00 + SPEECH_TAIL_PAD_SEC - 1e-6)
+        self.assertAlmostEqual(win["t1"], 2.20)
+        self.assertAlmostEqual(win["last_word_end"], 2.00)
+
 
 if __name__ == "__main__":
     unittest.main()
+

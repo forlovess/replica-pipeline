@@ -60,7 +60,11 @@ CLAUSE_SPLIT_RE = re.compile(r"[，。！？；,.!?\n]+")
 STRIP_METADATA = ["-map_metadata", "-1", "-map_chapters", "-1", "-map_metadata:s", "-1"]
 # Trailing hold after the last spoken glyph; trim when leftover silence exceeds threshold.
 TAIL_SILENCE_TRIM_THRESHOLD = 0.20
-TAIL_PAD_AFTER_SPEECH = 0.15
+# Safety pad after last word/VAD end so Stage 6 tail-trim does not swallow syllables.
+# Keep in [0.18, 0.25]; clamp to source duration (never past clip end).
+SPEECH_TAIL_PAD_SEC = 0.20
+SPEECH_HEAD_PAD_SEC = 0.05
+TAIL_PAD_AFTER_SPEECH = SPEECH_TAIL_PAD_SEC  # alias — trim paths use the same pad
 MIN_CLIP_SEC = 1.2
 
 
@@ -551,18 +555,27 @@ CLIP_AFADE_SEC = 0.02
 
 
 def speech_window_for_clip(video_path: Path, chars: list[dict[str, Any]] | None = None) -> tuple[float, float]:
-    """VAD / ASR-derived active speech window; falls back to full duration."""
+    """VAD / ASR-derived active speech window; falls back to full duration.
+
+    Head/tail pads match Stage 6 trim safety so proportional captions are not
+    cut short of the retained speech breath.
+    """
     dur = max(0.2, ffprobe_duration(video_path))
+    head = SPEECH_HEAD_PAD_SEC
+    tail = SPEECH_TAIL_PAD_SEC
     if chars:
-        start = max(0.0, float(chars[0]["start"]) - 0.04)
-        end = min(dur, float(chars[-1]["end"]) + 0.10)
+        start = max(0.0, float(chars[0]["start"]) - head)
+        end = min(dur, float(chars[-1]["end"]) + tail)
         if end > start + 0.15:
             return round(start, 3), round(end, 3)
     try:
         scan = scan_audio_glitches(video_path)
         segs = scan.get("segments") or []
         if segs:
-            return round(float(segs[0][0]), 3), round(min(dur, float(segs[-1][1])), 3)
+            return (
+                round(max(0.0, float(segs[0][0]) - head), 3),
+                round(min(dur, float(segs[-1][1]) + tail), 3),
+            )
     except Exception:
         pass
     return 0.0, round(dur, 3)
@@ -646,19 +659,29 @@ def detect_trim_window(
     video_path: Path,
     chars: list[dict[str, Any]],
     *,
-    pad_in: float = 0.08,
-    pad_out: float = 0.16,
+    pad_in: float = SPEECH_HEAD_PAD_SEC,
+    pad_out: float = SPEECH_TAIL_PAD_SEC,
     head_keep: float = 0.16,
     tail_keep: float = 0.25,
     tail_silence_threshold: float = TAIL_SILENCE_TRIM_THRESHOLD,
-    tail_pad: float = TAIL_PAD_AFTER_SPEECH,
+    tail_pad: float = SPEECH_TAIL_PAD_SEC,
     min_clip_sec: float = MIN_CLIP_SEC,
 ) -> dict[str, Any]:
-    """Compute clean [t0, t1] window, skipping isolated leading glitch bursts and silence."""
+    """Compute clean [t0, t1] window, skipping isolated leading glitch bursts and silence.
+
+    Spoken clips always keep SPEECH_TAIL_PAD_SEC (default 0.20s) after the last
+    word/VAD end, clamped to the source duration so syllables are not swallowed
+    by aggressive silence trim. Head pad defaults to SPEECH_HEAD_PAD_SEC (0.05s).
+    Micro afade is applied later on the padded clip edges.
+    """
     audio_info = scan_audio_glitches(video_path)
     dur = audio_info["duration"]
     segs = audio_info["segments"]
     glitch = audio_info["leading_glitch"]
+    # Clamp pads into the production safety band without exceeding the source.
+    head_pad = max(0.0, min(0.25, float(pad_in)))
+    # Prefer the larger of explicit pad_out / tail_pad so callers can't under-pad.
+    speech_tail_pad = max(0.18, min(0.25, max(float(pad_out), float(tail_pad), SPEECH_TAIL_PAD_SEC)))
 
     skip_head_chars = 0
     if glitch and len(segs) >= 2:
@@ -667,31 +690,37 @@ def detect_trim_window(
         skip_head_chars = sum(1 for c in chars if c["start"] < glitch["end"] + 0.05)
         used = chars[skip_head_chars:] or chars
         speech_start = max(main_start, used[0]["start"])
-        t0 = max(0.0, speech_start - pad_in)
+        t0 = max(0.0, speech_start - head_pad)
     else:
         used = chars
         speech_start = used[0]["start"] if used else (segs[0][0] if segs else 0.0)
-        t0 = max(0.0, speech_start - pad_in)
+        t0 = max(0.0, speech_start - head_pad)
         if t0 < head_keep and not (segs and segs[0][0] >= 0.16):
             t0 = 0.0
 
     last_word_end = used[-1]["end"] if used else (segs[-1][1] if segs else dur)
+    # Never let VAD end *before* the last word timestamp — that swallows syllables.
     speech_end = last_word_end
     if segs:
-        speech_end = min(speech_end, segs[-1][1] + 0.05)
+        speech_end = max(speech_end, segs[-1][1])
     trailing_silence = max(0.0, dur - last_word_end)
+    # Always retain speech_tail_pad after the last spoken end (clamp to dur).
+    safe_t1 = min(dur, speech_end + speech_tail_pad)
     if trailing_silence > tail_silence_threshold:
-        # Cut limp hold after the last glyph; keep a short breath, honor min clip length.
-        t1 = min(dur, last_word_end + tail_pad)
+        # Cut limp hold after the last glyph; keep the safety breath, honor min clip.
+        t1 = safe_t1
         t1 = max(t1, min(dur, t0 + min_clip_sec))
         trimmed_tail = True
     else:
-        t1 = min(dur, speech_end + pad_out)
+        t1 = safe_t1
         if dur - t1 < tail_keep:
             t1 = dur
         trimmed_tail = False
     if t1 <= t0:
         t1 = min(dur, t0 + 0.8)
+    # Hard guarantee: after speech end, keep up to speech_tail_pad (or to dur).
+    if speech_end < dur:
+        t1 = max(t1, min(dur, speech_end + speech_tail_pad))
 
     return {
         "t0": round(t0, 3),
@@ -702,6 +731,8 @@ def detect_trim_window(
         "last_word_end": round(last_word_end, 3),
         "trailing_silence": round(trailing_silence, 3),
         "trimmed_tail": trimmed_tail,
+        "speech_tail_pad_sec": round(speech_tail_pad, 3),
+        "tail_pad_applied": round(max(0.0, min(dur, t1) - speech_end), 3),
     }
 
 
@@ -810,12 +841,14 @@ def align_phrases_to_asr(
             return _proportional()
         raise
 
-    for text, first_c, last_c, next_start in aligned:
+    for index, (text, first_c, last_c, next_start) in enumerate(aligned):
         if next_start is None or next_start <= last_c["start"]:
             next_start = min(trim_t0 + clip_dur, max(last_c["end"], last_c["start"] + 0.05))
         voice_end = _find_voice_end(dbs, last_c["start"], next_start)
-        s_local = max(0.0, first_c["start"] - trim_t0 - 0.04)
-        e_local = min(clip_dur, max(s_local + 0.25, voice_end - trim_t0 + 0.10))
+        s_local = max(0.0, first_c["start"] - trim_t0 - SPEECH_HEAD_PAD_SEC)
+        # Last cue keeps the same speech-tail pad as audio trim so burn-in is not cut early.
+        tail_extra = SPEECH_TAIL_PAD_SEC if index == len(aligned) - 1 else 0.10
+        e_local = min(clip_dur, max(s_local + 0.25, voice_end - trim_t0 + tail_extra))
         # Timings come from ASR; on-screen glyphs always come from planned script.
         # Projected path already ran script_caption_text inside _projected_alignment.
         if not projected:
@@ -826,6 +859,9 @@ def align_phrases_to_asr(
         nxt = spans[i + 1][1]
         if spans[i][2] > nxt - 0.03:
             spans[i][2] = max(spans[i][1] + 0.20, nxt - 0.03)
+    if spans:
+        # Clamp last cue into the retained tail pad (never past clip_dur).
+        spans[-1][2] = min(clip_dur, max(spans[-1][2], spans[-1][1] + 0.20))
 
     return ensure_cue_monotone([
         {
@@ -889,12 +925,24 @@ def _has_audio_stream(video_path: Path) -> bool:
         ).strip())
 
 
-def _encode_trimmed_clip(src: Path, dest: Path, t0: float, t1: float, *, width: int, height: int, mute: bool = False, variation: dict | None = None) -> None:
+def _encode_trimmed_clip(
+    src: Path,
+    dest: Path,
+    t0: float,
+    t1: float,
+    *,
+    width: int,
+    height: int,
+    mute: bool = False,
+    variation: dict | None = None,
+    tail_pad_sec: float | None = None,
+) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     fade = CLIP_AFADE_SEC
     local_dur = max(fade * 2 + 1e-3, t1 - t0)
-    # afade timestamps are relative to the trimmed output timeline after -ss/-to.
-    fade_out_st = max(0.0, local_dur - fade)
+    # Only fade out when the retained speech-tail pad covers the ramp; otherwise
+    # the out-afade would sit on the last syllable (e.g. word end == source end).
+    fade_out = True if tail_pad_sec is None else float(tail_pad_sec) >= fade - 1e-9
     has_audio = not mute and _has_audio_stream(src)
     vf = (
         f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
@@ -923,7 +971,7 @@ def _encode_trimmed_clip(src: Path, dest: Path, t0: float, t1: float, *, width: 
             "-vf",
             vf,
             "-af",
-            clip_afade_filter(duration=local_dur, fade=fade),
+            clip_afade_filter(duration=local_dur, fade=fade, fade_out=fade_out),
         ]
     else:
         dur = max(0.2, t1 - t0)
@@ -1082,7 +1130,9 @@ def assemble_film(
     if not ids or not all(isinstance(sid, str) and SHOT_RE.fullmatch(sid) for sid in ids) or len(ids) != len(set(ids)):
         raise ValueError("REBEAT-PLAN.json requires nonempty unique valid shot IDs")
     visual_lock = film / "qa/H3-VISUAL-LOCK.json"
-    if visual_lock.is_file():
+    # Stage 6-only reassemble (skip_gate) may rewrite shot audio in-place (music strip);
+    # do not hard-fail on visual-lock input hashes in that mode.
+    if visual_lock.is_file() and not skip_gate:
         errors = validate_visual_lock_data(read_strict_json(visual_lock), film, shots)
         if errors:
             raise ValueError("; ".join(errors))
@@ -1169,6 +1219,19 @@ def assemble_film(
             else:
                 sdur = round(ffprobe_duration(src), 3)
                 win = {"t0": 0.0, "t1": sdur, "skip_head_chars": 0, "leading_glitch": None, "duration": sdur}
+            if phrases and win.get("last_word_end") is not None:
+                pad_applied = win.get("tail_pad_applied")
+                if pad_applied is None and win.get("t1") is not None:
+                    pad_applied = max(0.0, float(win["t1"]) - float(win["last_word_end"]))
+                print(
+                    f"[replica-pipeline] speech_tail_pad: {sid} "
+                    f"last_word_end={float(win['last_word_end']):.3f}s "
+                    f"t1={float(win['t1']):.3f}s "
+                    f"pad={float(pad_applied or 0):.3f}s "
+                    f"src_dur={float(win.get('duration') or 0):.3f}s"
+                    + (" trimmed_tail" if win.get("trimmed_tail") else ""),
+                    flush=True,
+                )
             trim_jobs.append((s, src, clips_dir / f"{sid}.mp4", chars, win, phrases))
 
         manifest = "encode-cache.json"
@@ -1180,17 +1243,24 @@ def assemble_film(
         with ThreadPoolExecutor(max_workers=3) as pool:
             jobs = []
             for _, src, dest, _, win, _ in trim_jobs:
+                tail_pad = win.get("tail_pad_applied")
+                if tail_pad is None and win.get("last_word_end") is not None and win.get("t1") is not None:
+                    tail_pad = max(0.0, float(win["t1"]) - float(win["last_word_end"]))
                 settings = {"source_sha256": inputs[str(src.relative_to(film))],
                             "t0": win["t0"], "t1": win["t1"], "width": width, "height": height,
-                            "mute": spanning, "variation": variation}
+                            "mute": spanning, "variation": variation,
+                            "tail_pad_sec": None if tail_pad is None else round(float(tail_pad), 3)}
                 old = previous / "clips" / dest.name
                 saved = cached.get(dest.name, {})
                 if (saved.get("settings") == settings and old.is_file()
                         and saved.get("clip_sha256") == file_sha256(old)):
                     shutil.copyfile(old, dest)
                 else:
-                    jobs.append(pool.submit(_encode_trimmed_clip, src, dest, win["t0"], win["t1"],
-                                            width=width, height=height, mute=spanning, variation=variation))
+                    jobs.append(pool.submit(
+                        _encode_trimmed_clip, src, dest, win["t0"], win["t1"],
+                        width=width, height=height, mute=spanning, variation=variation,
+                        tail_pad_sec=None if tail_pad is None else float(tail_pad),
+                    ))
                 encoded[dest.name] = {"settings": settings}
             for job in jobs:
                 job.result()
@@ -1327,6 +1397,20 @@ def assemble_film(
                 "log_lines": music_summary.get("log_lines") or [],
             },
             "clip_afade_sec": CLIP_AFADE_SEC,
+            "speech_tail_pad_sec": SPEECH_TAIL_PAD_SEC,
+            "speech_head_pad_sec": SPEECH_HEAD_PAD_SEC,
+            "speech_tail_pads": [
+                {
+                    "shot": s["id"],
+                    "last_word_end": win.get("last_word_end"),
+                    "t0": win.get("t0"),
+                    "t1": win.get("t1"),
+                    "tail_pad_applied": win.get("tail_pad_applied"),
+                    "trimmed_tail": win.get("trimmed_tail"),
+                }
+                for s, _, _, _, win, phrases in trim_jobs
+                if phrases and win.get("last_word_end") is not None
+            ],
             "width": width,
             "height": height,
             "caption_font_px": recommended_font_size(width),

@@ -331,7 +331,8 @@ class AssembleQcExportTests(unittest.TestCase):
         self.assertTrue(win["trimmed_tail"])
         self.assertAlmostEqual(win["last_word_end"], 2.00)
         self.assertAlmostEqual(win["trailing_silence"], 0.50)
-        self.assertAlmostEqual(win["t1"], 2.15)  # last_word_end + 0.15
+        self.assertAlmostEqual(win["t1"], 2.20)  # last_word_end + 0.20 speech-tail pad
+        self.assertGreaterEqual(win["tail_pad_applied"], assemble_tools.SPEECH_TAIL_PAD_SEC - 1e-6)
         self.assertGreaterEqual(win["t1"] - win["t0"], assemble_tools.MIN_CLIP_SEC - 1e-6)
 
     def test_detect_trim_window_honors_min_clip_floor(self):
@@ -347,7 +348,7 @@ class AssembleQcExportTests(unittest.TestCase):
         with mock.patch.object(assemble_tools, "scan_audio_glitches", return_value=audio):
             win = assemble_tools.detect_trim_window(Path("dummy.mp4"), chars)
         self.assertTrue(win["trimmed_tail"])
-        # last_word_end+0.15 would be 1.00, but floor keeps clip >= 1.2s from t0.
+        # last_word_end+0.20 would be 1.05, but floor keeps clip >= 1.2s from t0.
         self.assertAlmostEqual(win["t1"], round(win["t0"] + assemble_tools.MIN_CLIP_SEC, 3))
 
     def test_detect_trim_window_keeps_short_tail_hold(self):
