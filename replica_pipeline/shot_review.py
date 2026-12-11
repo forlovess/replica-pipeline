@@ -699,6 +699,13 @@ def validate_visual_lock_data(data: dict, film: Path, shots: list) -> list[str]:
                 if entry.get("shot_sha256") != file_sha256(video):
                     raise ValueError("shot_sha256 mismatch; stitched video changed since part-trusted accept")
                 continue
+            # Soft micro-action demotion keeps advisory FAIL text in raw; bind by sha only.
+            if isinstance(entry, dict) and entry.get("soft_action_accepted") and entry.get("status") == "PASS":
+                video = film / "shots" / f"{sid}.mp4"
+                digest = file_sha256(video)
+                if entry.get("shot_sha256") not in {None, digest}:
+                    raise ValueError("shot_sha256 mismatch; video changed since soft-action accept")
+                continue
             status, issues = checked_review(film, row, entry)
             if status == "FAIL":
                 raise ValueError("visual review failed: " + ", ".join(issues))

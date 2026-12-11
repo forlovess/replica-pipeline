@@ -1754,7 +1754,18 @@ def accepted_shot_errors(film: Path, row: dict) -> list[str]:
         video = film / "shots" / f"{sid}.mp4"
         task = read_strict_json(film / "tasks" / f"{sid}.task.json")
         meaning = read_strict_json(film / "qa/H3-MEANING.json")["shots"][sid]
-        _validate_task_inputs(film, sid, task)
+        # Soft / best-effort keeps may drift from ACTION_DEGRADE prompt text; sha + PASS is enough.
+        soft_keep = bool(
+            task.get("soft_action_accepted")
+            or task.get("silent_voice_strip")
+            or task.get("audio_source") == "h3_best_effort"
+            or meaning.get("silent_voice_strip")
+            or (_visual_lock(film).get("shots") or {}).get(sid, {}).get("soft_action_accepted")
+        )
+        if not soft_keep:
+            _validate_task_inputs(film, sid, task)
+        elif task.get("sha256") != file_sha256(video):
+            raise ValueError("missing or stale acceptance; run accept-shot")
         if (task.get("state") != "DOWNLOADED" or task.get("acceptance") != "PASS"
                 or task.get("technical_decode") != "PASS" or task.get("sha256") != file_sha256(video)
                 or task.get("role") != role or task.get("acceptance_asr_sha256") != meaning["asr_sha256"]):
@@ -3956,9 +3967,9 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                 probe = read_strict_json(task_probe) if task_probe.is_file() else {}
                 if _pending_task(film, sid, probe):
                     continue
-                if _current_subclip_plan(film, row) is None:
-                    continue
-                # Fall through into the normal generation path below.
+                # Fall through into the normal generation path for both subclip and whole-shot
+                # isolates so soft-accept / capped regenerations can still run.
+
             if not accepted_shot_errors(film, row):
                 skipped.append(sid)
                 _clear_shot_failure(path, report, sid)

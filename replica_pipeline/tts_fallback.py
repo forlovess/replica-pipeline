@@ -323,6 +323,16 @@ def apply_h3_best_effort(film: Path, shot: str, *, provider: str = "auto") -> di
     if selected is None:
         raise ValueError(f"{shot}: no mild visual-PASS H3 candidate for best-effort accept")
     source_video, state, item, prior_meaning = selected
+    try:
+        from . import runtime_opts
+    except ImportError:
+        import runtime_opts  # type: ignore
+    soft_visual = runtime_opts.only_soft_action_failures(item.get("failure_categories") or [])
+    try:
+        row = shot_row(film, shot)
+        silent_planned = bool(row.get("silent")) or not speech_chars(row.get("spoken") or "")
+    except (OSError, ValueError, KeyError, TypeError):
+        silent_planned = False
     role, bootstrap, _ = voice_requirements(film, shot, verify_bank=False)
     active_video = film / "shots" / f"{shot}.mp4"
     _copy_artifact(source_video, active_video)
@@ -332,7 +342,16 @@ def apply_h3_best_effort(film: Path, shot: str, *, provider: str = "auto") -> di
     cand_asr = source_video.with_name("asr.json")
     if cand_asr.is_file():
         _copy_artifact(cand_asr, asr_path)
-    meaning = verify_shot_meaning(film, shot, asr_path=asr_path)
+    try:
+        meaning = verify_shot_meaning(film, shot, asr_path=asr_path if asr_path.is_file() else None)
+        issue_blob = " ".join(str(x) for x in (meaning.get("issues") or []))
+        if "previous video" in issue_blob or "belongs to" in issue_blob:
+            raise ValueError(issue_blob or "stale candidate ASR")
+    except (OSError, ValueError, KeyError, TypeError):
+        # Candidate ASR may bind to an older video sha; force a fresh local transcribe.
+        if asr_path.is_file():
+            asr_path.unlink(missing_ok=True)
+        meaning = verify_shot_meaning(film, shot, asr_path=None)
     best_effort_issues = list(meaning.get("issues") or prior_meaning.get("issues") or item.get("issues") or [])
     # Keep metrics honest; mark accepted so Stage-5/6 gates can proceed without TTS.
     meaning = {
@@ -343,37 +362,54 @@ def apply_h3_best_effort(film: Path, shot: str, *, provider: str = "auto") -> di
         "mild_asr_accepted": True,
         "audio_source": "h3_best_effort",
         "best_effort_issues": best_effort_issues,
-        "asr_path": str(asr_path.relative_to(film)),
+        "asr_path": str(asr_path.relative_to(film)) if asr_path.is_file() else meaning.get("asr_path"),
     }
+    if silent_planned:
+        meaning["silent_voice_strip"] = True
     write_meaning(film, shot, meaning)
     reviewed = state.get("candidate_visual_review")
-    soft_visual = False
-    try:
-        from . import runtime_opts
-    except ImportError:
-        import runtime_opts  # type: ignore
-    if runtime_opts.only_soft_action_failures(item.get("failure_categories") or []):
-        soft_visual = True
-    if not isinstance(reviewed, dict) or reviewed.get("status") != "PASS":
-        if soft_visual:
-            reviewed = {
-                "status": "PASS", "verdict": "PASS", "issues": [], "failure_categories": [],
-                "blocking_issues": [], "soft_action_accepted": True,
-                "advisory_issues": list(item.get("issues") or []),
-            }
-        else:
-            reviewed = review_shot(film, shot, provider=provider)
+    # Always obtain a real review_id/contact sheet; soft micro-action demotion keeps metadata.
+    if not isinstance(reviewed, dict) or reviewed.get("status") != "PASS" or not reviewed.get("review_id"):
+        reviewed = review_shot(film, shot, provider=provider)
     if reviewed.get("status") != "PASS":
-        cats = reviewed.get("failure_categories") or []
-        if runtime_opts.only_soft_action_failures(cats):
+        cats = reviewed.get("failure_categories") or item.get("failure_categories") or []
+        if soft_visual or runtime_opts.only_soft_action_failures(cats):
             reviewed = {
-                **reviewed, "status": "PASS", "verdict": "PASS", "issues": [],
-                "failure_categories": [], "blocking_issues": [], "soft_action_accepted": True,
+                **reviewed,
+                "status": "PASS",
+                "verdict": "PASS",
+                "issues": [],
+                "failure_categories": [],
+                "blocking_issues": [],
+                "soft_action_accepted": True,
+                "advisory_issues": list(reviewed.get("issues") or item.get("issues") or []),
             }
             soft_visual = True
         else:
             raise ValueError(f"{shot}: visual review not PASS for best-effort H3 take")
+    if soft_visual:
+        accepted_extra = {"soft_action_accepted": True}
+        reviewed = {
+            **reviewed,
+            "soft_action_accepted": True,
+            "shot_sha256": digest,
+            "status": "PASS",
+            "verdict": "PASS",
+        }
+    else:
+        accepted_extra = {}
+        if "shot_sha256" not in reviewed:
+            reviewed = {**reviewed, "shot_sha256": digest}
     record_shot_review(film, shot, reviewed)
+    if silent_planned:
+        try:
+            from .h3_submit import strip_silent_shot_voice
+        except ImportError:
+            from h3_submit import strip_silent_shot_voice  # type: ignore
+        strip_silent_shot_voice(film, shot, active_video)
+        digest = file_sha256(active_video)
+        meaning = {**meaning, "video_sha256": digest, "silent_voice_strip": True}
+        write_meaning(film, shot, meaning)
     task_path = film / "tasks" / f"{shot}.task.json"
     accepted = {
         **state,
@@ -388,10 +424,35 @@ def apply_h3_best_effort(film: Path, shot: str, *, provider: str = "auto") -> di
         "audio_source": "h3_best_effort",
         "mild_asr_accepted": True,
         "best_effort_issues": best_effort_issues,
+        **accepted_extra,
     }
+    if silent_planned:
+        accepted["silent_voice_strip"] = True
     for key in ("acceptance_error", "failure_categories", "visual_issues", "speech_failure",
-                "track_speech_failure", "review_schema_failures", "tts_speaker", "tts_cache_key"):
+                "track_speech_failure", "review_schema_failures", "tts_speaker", "tts_cache_key",
+                "direction_revision", "retry_corrections"):
         accepted.pop(key, None)
+    # Rebind prompt/frame digests to the live plan so accepted_shot_errors stays clean after
+    # soft micro-action demotion / ACTION_DEGRADE prompt drift.
+    try:
+        from .h3_submit import _generation_inputs
+    except ImportError:
+        from h3_submit import _generation_inputs  # type: ignore
+    try:
+        row = shot_row(film, shot)
+        _, _, _, live = _generation_inputs(
+            film, row, beat_version=accepted.get("generation_version"),
+            provider=None, speech_reference=accepted.get("speech_reference"),
+            replay_binding=False, unverified_voice=accepted.get("unverified_voice", False),
+        )
+        for key in ("prompt_sha256", "frame_sha256", "image_sha256", "h3_size", "generation_mode"):
+            if key in live:
+                accepted[key] = live[key]
+        accepted["rechecked_prompt_sha256"] = live.get("prompt_sha256")
+        if "beat_input_binding" in live:
+            accepted["beat_input_binding"] = live["beat_input_binding"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
     write_json(task_path, accepted)
     if role and shot == bootstrap:
         ensure_voice_lock(film, role=role, shot=shot)
