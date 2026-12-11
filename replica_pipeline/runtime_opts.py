@@ -7,7 +7,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-DEFAULT_STILLS_CONCURRENCY = 3
+# After S01 PERSON-LOCK, fan out remaining stills; 4 covers a typical 5-shot film in one wave.
+DEFAULT_STILLS_CONCURRENCY = 4
+# Keep 2 as a local-H3 prequeue buffer: while shot A is downloaded/WhisperX/VLM'd, shot B stays on GPU.
 DEFAULT_H3_CONCURRENCY = 2
 
 # Visual categories that may be demoted after the first failed take / at exhaustion.

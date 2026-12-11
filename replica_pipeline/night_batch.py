@@ -1,15 +1,19 @@
-"""Serial multi-film overnight autorun queue with batch reports."""
+"""Multi-film overnight autorun queue with optional Stage 1–4 / 5 / 6 overlap."""
 from __future__ import annotations
 
 import json
+import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Iterable
 
 try:
     from . import automation
+    from . import h3_submit
 except ImportError:
     import automation
+    import h3_submit
 
 
 SOURCE_CANDIDATES = ("source-excerpt.mp4", "source.mp4", "qa/source.mp4")
@@ -123,6 +127,76 @@ def _best_effort_shots(film: Path) -> list[str]:
     return sorted(found)
 
 
+def _blank_row(film: Path) -> dict[str, Any]:
+    return {
+        "film": str(film),
+        "status": "FAIL",
+        "elapsed_sec": 0.0,
+        "failure_stage": None,
+        "reason": None,
+        "export": None,
+        "verdict": None,
+        "h3_best_effort_shots": [],
+        "stage": None,
+    }
+
+
+def _fill_row_from_result(row: dict[str, Any], film: Path, result: dict[str, Any] | None,
+                          *, fallback_stage: str | None = None) -> None:
+    result = result or {}
+    row["verdict"] = result.get("verdict")
+    row["status"] = "PASS" if result.get("verdict") == "PASS" else "FAIL"
+    row["failure_stage"] = result.get("failure_stage") or result.get("stage") or fallback_stage
+    row["stage"] = row["failure_stage"]
+    row["reason"] = result.get("stop_reason") or result.get("reason")
+    row["export"] = (result.get("export")
+                     or (result.get("assemble") or {}).get("export")
+                     or (result.get("stages") or {}).get("6_assemble", {}).get("export"))
+    export_receipt = film / "qa" / "assemble-export.json"
+    if not row["export"] and export_receipt.is_file():
+        try:
+            row["export"] = read_export_path(export_receipt)
+        except Exception:
+            pass
+    row["h3_best_effort_shots"] = _best_effort_shots(film)
+    if row["h3_best_effort_shots"]:
+        note = "audio_source=h3_best_effort:" + ",".join(row["h3_best_effort_shots"])
+        row["reason"] = f"{row['reason']}; {note}" if row.get("reason") else note
+
+
+def _autorun_kwargs(
+    *,
+    product_kit: Path | None,
+    provider: str,
+    seed: int,
+    closeness: str | None,
+    allow_action_swap: bool,
+    presenter_template: Path | None,
+    master_voice_bank: Path | None,
+    export_dir: Path | None,
+    enable_tts_fallback: bool,
+    require_tts: bool,
+    on_stage_cmd: str | None,
+    stills_concurrency: int | None,
+    h3_concurrency: int | None,
+) -> dict[str, Any]:
+    return {
+        "product_kit": product_kit,
+        "provider": provider,
+        "seed": seed,
+        "closeness": closeness,
+        "allow_action_swap": allow_action_swap,
+        "presenter_template": presenter_template,
+        "master_voice_bank": master_voice_bank,
+        "export_dir": export_dir,
+        "enable_tts_fallback": enable_tts_fallback,
+        "require_tts": require_tts,
+        "on_stage_cmd": on_stage_cmd,
+        "stills_concurrency": stills_concurrency,
+        "h3_concurrency": h3_concurrency,
+    }
+
+
 def batch_autorun(
     films: Iterable[Path],
     *,
@@ -142,11 +216,56 @@ def batch_autorun(
     on_stage_cmd: str | None = None,
     stills_concurrency: int | None = None,
     h3_concurrency: int | None = None,
+    overlap_stages: bool = True,
+    h3_endpoints: str | list[str] | None = None,
 ) -> dict[str, Any]:
-    """Run autorun serially across films; never abort the queue on a single FAIL."""
+    """Run autorun across films; optionally overlap Stage 1–4 prefetch / Stage 5 / Stage 6."""
+    if h3_endpoints is not None:
+        h3_submit.configure_h3_endpoints(h3_endpoints)
     queue = discover_films(films)
     if not queue:
         raise ValueError("night_batch: no runnable film directories found")
+    common = _autorun_kwargs(
+        product_kit=product_kit,
+        provider=provider,
+        seed=seed,
+        closeness=closeness,
+        allow_action_swap=allow_action_swap,
+        presenter_template=presenter_template,
+        master_voice_bank=master_voice_bank,
+        export_dir=export_dir,
+        enable_tts_fallback=enable_tts_fallback,
+        require_tts=require_tts,
+        on_stage_cmd=on_stage_cmd,
+        stills_concurrency=stills_concurrency,
+        h3_concurrency=h3_concurrency,
+    )
+    # Overlap needs Stage 5 + optional Stage 6; otherwise keep the classic serial path.
+    if not overlap_stages or through_stage < 5:
+        return _batch_serial(
+            queue,
+            assemble=assemble,
+            through_stage=through_stage,
+            report_dir=report_dir,
+            **common,
+        )
+    return _batch_overlap(
+        queue,
+        assemble=assemble,
+        report_dir=report_dir,
+        **common,
+    )
+
+
+def _batch_serial(
+    queue: list[Path],
+    *,
+    assemble: bool,
+    through_stage: int,
+    report_dir: Path | None,
+    **common: Any,
+) -> dict[str, Any]:
+    """Original whole-film serial queue (also used by --no-overlap-stages)."""
     started = time.time()
     rows: list[dict[str, Any]] = []
     report_root = Path(report_dir) if report_dir is not None else Path(queue[0]).resolve().parent
@@ -155,65 +274,30 @@ def batch_autorun(
     except ImportError:
         import progress as _progress  # type: ignore
     batch_progress = _progress.BatchProgressReporter(
-        report_root, queue, on_stage_cmd=on_stage_cmd,
+        report_root, queue, on_stage_cmd=common.get("on_stage_cmd"),
     )
+    report_lock = threading.Lock()
     for index, film in enumerate(queue):
         film = Path(film).resolve()
         t0 = time.time()
-        row: dict[str, Any] = {
-            "film": str(film),
-            "status": "FAIL",
-            "elapsed_sec": 0.0,
-            "failure_stage": None,
-            "reason": None,
-            "export": None,
-            "verdict": None,
-            "h3_best_effort_shots": [],
-        }
-        film_progress = batch_progress.film_start(index, film)
+        row = _blank_row(film)
+        film_progress = batch_progress.film_start(index, film, role="RUNNING")
         try:
             source = _default_source(film)
             result = automation.autorun(
                 film,
                 source=source,
-                product_kit=product_kit,
-                provider=provider,
-                seed=seed,
                 assemble=assemble,
                 through_stage=through_stage,
-                closeness=closeness,
-                allow_action_swap=allow_action_swap,
-                presenter_template=presenter_template,
-                master_voice_bank=master_voice_bank,
-                export_dir=export_dir,
-                enable_tts_fallback=enable_tts_fallback,
-                require_tts=require_tts,
-                on_stage_cmd=on_stage_cmd,
                 progress_reporter=film_progress,
-                stills_concurrency=stills_concurrency,
-                h3_concurrency=h3_concurrency,
+                **common,
             )
-            row["verdict"] = result.get("verdict")
-            row["status"] = "PASS" if result.get("verdict") == "PASS" else "FAIL"
-            row["failure_stage"] = result.get("failure_stage") or result.get("stage")
-            row["reason"] = result.get("stop_reason") or result.get("reason")
-            row["export"] = (result.get("export")
-                             or (result.get("assemble") or {}).get("export")
-                             or (result.get("stages") or {}).get("6_assemble", {}).get("export"))
-            export_receipt = film / "qa" / "assemble-export.json"
-            if not row["export"] and export_receipt.is_file():
-                try:
-                    row["export"] = read_export_path(export_receipt)
-                except Exception:
-                    pass
-            row["h3_best_effort_shots"] = _best_effort_shots(film)
-            if row["h3_best_effort_shots"]:
-                note = "audio_source=h3_best_effort:" + ",".join(row["h3_best_effort_shots"])
-                row["reason"] = f"{row['reason']}; {note}" if row.get("reason") else note
+            _fill_row_from_result(row, film, result)
         except Exception as exc:
             row["status"] = "FAIL"
             row["reason"] = str(exc)
             row["failure_stage"] = row["failure_stage"] or "autorun"
+            row["stage"] = row["failure_stage"]
         row["elapsed_sec"] = round(time.time() - t0, 3)
         try:
             batch_progress.film_done(
@@ -226,7 +310,207 @@ def batch_autorun(
         except Exception:
             pass
         rows.append(row)
+        with report_lock:
+            _write_reports(report_root, rows + [
+                {**_blank_row(Path(f).resolve()), "status": "pending"}
+                for f in queue[len(rows):]
+            ], started=started)
     return _write_reports(report_root, rows, started=started)
+
+
+def _batch_overlap(
+    queue: list[Path],
+    *,
+    assemble: bool,
+    report_dir: Path | None,
+    **common: Any,
+) -> dict[str, Any]:
+    """Producer-consumer overlap: prefetch 1–4 | exclusive H3 Stage 5 | async Stage 6."""
+    started = time.time()
+    report_root = Path(report_dir) if report_dir is not None else Path(queue[0]).resolve().parent
+    try:
+        from . import progress as _progress
+    except ImportError:
+        import progress as _progress  # type: ignore
+    batch_progress = _progress.BatchProgressReporter(
+        report_root, queue, on_stage_cmd=common.get("on_stage_cmd"),
+    )
+    rows: list[dict[str, Any]] = [_blank_row(Path(film).resolve()) for film in queue]
+    for row in rows:
+        row["status"] = "pending"
+    rows_lock = threading.Lock()
+    h3_slot = threading.Semaphore(1)
+
+    def publish_reports() -> None:
+        with rows_lock:
+            snapshot = [dict(row) for row in rows]
+        _write_reports(report_root, snapshot, started=started)
+
+    def run_prefetch(index: int, film: Path) -> dict[str, Any]:
+        film = Path(film).resolve()
+        reporter = batch_progress.film_start(index, film, role="PREFETCH")
+        batch_progress.set_film_role(index, "PREFETCH", stage="1_read_source",
+                                     detail="Stage 1–4 prefetching")
+        t0 = time.time()
+        try:
+            result = automation.autorun(
+                film,
+                source=_default_source(film),
+                assemble=False,
+                through_stage=4,
+                resume_after=0,
+                progress_reporter=reporter,
+                **common,
+            )
+        except Exception as exc:
+            result = {
+                "verdict": "FAIL",
+                "failure_stage": "prefetch",
+                "stop_reason": str(exc),
+                "reason": str(exc),
+            }
+        elapsed = round(time.time() - t0, 3)
+        if result.get("verdict") != "PASS":
+            with rows_lock:
+                rows[index].update({
+                    "status": "FAIL",
+                    "verdict": "FAIL",
+                    "failure_stage": result.get("failure_stage") or result.get("stage") or "4_stills",
+                    "stage": result.get("failure_stage") or result.get("stage") or "4_stills",
+                    "reason": result.get("stop_reason") or result.get("reason"),
+                    "elapsed_sec": elapsed,
+                })
+            try:
+                batch_progress.film_done(
+                    index, film, status="FAIL", elapsed_s=elapsed,
+                    detail=rows[index].get("failure_stage") or rows[index].get("reason") or "",
+                )
+            except Exception:
+                pass
+            publish_reports()
+        else:
+            batch_progress.set_film_role(index, "READY", stage="5_h3",
+                                        detail="prefetch done · waiting H3 slot")
+        return result
+
+    def run_h3(index: int, film: Path) -> dict[str, Any]:
+        film = Path(film).resolve()
+        reporter = batch_progress.attach_reporter(index, film, role="H3")
+        batch_progress.set_film_role(index, "H3", stage="5_h3", detail="Stage 5 H3")
+        try:
+            return automation.autorun(
+                film,
+                source=_default_source(film),
+                assemble=False,
+                through_stage=5,
+                resume_after=4,
+                progress_reporter=reporter,
+                **common,
+            )
+        except Exception as exc:
+            return {
+                "verdict": "FAIL",
+                "failure_stage": "5_h3",
+                "stop_reason": str(exc),
+                "reason": str(exc),
+            }
+
+    def run_export(index: int, film: Path, t0: float) -> None:
+        film = Path(film).resolve()
+        reporter = batch_progress.attach_reporter(index, film, role="EXPORT")
+        batch_progress.set_film_role(index, "EXPORT", stage="6_assemble",
+                                     detail="Stage 6 exporting")
+        try:
+            result = automation.autorun(
+                film,
+                source=_default_source(film),
+                assemble=True,
+                through_stage=5,
+                resume_after=4,
+                progress_reporter=reporter,
+                **common,
+            )
+        except Exception as exc:
+            result = {
+                "verdict": "FAIL",
+                "failure_stage": "6_assemble",
+                "stop_reason": str(exc),
+                "reason": str(exc),
+            }
+        elapsed = round(time.time() - t0, 3)
+        with rows_lock:
+            _fill_row_from_result(rows[index], film, result, fallback_stage="6_assemble")
+            rows[index]["elapsed_sec"] = elapsed
+            status = rows[index]["status"]
+            detail = rows[index].get("failure_stage") or rows[index].get("reason") or ""
+        try:
+            batch_progress.film_done(index, film, status=status, elapsed_s=elapsed, detail=detail)
+        except Exception:
+            pass
+        publish_reports()
+
+    prefetch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nb-prefetch")
+    export_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nb-export")
+    export_futures: list[Future] = []
+    try:
+        next_prefetch: Future | None = prefetch_pool.submit(run_prefetch, 0, queue[0])
+        for index, film in enumerate(queue):
+            film = Path(film).resolve()
+            t0 = time.time()
+            assert next_prefetch is not None
+            prefetch_result = next_prefetch.result()
+            # Kick next film's Stage 1–4 while this film takes the H3 slot.
+            if index + 1 < len(queue):
+                next_prefetch = prefetch_pool.submit(run_prefetch, index + 1, queue[index + 1])
+            else:
+                next_prefetch = None
+
+            if prefetch_result.get("verdict") != "PASS":
+                # Prefetch FAIL already recorded; do not touch the live H3 film.
+                continue
+
+            with h3_slot:
+                h3_result = run_h3(index, film)
+
+            if h3_result.get("verdict") != "PASS":
+                elapsed = round(time.time() - t0, 3)
+                with rows_lock:
+                    _fill_row_from_result(rows[index], film, h3_result, fallback_stage="5_h3")
+                    rows[index]["elapsed_sec"] = elapsed
+                    status = rows[index]["status"]
+                    detail = rows[index].get("failure_stage") or rows[index].get("reason") or ""
+                try:
+                    batch_progress.film_done(index, film, status=status, elapsed_s=elapsed, detail=detail)
+                except Exception:
+                    pass
+                publish_reports()
+                continue
+
+            if assemble:
+                # Release H3 immediately; Stage 6 runs async on CPU/FFmpeg/Demucs.
+                export_futures.append(export_pool.submit(run_export, index, film, t0))
+            else:
+                elapsed = round(time.time() - t0, 3)
+                with rows_lock:
+                    _fill_row_from_result(rows[index], film, h3_result, fallback_stage="5_h3")
+                    rows[index]["elapsed_sec"] = elapsed
+                    status = rows[index]["status"]
+                    detail = rows[index].get("failure_stage") or rows[index].get("reason") or ""
+                try:
+                    batch_progress.film_done(index, film, status=status, elapsed_s=elapsed, detail=detail)
+                except Exception:
+                    pass
+                publish_reports()
+
+        for fut in export_futures:
+            fut.result()
+    finally:
+        prefetch_pool.shutdown(wait=True, cancel_futures=False)
+        export_pool.shutdown(wait=True, cancel_futures=False)
+
+    with rows_lock:
+        final_rows = [dict(row) for row in rows]
+    return _write_reports(report_root, final_rows, started=started)
 
 
 def read_export_path(receipt: Path) -> str | None:

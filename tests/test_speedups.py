@@ -33,12 +33,12 @@ def _tone_mp4(path: Path, sec: float = 1.0) -> None:
 
 class RuntimeOptsTests(unittest.TestCase):
     def test_defaults_and_env_overrides(self):
-        self.assertEqual(runtime_opts.stills_concurrency(None), 3)
+        self.assertEqual(runtime_opts.stills_concurrency(None), 4)
         self.assertEqual(runtime_opts.h3_concurrency(None), 2)
         self.assertEqual(runtime_opts.stills_concurrency(5), 5)
         self.assertEqual(runtime_opts.h3_concurrency(1), 1)
-        with patch.dict("os.environ", {"REPLICA_STILLS_CONCURRENCY": "4", "REPLICA_H3_CONCURRENCY": "3"}):
-            self.assertEqual(runtime_opts.stills_concurrency(None), 4)
+        with patch.dict("os.environ", {"REPLICA_STILLS_CONCURRENCY": "5", "REPLICA_H3_CONCURRENCY": "3"}):
+            self.assertEqual(runtime_opts.stills_concurrency(None), 5)
             self.assertEqual(runtime_opts.h3_concurrency(None), 3)
 
     def test_only_soft_action_failures(self):

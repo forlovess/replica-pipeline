@@ -1141,9 +1141,12 @@ def cmd_inspect_shots(args: argparse.Namespace) -> int:
 
 def cmd_generate(args: argparse.Namespace) -> int:
     try:
-        from .h3_submit import generate
+        from .h3_submit import configure_h3_endpoints, generate
     except ImportError:
-        from h3_submit import generate
+        from h3_submit import configure_h3_endpoints, generate  # type: ignore
+    endpoints = getattr(args, "h3_endpoints", None)
+    if endpoints:
+        configure_h3_endpoints(endpoints)
     film = Path(args.film).resolve()
     result = generate(
         film, shots=args.shot, base_seed=args.seed, provider=args.provider,
@@ -1215,11 +1218,16 @@ def cmd_calibration_pack(args: argparse.Namespace) -> int:
 def cmd_night_batch(args: argparse.Namespace) -> int:
     try:
         from .night_batch import batch_autorun
+        from . import h3_submit
     except ImportError:
         from night_batch import batch_autorun
+        import h3_submit  # type: ignore
     films = [Path(p) for p in args.films]
     if args.parent:
         films.extend(Path(p) for p in args.parent)
+    endpoints = getattr(args, "h3_endpoints", None)
+    if endpoints:
+        h3_submit.configure_h3_endpoints(endpoints)
     result = batch_autorun(
         films,
         product_kit=Path(args.product_kit) if args.product_kit else None,
@@ -1238,6 +1246,8 @@ def cmd_night_batch(args: argparse.Namespace) -> int:
         on_stage_cmd=getattr(args, "on_stage_cmd", None),
         stills_concurrency=getattr(args, "stills_concurrency", None),
         h3_concurrency=getattr(args, "h3_concurrency", None),
+        overlap_stages=bool(getattr(args, "overlap_stages", True)),
+        h3_endpoints=endpoints,
     )
     print(json.dumps({"passed": result["passed"], "failed": result["failed"],
                       "total": result["total"], "elapsed_sec": result["elapsed_sec"]},
@@ -1678,7 +1688,9 @@ def main() -> int:
     p.add_argument("--seed", type=int, default=83)
     p.add_argument("--provider", choices=("auto", "codex", "openai"), default="auto")
     p.add_argument("--h3-concurrency", type=int, default=None,
-                   help="Parallel H3 workers for S02–SN after S01 bootstrap (default 2)")
+                   help="Parallel H3 workers for S02–SN after S01 bootstrap (default 2; prequeue buffer)")
+    p.add_argument("--h3-endpoints", default=None,
+                   help="Comma-separated H3 base URLs (overrides H3_ENDPOINTS / H3_BASE_URL)")
     p.set_defaults(func=cmd_generate)
 
     p = sub.add_parser("recheck-candidates")
@@ -1760,16 +1772,18 @@ def main() -> int:
                            help="Optional shell command run on progress events "
                                 "(env: PROGRESS_EVENT/FILM/STAGE/SHOT/STATUS/MESSAGE); failures are ignored")
             p.add_argument("--stills-concurrency", type=int, default=None,
-                           help="Parallel still generation/review workers after PERSON-LOCK (default 3)")
+                           help="Parallel still generation/review workers after PERSON-LOCK (default 4)")
             p.add_argument("--h3-concurrency", type=int, default=None,
-                           help="Parallel H3 workers for S02–SN after S01 bootstrap (default 2)")
+                           help="Parallel H3 workers for S02–SN after S01 bootstrap (default 2; prequeue buffer)")
+            p.add_argument("--h3-endpoints", default=None,
+                           help="Comma-separated H3 base URLs (overrides H3_ENDPOINTS / H3_BASE_URL)")
         if name == "make-stills":
             p.add_argument("--attempts", type=int)
             p.add_argument("--stills-concurrency", type=int, default=None,
-                           help="Parallel still generation/review workers after PERSON-LOCK (default 3)")
+                           help="Parallel still generation/review workers after PERSON-LOCK (default 4)")
 
     for name in ("night-batch", "batch-autorun"):
-        p = sub.add_parser(name, help="Serial overnight autorun queue across multiple films")
+        p = sub.add_parser(name, help="Overnight autorun queue across multiple films (overlap Stage 1–4/5/6)")
         p.add_argument("films", nargs="*", help="Film directories (and/or use --parent)")
         p.add_argument("--parent", action="append", default=[],
                        help="Parent directory; each runnable child film is queued")
@@ -1793,9 +1807,14 @@ def main() -> int:
                        help="Optional shell command run on progress events "
                             "(env: PROGRESS_EVENT/FILM/STAGE/SHOT/STATUS/MESSAGE); failures are ignored")
         p.add_argument("--stills-concurrency", type=int, default=None,
-                       help="Per-film parallel still workers after PERSON-LOCK (default 3)")
+                       help="Per-film parallel still workers after PERSON-LOCK (default 4)")
         p.add_argument("--h3-concurrency", type=int, default=None,
-                       help="Per-film parallel H3 workers for S02–SN after S01 (default 2)")
+                       help="Per-film parallel H3 workers for S02–SN after S01 (default 2; prequeue buffer)")
+        p.add_argument("--overlap-stages", action=argparse.BooleanOptionalAction, default=True,
+                       help="Overlap Stage 1–4 prefetch / exclusive Stage 5 H3 / async Stage 6 (default on)")
+        p.add_argument("--h3-endpoints", default=None,
+                       help="Comma-separated H3 base URLs for least-inflight multi-node pool "
+                            "(env H3_ENDPOINTS); unset keeps single-node H3_BASE_URL")
         p.set_defaults(func=cmd_night_batch)
 
     p = sub.add_parser("extract-bgm")

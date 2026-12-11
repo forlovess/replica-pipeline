@@ -78,6 +78,108 @@ except ImportError:  # flat `_pipeline/` on disk
 
 BASE = "http://10.10.254.110:28000"
 FAILURES_NAME = "qa/SHOT-FAILURES.json"
+
+
+class H3EndpointPool:
+    """Least-inflight multi-node H3 base URL pool with soft unhealthy backoff."""
+
+    def __init__(self, urls: list[str] | None = None) -> None:
+        cleaned = [str(u).strip().rstrip("/") for u in (urls or []) if str(u).strip()]
+        if not cleaned:
+            cleaned = [BASE.rstrip("/")]
+        self._urls = list(dict.fromkeys(cleaned))
+        self._inflight: dict[str, int] = {u: 0 for u in self._urls}
+        self._unhealthy_until: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    @property
+    def urls(self) -> list[str]:
+        return list(self._urls)
+
+    def acquire(self) -> str:
+        with self._lock:
+            now = time.time()
+            healthy = [u for u in self._urls if self._unhealthy_until.get(u, 0) <= now]
+            candidates = healthy or list(self._urls)
+            chosen = min(candidates, key=lambda u: (self._inflight.get(u, 0), self._urls.index(u)))
+            self._inflight[chosen] = self._inflight.get(chosen, 0) + 1
+            return chosen
+
+    def acquire_existing(self, url: str) -> str:
+        """Pin a previously recorded endpoint and count it as in-flight."""
+        key = str(url).strip().rstrip("/")
+        with self._lock:
+            if key not in self._inflight:
+                self._urls.append(key)
+                self._inflight[key] = 0
+            self._inflight[key] = self._inflight.get(key, 0) + 1
+        return key
+
+    def release(self, url: str | None) -> None:
+        if not url:
+            return
+        key = str(url).rstrip("/")
+        with self._lock:
+            if key in self._inflight:
+                self._inflight[key] = max(0, self._inflight[key] - 1)
+
+    def mark_unhealthy(self, url: str | None, *, ttl_sec: float = 30.0) -> None:
+        if not url:
+            return
+        key = str(url).rstrip("/")
+        with self._lock:
+            if key in self._inflight:
+                self._unhealthy_until[key] = time.time() + max(1.0, float(ttl_sec))
+
+    def inflight_snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._inflight)
+
+
+_endpoint_pool_guard = threading.Lock()
+_endpoint_pool: H3EndpointPool | None = None
+
+
+def parse_h3_endpoints(value: str | None = None) -> list[str]:
+    """Parse comma-separated H3 base URLs from explicit value or H3_ENDPOINTS env."""
+    raw = (value if value is not None else os.environ.get("H3_ENDPOINTS", "")).strip()
+    if raw:
+        items = [part.strip().rstrip("/") for part in raw.split(",") if part.strip()]
+        if items:
+            return list(dict.fromkeys(items))
+    single = (os.environ.get("H3_BASE_URL") or BASE).rstrip("/")
+    return [single]
+
+
+def configure_h3_endpoints(value: str | list[str] | None = None) -> H3EndpointPool:
+    """Install (or reset) the process-wide H3 endpoint pool."""
+    global _endpoint_pool
+    if isinstance(value, list):
+        urls = [str(u).strip().rstrip("/") for u in value if str(u).strip()]
+        if not urls:
+            urls = parse_h3_endpoints(None)
+    else:
+        urls = parse_h3_endpoints(value)
+    pool = H3EndpointPool(urls)
+    with _endpoint_pool_guard:
+        _endpoint_pool = pool
+    return pool
+
+
+def endpoint_pool() -> H3EndpointPool:
+    global _endpoint_pool
+    with _endpoint_pool_guard:
+        if _endpoint_pool is None:
+            _endpoint_pool = H3EndpointPool(parse_h3_endpoints(None))
+        return _endpoint_pool
+
+
+def reset_h3_endpoint_pool() -> None:
+    """Test helper: drop the cached pool so the next call re-reads env."""
+    global _endpoint_pool
+    with _endpoint_pool_guard:
+        _endpoint_pool = None
+
 MAX_ATTEMPTS = 3  # tightened from 4: ordinary shots / subclips get 3 content takes
 VIDEO_HARD_CAP = MAX_ATTEMPTS + 1
 DEFAULT_POLL_TIMEOUT_SEC = 45 * 60
@@ -189,7 +291,7 @@ def video_attempts_used(film: Path, shot: str, items: list[dict], active: dict |
     return max(logged, len(content_attempt_ids(items, active)))
 
 
-def _lookup_recent_task(key: str, state: dict) -> str | None:
+def _lookup_recent_task(key: str, state: dict, *, base: str | None = None) -> str | None:
     """Ask once for the task created by this submission. Never posts a replacement."""
     if state.get("task_lookup_attempted"):
         return None
@@ -198,7 +300,12 @@ def _lookup_recent_task(key: str, state: dict) -> str | None:
     if not isinstance(request_id, str) or not request_id:
         return None
     try:
-        raw = json.loads(req(key, "/v1/videos?request_id=" + urllib.parse.quote(request_id), timeout=30))
+        raw = json.loads(req(
+            key,
+            "/v1/videos?request_id=" + urllib.parse.quote(request_id),
+            timeout=30,
+            base=base or state.get("h3_endpoint"),
+        ))
     except (OSError, ValueError, TypeError, AttributeError, urllib.error.URLError):
         return None
     obj = raw.get("data") if isinstance(raw, dict) else None
@@ -239,7 +346,8 @@ class BeatPromptOrFrameChanged(ValueError):
 
 
 def base_url() -> str:
-    return (os.environ.get("H3_BASE_URL") or BASE).rstrip("/")
+    """Default single-node base; multi-node callers should use endpoint_pool()."""
+    return parse_h3_endpoints(None)[0]
 
 
 def log(shot: str, *a) -> None:
@@ -276,13 +384,15 @@ def api_key() -> str:
     ).strip()
 
 
-def req(key: str, path: str, method: str = "GET", body=None, timeout: int = 120):
+def req(key: str, path: str, method: str = "GET", body=None, timeout: int = 120,
+        *, base: str | None = None):
     headers = {"X-API-Key": key}
     data = None
     if body is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(body, ensure_ascii=False).encode()
-    r = urllib.request.Request(base_url() + path, headers=headers, data=data, method=method)
+    root = (base or base_url()).rstrip("/")
+    r = urllib.request.Request(root + path, headers=headers, data=data, method=method)
     connection_failures = (TimeoutError, ConnectionError)
     for retry_delay in (1, 2, 4, None):
         try:
@@ -295,7 +405,11 @@ def req(key: str, path: str, method: str = "GET", body=None, timeout: int = 120)
         except urllib.error.URLError as exc:
             if retry_delay is None or not isinstance(exc.reason, connection_failures):
                 raise
+            if base:
+                endpoint_pool().mark_unhealthy(base)
         except connection_failures:
+            if base:
+                endpoint_pool().mark_unhealthy(base)
             if retry_delay is None:
                 raise
         time.sleep(retry_delay)
@@ -2401,8 +2515,29 @@ def _submit_and_download(film: Path, row: dict, taskf: Path, video: Path, state:
     if not state.get("task_id") and (other := active_task_guard(film / "tasks", taskf, max_active=max_active)):
         raise PollPending(f"Active task exists: {other.name}")
     key = api_key()
+    pool = endpoint_pool()
+    existing = state.get("h3_endpoint")
+    if isinstance(existing, str) and existing.strip():
+        h3_base = pool.acquire_existing(existing)
+    else:
+        h3_base = pool.acquire()
+        state["h3_endpoint"] = h3_base
+        _save_task(taskf, state)
+    try:
+        return _submit_and_download_on_base(
+            film, row, taskf, video, state, payload, key, h3_base,
+            normalize=normalize,
+        )
+    finally:
+        pool.release(h3_base)
+
+
+def _submit_and_download_on_base(film: Path, row: dict, taskf: Path, video: Path, state: dict,
+                                 payload: dict | None, key: str, h3_base: str, *,
+                                 normalize: bool = True) -> dict:
+    shot = row["id"]
     if payload is None and not state.get("task_id") and state.get("state") in {"SUBMITTING", "UNCERTAIN_SUBMIT"}:
-        found = _lookup_recent_task(key, state)
+        found = _lookup_recent_task(key, state, base=h3_base)
         _save_task(taskf, state)
         if not found:
             raise SubmitMissingTaskId(f"{shot}: submission has no task_id")
@@ -2410,6 +2545,7 @@ def _submit_and_download(film: Path, row: dict, taskf: Path, video: Path, state:
         _save_task(taskf, state)
     if not state.get("task_id"):
         state.setdefault("request_id", uuid4().hex)
+        state["h3_endpoint"] = h3_base
         _save_task(taskf, state)
         # QUEUE_FULL is capacity pressure, not a bad payload — wait and retry without
         # burning a shot attempt (REJECTED 429 previously exhausted the ladder).
@@ -2419,7 +2555,7 @@ def _submit_and_download(film: Path, row: dict, taskf: Path, video: Path, state:
         tid = None
         while True:
             try:
-                response = json.loads(req(key, "/v1/videos", "POST", payload, timeout=180))
+                response = json.loads(req(key, "/v1/videos", "POST", payload, timeout=180, base=h3_base))
                 obj = response.get("data") or response
                 tid = obj.get("taskId") or obj.get("task_id") or obj.get("id")
                 if tid is None or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", str(tid)):
@@ -2435,7 +2571,7 @@ def _submit_and_download(film: Path, row: dict, taskf: Path, video: Path, state:
                         state.update(state="ERROR", error=message, failure_categories=["infra_poll_timeout"])
                         _save_task(taskf, state)
                         raise PollTimeout(message) from exc
-                    log(shot, "QUEUE_FULL", "waiting for H3 capacity")
+                    log(shot, "QUEUE_FULL", "waiting for H3 capacity", h3_base)
                     state.update(state="SUBMITTING", error=f"HTTP {exc.code}: {err[:500]}")
                     _save_task(taskf, state)
                     time.sleep(30)
@@ -2448,16 +2584,16 @@ def _submit_and_download(film: Path, row: dict, taskf: Path, video: Path, state:
                 raise
             except Exception as exc:
                 state.update(state="UNCERTAIN_SUBMIT", error=f"{type(exc).__name__}: {exc}")
-                found = _lookup_recent_task(key, state)
+                found = _lookup_recent_task(key, state, base=h3_base)
                 _save_task(taskf, state)
                 if not found:
                     raise SubmitMissingTaskId(f"{shot}: submission has no task_id") from exc
                 state.update(state="SUBMITTED", task_id=found)
                 tid = found
                 break
-        state.update(state="SUBMITTED", task_id=str(state.get("task_id") or tid))
+        state.update(state="SUBMITTED", task_id=str(state.get("task_id") or tid), h3_endpoint=h3_base)
         _save_task(taskf, state)
-        log(shot, "SUBMITTED", state["task_id"], state["generation_mode"]["mode"])
+        log(shot, "SUBMITTED", state["task_id"], state["generation_mode"]["mode"], h3_base)
 
     if not isinstance(state.get("poll_started_epoch"), (int, float)):
         state["poll_started_epoch"] = time.time()
@@ -2473,7 +2609,7 @@ def _submit_and_download(film: Path, row: dict, taskf: Path, video: Path, state:
             _save_task(taskf, state)
             raise PollTimeout(message)
         try:
-            raw = json.loads(req(key, endpoint, timeout=40))
+            raw = json.loads(req(key, endpoint, timeout=40, base=h3_base))
             obj = raw.get("data") or raw
             next_status = str(obj.get("status", "")).upper()
         except (OSError, ValueError, TypeError, AttributeError) as exc:
@@ -2497,7 +2633,7 @@ def _submit_and_download(film: Path, row: dict, taskf: Path, video: Path, state:
             if not recovered:
                 raise AttemptFailed(f"Remote failure: {json.dumps(obj, ensure_ascii=False)[:700]}")
         if status in SUCCESS_STATES or recovered:
-            content = recovered or req(key, endpoint + "/file", timeout=300)
+            content = recovered or req(key, endpoint + "/file", timeout=300, base=h3_base)
             part = video.with_suffix(".part")
             part.write_bytes(content)
             trim = _normalize_beat_download(film, row, part, state["task_id"]) if normalize else {}

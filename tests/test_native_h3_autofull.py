@@ -432,7 +432,9 @@ class NightBatchTests(unittest.TestCase):
                 return {"verdict": "PASS", "export": str(film / "qa/captioned.mp4")}
 
             with mock.patch.object(night_batch.automation, "autorun", side_effect=fake_autorun):
-                report = night_batch.batch_autorun([root], assemble=True, report_dir=root)
+                report = night_batch.batch_autorun(
+                    [root], assemble=True, report_dir=root, overlap_stages=False,
+                )
             self.assertEqual(calls, ["a", "b"])
             self.assertEqual(report["total"], 2)
             self.assertEqual(report["passed"], 1)

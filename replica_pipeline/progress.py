@@ -597,7 +597,9 @@ class ProgressReporter:
 
 
 class BatchProgressReporter:
-    """Live BATCH_PROGRESS.md for night_batch queues."""
+    """Live BATCH_PROGRESS.md for night_batch queues (thread-safe for overlap)."""
+
+    _ACTIVE_STATUSES = frozenset({"RUNNING", "PREFETCH", "H3", "EXPORT", "READY"})
 
     def __init__(
         self,
@@ -618,87 +620,139 @@ class BatchProgressReporter:
             for f in self.films
         ]
         self.current_index: int | None = None
+        self._by_path = {str(f): i for i, f in enumerate(self.films)}
+        self._reporters: dict[int, ProgressReporter] = {}
+        self._lock = threading.RLock()
         self._write_board()
 
-    def film_start(self, index: int, film: Path) -> ProgressReporter:
-        self.current_index = index
-        row = self.rows[index]
-        row.update(status="RUNNING", stage="starting", detail="", elapsed_s=None)
-        name = Path(film).name
-        total = len(self.films)
-        line = f"[Batch {index + 1}/{total}] {name} START"
-        _safe_print(f"[{_ts()}] {line}")
-        payload = {
-            "ts": _iso(),
-            "event": "batch_film_start",
-            "film": name,
-            "stage": None,
-            "shot": None,
-            "part": None,
-            "status": "RUNNING",
-            "elapsed_s": None,
-            "detail": f"{index + 1}/{total}",
-        }
-        try:
-            _append_jsonl(self.out_dir / BATCH_PROGRESS_JSONL, payload)
-        except Exception:
-            pass
-        self._notify(payload, line)
-        reporter = ProgressReporter(
-            film,
-            on_stage_cmd=self.on_stage_cmd,
-            webhook_url=self.webhook_url,
-        )
-        reporter.batch = self
-        self._write_board()
-        return reporter
+    def _index_for(self, film: Path | str) -> int | None:
+        key = str(Path(film).resolve())
+        return self._by_path.get(key)
+
+    def film_start(self, index: int, film: Path, *, role: str = "RUNNING") -> ProgressReporter:
+        with self._lock:
+            self.current_index = index
+            row = self.rows[index]
+            row.update(status=role or "RUNNING", stage="starting", detail="", elapsed_s=None)
+            name = Path(film).name
+            total = len(self.films)
+            line = f"[Batch {index + 1}/{total}] {name} START ({role})"
+            _safe_print(f"[{_ts()}] {line}")
+            payload = {
+                "ts": _iso(),
+                "event": "batch_film_start",
+                "film": name,
+                "stage": None,
+                "shot": None,
+                "part": None,
+                "status": role or "RUNNING",
+                "elapsed_s": None,
+                "detail": f"{index + 1}/{total}",
+            }
+            try:
+                _append_jsonl(self.out_dir / BATCH_PROGRESS_JSONL, payload)
+            except Exception:
+                pass
+            self._notify(payload, line)
+            reporter = ProgressReporter(
+                film,
+                on_stage_cmd=self.on_stage_cmd,
+                webhook_url=self.webhook_url,
+            )
+            reporter.batch = self
+            self._reporters[index] = reporter
+            self._write_board()
+            return reporter
+
+    def attach_reporter(self, index: int, film: Path, *, role: str = "RUNNING") -> ProgressReporter:
+        """Reuse or create a ProgressReporter bound to this batch row (overlap phases)."""
+        with self._lock:
+            existing = self._reporters.get(index)
+            if existing is not None and Path(existing.film).resolve() == Path(film).resolve():
+                existing.batch = self
+                return existing
+            return self.film_start(index, film, role=role)
+
+    def set_film_role(self, index: int, role: str, *, stage: str | None = None,
+                      detail: str | None = None) -> None:
+        with self._lock:
+            row = self.rows[index]
+            row["status"] = role
+            if stage:
+                row["stage"] = stage
+            if detail is not None:
+                row["detail"] = detail
+            self._write_board()
 
     def film_done(self, index: int, film: Path, *, status: str, elapsed_s: float, detail: str | None = None) -> None:
-        row = self.rows[index]
-        row.update(
-            status=status,
-            stage=detail or row.get("stage") or "—",
-            elapsed_s=elapsed_s,
-            detail=detail or "",
-        )
-        name = Path(film).name
-        total = len(self.films)
-        line = f"[Batch {index + 1}/{total}] {name} DONE -> {status} (elapsed={_fmt_elapsed(elapsed_s)})"
-        _safe_print(f"[{_ts()}] {line}")
-        payload = {
-            "ts": _iso(),
-            "event": "batch_film_done",
-            "film": name,
-            "stage": row.get("stage"),
-            "shot": None,
-            "part": None,
-            "status": status,
-            "elapsed_s": round(float(elapsed_s), 3),
-            "detail": detail,
-        }
-        try:
-            _append_jsonl(self.out_dir / BATCH_PROGRESS_JSONL, payload)
-        except Exception:
-            pass
-        self._notify(payload, line)
-        self.current_index = None
-        self._write_board()
+        with self._lock:
+            row = self.rows[index]
+            row.update(
+                status=status,
+                stage=detail or row.get("stage") or "—",
+                elapsed_s=elapsed_s,
+                detail=detail or "",
+            )
+            name = Path(film).name
+            total = len(self.films)
+            line = f"[Batch {index + 1}/{total}] {name} DONE -> {status} (elapsed={_fmt_elapsed(elapsed_s)})"
+            _safe_print(f"[{_ts()}] {line}")
+            payload = {
+                "ts": _iso(),
+                "event": "batch_film_done",
+                "film": name,
+                "stage": row.get("stage"),
+                "shot": None,
+                "part": None,
+                "status": status,
+                "elapsed_s": round(float(elapsed_s), 3),
+                "detail": detail,
+            }
+            try:
+                _append_jsonl(self.out_dir / BATCH_PROGRESS_JSONL, payload)
+            except Exception:
+                pass
+            self._notify(payload, line)
+            if self.current_index == index:
+                self.current_index = None
+            self._reporters.pop(index, None)
+            self._write_board()
 
     def on_film_event(self, reporter: ProgressReporter, payload: dict[str, Any]) -> None:
-        if self.current_index is None:
-            return
-        row = self.rows[self.current_index]
-        if payload.get("stage"):
-            row["stage"] = payload["stage"]
-        if payload.get("event") == "shot_done" and payload.get("shot"):
-            done, total = reporter._counts()
-            row["detail"] = f"shots {done}/{total}"
-        self._write_board()
+        with self._lock:
+            index = self._index_for(reporter.film)
+            if index is None:
+                index = self.current_index
+            if index is None:
+                return
+            row = self.rows[index]
+            if payload.get("stage"):
+                row["stage"] = payload["stage"]
+            if payload.get("event") == "shot_done" and payload.get("shot"):
+                done, total = reporter._counts()
+                row["detail"] = f"shots {done}/{total}"
+            elif payload.get("event") == "stage_start" and payload.get("stage"):
+                # Keep role labels visible while stages advance under overlap.
+                if row.get("status") in self._ACTIVE_STATUSES and not (row.get("detail") or "").startswith("shots "):
+                    role = row.get("status")
+                    stage = str(payload["stage"])
+                    num = _stage_num(stage) or stage
+                    if role == "PREFETCH":
+                        row["detail"] = f"Stage {num} prefetching"
+                    elif role == "H3":
+                        row["detail"] = f"Stage {num} H3"
+                    elif role == "EXPORT":
+                        row["detail"] = f"Stage {num} exporting"
+            self._write_board()
 
     def _write_board(self) -> None:
         passed = sum(1 for r in self.rows if r.get("status") == "PASS")
         failed = sum(1 for r in self.rows if r.get("status") == "FAIL")
-        running = next((r for r in self.rows if r.get("status") == "RUNNING"), None)
+        active = [r for r in self.rows if r.get("status") in self._ACTIVE_STATUSES]
+        parallel = " · ".join(
+            f"{r.get('film')}: {r.get('detail') or r.get('stage') or r.get('status')}"
+            for r in active
+        ) or "—"
         lines = [
             "# Batch progress",
             "",
@@ -706,7 +760,7 @@ class BatchProgressReporter:
             f"- total: {len(self.rows)}",
             f"- passed: {passed}",
             f"- failed: {failed}",
-            f"- running: {running['film'] if running else '—'}",
+            f"- running: {parallel}",
             "",
             "| # | film | status | stage | elapsed | detail |",
             "| ---: | --- | --- | --- | --- | --- |",
