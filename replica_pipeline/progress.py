@@ -165,35 +165,45 @@ class ProgressReporter:
         elapsed_s: float | None = None,
         stdout_line: str | None = None,
     ) -> None:
-        stage = stage or self.stage
-        payload = {
-            "ts": _iso(),
-            "event": event,
-            "film": self.film_name,
-            "stage": stage,
-            "shot": shot,
-            "part": part,
-            "status": status,
-            "elapsed_s": None if elapsed_s is None else round(float(elapsed_s), 3),
-            "detail": detail,
-        }
-        try:
-            _append_jsonl(self.film / PROGRESS_JSONL, payload)
-        except Exception:
-            pass
-        self.events.append(payload)
-        if len(self.events) > 40:
-            self.events = self.events[-40:]
-        if stdout_line:
-            _safe_print(f"[{_ts()}] {stdout_line}")
-        try:
-            self._write_board()
-        except Exception:
-            pass
-        self._notify(payload, stdout_line or detail or event)
-        if self.batch is not None:
+        with _lock:
+            stage = stage or self.stage
+            payload = {
+                "ts": _iso(),
+                "event": event,
+                "film": self.film_name,
+                "stage": stage,
+                "shot": shot,
+                "part": part,
+                "status": status,
+                "elapsed_s": None if elapsed_s is None else round(float(elapsed_s), 3),
+                "detail": detail,
+            }
             try:
-                self.batch.on_film_event(self, payload)
+                # Nested _append_jsonl also takes _lock (RLock would be nicer; serialize via held lock + direct write).
+                path = self.film / PROGRESS_JSONL
+                path.parent.mkdir(parents=True, exist_ok=True)
+                line = json.dumps(payload, ensure_ascii=False, default=str) + "\n"
+                with path.open("a", encoding="utf-8") as handle:
+                    handle.write(line)
+                    handle.flush()
+            except Exception:
+                pass
+            self.events.append(payload)
+            if len(self.events) > 40:
+                self.events = self.events[-40:]
+            if stdout_line:
+                _safe_print(f"[{_ts()}] {stdout_line}")
+            try:
+                self._write_board()
+            except Exception:
+                pass
+            notify_payload = dict(payload)
+            notify_message = stdout_line or detail or event
+            batch = self.batch
+        self._notify(notify_payload, notify_message)
+        if batch is not None:
+            try:
+                batch.on_film_event(self, notify_payload)
             except Exception:
                 pass
 

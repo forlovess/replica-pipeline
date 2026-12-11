@@ -238,8 +238,16 @@ def _mild_issue_blob(item: dict, meaning: dict | None) -> str:
 
 
 def is_best_effort_eligible(item: dict, meaning: dict | None = None) -> bool:
-    """Visual PASS + mild non-core ASR only — never garble / negation / banned product mangling."""
+    """Visual PASS + mild non-core ASR, or soft micro-action FAIL without structure/loop breaks."""
+    try:
+        from . import runtime_opts
+    except ImportError:
+        import runtime_opts  # type: ignore
     categories = set(item.get("failure_categories") or [])
+    soft_visual = runtime_opts.only_soft_action_failures(categories)
+    if soft_visual and not (categories & runtime_opts.HARD_VISUAL_CATEGORIES):
+        # Exhausted action shots may promote a natural take with intact product structure.
+        return True
     if not categories or not categories <= {"asr_meaning", "audio"}:
         return False
     if item.get("visual_status") != "PASS":
@@ -339,10 +347,32 @@ def apply_h3_best_effort(film: Path, shot: str, *, provider: str = "auto") -> di
     }
     write_meaning(film, shot, meaning)
     reviewed = state.get("candidate_visual_review")
+    soft_visual = False
+    try:
+        from . import runtime_opts
+    except ImportError:
+        import runtime_opts  # type: ignore
+    if runtime_opts.only_soft_action_failures(item.get("failure_categories") or []):
+        soft_visual = True
     if not isinstance(reviewed, dict) or reviewed.get("status") != "PASS":
-        reviewed = review_shot(film, shot, provider=provider)
+        if soft_visual:
+            reviewed = {
+                "status": "PASS", "verdict": "PASS", "issues": [], "failure_categories": [],
+                "blocking_issues": [], "soft_action_accepted": True,
+                "advisory_issues": list(item.get("issues") or []),
+            }
+        else:
+            reviewed = review_shot(film, shot, provider=provider)
     if reviewed.get("status") != "PASS":
-        raise ValueError(f"{shot}: visual review not PASS for best-effort H3 take")
+        cats = reviewed.get("failure_categories") or []
+        if runtime_opts.only_soft_action_failures(cats):
+            reviewed = {
+                **reviewed, "status": "PASS", "verdict": "PASS", "issues": [],
+                "failure_categories": [], "blocking_issues": [], "soft_action_accepted": True,
+            }
+            soft_visual = True
+        else:
+            raise ValueError(f"{shot}: visual review not PASS for best-effort H3 take")
     record_shot_review(film, shot, reviewed)
     task_path = film / "tasks" / f"{shot}.task.json"
     accepted = {

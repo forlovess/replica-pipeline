@@ -114,14 +114,14 @@ class AutorunControlTests(unittest.TestCase):
             items = [
                 {"task_id": f"task-{index}", "seed": 83 + index * 1000, "frame_sha256": f"frame-{index}",
                  "h3_size": {"width": 480 + index * 32, "height": 864}, "issues": ["crop"]}
-                for index in range(4)
+                for index in range(h3_submit.MAX_ATTEMPTS)
             ]
             write_json(film / automation.REPORT_NAME, {"shots": {"S01": {
                 "status": "running", "stage": "h3_video", "still_attempts": 0, "still_rollback_used": False,
-                "video_attempts": 4, "video_rollback_used": False, "used_rollbacks": [],
+                "video_attempts": h3_submit.MAX_ATTEMPTS, "video_rollback_used": False, "used_rollbacks": [],
                 "last_failure_category": "", "stop_reason": "",
             }}})
-            self.assertEqual(h3_submit.video_attempts_used(film, "S01", items), 4)
+            self.assertEqual(h3_submit.video_attempts_used(film, "S01", items), h3_submit.MAX_ATTEMPTS)
             self.assertEqual(h3_submit.video_attempt_cap(film, "S01"), h3_submit.MAX_ATTEMPTS)
             self.assertGreaterEqual(h3_submit.video_attempts_used(film, "S01", items),
                                     h3_submit.video_attempt_cap(film, "S01"))
@@ -132,14 +132,14 @@ class AutorunControlTests(unittest.TestCase):
             self.assertEqual(rollback["rollback"], "still_redraw")
             report = automation.read_strict_json(film / automation.REPORT_NAME)
             automation.note_shot_rollback(report, "S01", "still_redraw", video=True)
-            report["shots"]["S01"]["video_attempts"] = 4
+            report["shots"]["S01"]["video_attempts"] = h3_submit.MAX_ATTEMPTS
             write_json(film / automation.REPORT_NAME, report)
 
             self.assertEqual(h3_submit.video_attempt_cap(film, "S01"), h3_submit.VIDEO_HARD_CAP)
             self.assertLess(h3_submit.video_attempts_used(film, "S01", items), h3_submit.video_attempt_cap(film, "S01"))
             items.append({"task_id": "verify", "seed": 99999, "frame_sha256": "other-frame",
                           "h3_size": {"width": 320, "height": 576}, "issues": ["still bad"]})
-            report["shots"]["S01"]["video_attempts"] = 5
+            report["shots"]["S01"]["video_attempts"] = h3_submit.VIDEO_HARD_CAP
             write_json(film / automation.REPORT_NAME, report)
             stopped = automation.route_shot_failure(report["shots"]["S01"], "visual", categories=["identity"])
             self.assertEqual(stopped["action"], "stop")

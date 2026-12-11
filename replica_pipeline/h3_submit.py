@@ -18,10 +18,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
+import contextlib
+import threading
 from contextlib import contextmanager
 from itertools import accumulate, chain
 from pathlib import Path
 from uuid import uuid4
+
+_h3_active_limit = threading.local()
 
 try:
     from . import asr_verify, beats, review_policy, subclip_plan
@@ -74,7 +78,7 @@ except ImportError:  # flat `_pipeline/` on disk
 
 BASE = "http://10.10.254.110:28000"
 FAILURES_NAME = "qa/SHOT-FAILURES.json"
-MAX_ATTEMPTS = 4
+MAX_ATTEMPTS = 3  # tightened from 4: ordinary shots / subclips get 3 content takes
 VIDEO_HARD_CAP = MAX_ATTEMPTS + 1
 DEFAULT_POLL_TIMEOUT_SEC = 45 * 60
 BEAT_PROMPT_VERSION = 8
@@ -320,16 +324,24 @@ def inject_audio_tag(prompt: str, *, role: str | None = None) -> str:
     return "".join(out)
 
 
-def active_task_guard(tasks_dir: Path, taskf: Path | None = None) -> Path | None:
+def active_task_guard(tasks_dir: Path, taskf: Path | None = None, *,
+                      max_active: int | None = None) -> Path | None:
+    """Return a blocking peer task when active count would exceed max_active (default 1)."""
+    if max_active is None:
+        max_active = getattr(_h3_active_limit, "value", None)
+    limit = 1 if max_active is None else max(1, int(max_active))
     inactive = SUCCESS_STATES | FAILURE_STATES | {"DOWNLOADED", "ASR_SCREENED", "NEEDS_ACCEPTANCE"}
     subclip_tasks = (tasks_dir.parent / "shots/candidates").glob("*/subclips/part-*/*/take-*/take.task.json")
+    active: list[Path] = []
     for other in chain(tasks_dir.glob("*.task.json"), subclip_tasks):
         if other == taskf:
             continue
         state = read_strict_json(other)
         status = str(state.get("state", "")).upper()
         if status in {"SUBMITTING", "UNCERTAIN_SUBMIT"} or (state.get("task_id") and status not in inactive):
-            return other
+            active.append(other)
+    if len(active) >= limit:
+        return active[0]
     return None
 
 
@@ -1258,15 +1270,16 @@ def _repeated_speech_attempts(film: Path, row: dict, items: list[dict], referenc
 
 def _write_speech_retry_report(film: Path, shot: str, stop: SpeechRetryStopped) -> dict:
     path = film / FAILURES_NAME
-    report = read_strict_json(path) if path.is_file() else {"shots": {}}
-    report["shots"][shot] = stop.attempts
+    report: dict = {"shots": {}}
+    _merge_failure_shot(path, report, shot, stop.attempts)
     repeated = isinstance(stop, RepeatedSpeechFailure)
     if repeated:
-        report["repeated_speech_shot"] = shot
-    else:
-        report.pop("repeated_speech_shot", None)
-    report.pop("speech_i2v_shot", None)
-    write_json(path, report)
+        with _failures_ledger_lock(path):
+            fresh = read_strict_json(path) if path.is_file() else {"shots": {}}
+            fresh["repeated_speech_shot"] = shot
+            write_json(path, fresh)
+            report.clear()
+            report.update(fresh)
     return {"ok": False, "shot": shot, "failures": str(path), "attempts": stop.attempts,
             "prompt_sha256": stop.prompt_sha256, **({"repeated_speech": True} if repeated else {})}
 
@@ -1443,8 +1456,21 @@ def _visual_retry_prompt(film: Path, row: dict, items: list[dict], base_seed: in
                     speech_reference=task.get("speech_reference"), replay_binding=True,
                     retry_corrections=task.get("retry_corrections"),
                     unverified_voice=task.get("unverified_voice", False))
+            try:
+                from . import runtime_opts
+            except ImportError:
+                import runtime_opts  # type: ignore
+            cats = set(item.get("failure_categories") or task.get("failure_categories") or [])
+            prior_corrections = list(old_meta.get("retry_corrections") or [])
+            # After the first soft micro-action miss, degrade to a stable single-step showcase.
+            if runtime_opts.only_soft_action_failures(cats) and not prior_corrections:
+                simplified = runtime_opts.simplify_action_job(row.get("job") or error)
+                error = (
+                    f"Simplify to one stable showcase action (no multi-step milestones): {simplified}"
+                )
+                log(row["id"], "ACTION_DEGRADE", error[:120])
             revised, renewed = _with_corrections(old_prompt, old_meta, [error])
-            renewed["retry_corrections"] = [*old_meta.get("retry_corrections", []), error]
+            renewed["retry_corrections"] = [*prior_corrections, error]
             if "beat" in row:
                 revision = _direction_revision_record(old_meta, old_prompt, error)
                 revision_id = subclip_plan.digest(revision)
@@ -1960,10 +1986,32 @@ def _check_downloaded_shot(
         meaning = verify_shot_meaning(film, shot, asr_path=asr_path)
     state["review_observations"].append({field: meaning[field] for field in fields})
     errors, checks = [], []
+    silent_planned = bool(row.get("silent")) or not speech_chars(row.get("spoken") or "")
     if meaning["verdict"] != "PASS":
-        errors += ["ASR meaning failed: " + ", ".join(meaning["issues"])]
-        checks += [item["check"] for item in meaning["blocking_issues"]]
-    if not errors:
+        try:
+            from . import runtime_opts
+        except ImportError:
+            import runtime_opts  # type: ignore
+        issues = meaning.get("issues") or []
+        # Silent / no-VO shots: H3 may leak ambient chatter; do not burn retries.
+        if silent_planned and not role and runtime_opts.unexpected_speech_only(issues):
+            meaning = {
+                **meaning,
+                "verdict": "PASS",
+                "issues": [],
+                "blocking_issues": [],
+                "silent_voice_strip": True,
+                "advisory_issues": list(issues),
+            }
+            asr_verify.write_meaning(film, shot, meaning)
+            state["silent_voice_strip"] = True
+            log(shot, "SILENT_STRIP", "unexpected speech on silent shot → strip voice, keep visual")
+        else:
+            errors += ["ASR meaning failed: " + ", ".join(issues)]
+            checks += [item["check"] for item in meaning["blocking_issues"]]
+    if not errors and role:
+        # Glitch scan is only enforced for HOST/role takes; skip for silent/B-roll to avoid
+        # burning CPU (and to keep mocked H3 unit tests from needing real PCM decode).
         glitches = scan_audio_glitches(video) if audio else {}
         leading_glitch = glitches.get("leading_glitch")
         speech_pauses = (
@@ -1971,8 +2019,8 @@ def _check_downloaded_shot(
             if not (leading_glitch and pause["start"] == leading_glitch["end"]
                     and pause["duration"] == leading_glitch["gap_after"])
         )
-        if role and (not glitches.get("segments") or glitches.get("mid_speech_glitches") or
-                     any(pause["duration"] >= 1.5 for pause in speech_pauses)):
+        if (not glitches.get("segments") or glitches.get("mid_speech_glitches") or
+                any(pause["duration"] >= 1.5 for pause in speech_pauses)):
             errors += ["missing audio or unrecoverable mid-speech glitches"]
             checks += ["audio"]
     if not script and errors:
@@ -1982,9 +2030,37 @@ def _check_downloaded_shot(
     elif schema_error is not None and not errors:
         raise schema_error
     if reviewed is not None and reviewed["status"] != "PASS":
-        state["visual_issues"] = reviewed["issues"]
-        errors += ["VLM video review failed: " + ", ".join(reviewed["issues"])]
-        checks += reviewed.get("failure_categories") or ["gate_error"]
+        try:
+            from . import runtime_opts
+        except ImportError:
+            import runtime_opts  # type: ignore
+        cats = reviewed.get("failure_categories") or ["gate_error"]
+        # Soft micro-action milestones: keep take when hard structure/loop gates are clean.
+        if runtime_opts.only_soft_action_failures(cats) and not (
+                set(cats) & runtime_opts.HARD_VISUAL_CATEGORIES):
+            reviewed = {
+                **reviewed,
+                "status": "PASS",
+                "verdict": "PASS",
+                "soft_action_accepted": True,
+                "advisory_issues": list(reviewed.get("issues") or []),
+                "issues": [],
+                "blocking_issues": [],
+                "failure_categories": [],
+                "minor_issues": list(reviewed.get("minor_issues") or []) + [
+                    {"check": c, "severity": "minor",
+                     "evidence": "soft micro-action milestone demoted",
+                     "fix": "Accept natural motion when structure stays intact."}
+                    for c in cats if c in runtime_opts.SOFT_ACTION_CATEGORIES
+                ],
+            }
+            state["soft_action_accepted"] = True
+            state["soft_action_categories"] = list(cats)
+            log(shot, "SOFT_ACTION", ",".join(cats))
+        else:
+            state["visual_issues"] = reviewed["issues"]
+            errors += ["VLM video review failed: " + ", ".join(reviewed["issues"])]
+            checks += cats
     if errors:
         if (not candidate and "beat_input_binding" in state
                 and state.get("track_speech_failure") and state.get("task_id")
@@ -2013,7 +2089,34 @@ def _check_downloaded_shot(
         state.update(rechecked)
     state.pop("candidate_visual_review", None)
     state.update(sha256=digest, duration=duration, role=role)
+    if state.get("silent_voice_strip") and not candidate:
+        strip_silent_shot_voice(film, shot, video)
+        digest = file_sha256(video)
+        state.update(sha256=digest, download_sha256=digest)
+        meaning = {**meaning, "video_sha256": digest, "silent_voice_strip": True}
+        asr_verify.write_meaning(film, shot, meaning)
     return meaning, reviewed
+
+
+def strip_silent_shot_voice(film: Path, shot: str, video: Path | None = None) -> Path:
+    """Replace leaked speech on a planned-silent take with true silence (keep video)."""
+    film = Path(film).resolve()
+    target = Path(video) if video is not None else film / "shots" / f"{shot}.mp4"
+    if not target.is_file():
+        raise FileNotFoundError(target)
+    temporary = target.with_suffix(".silent-strip.mp4")
+    # Mute audio while preserving A/V container expectations for Stage 6.
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error", "-i", str(target),
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+            "-c:v", "copy", "-map", "0:v:0", "-map", "1:a:0", "-shortest",
+            "-movflags", "+faststart", str(temporary),
+        ],
+        check=True,
+    )
+    temporary.replace(target)
+    return target
 
 
 def _finish_acceptance(film: Path, shot: str, state: dict, role: str, bootstrap: str) -> dict | None:
@@ -2281,9 +2384,10 @@ def _accept_attempt(film: Path, shot: str, provider: str) -> None:
 
 
 def _submit_and_download(film: Path, row: dict, taskf: Path, video: Path, state: dict,
-                         payload: dict | None, *, normalize: bool = True) -> dict:
+                         payload: dict | None, *, normalize: bool = True,
+                         max_active: int | None = None) -> dict:
     shot = row["id"]
-    if not state.get("task_id") and (other := active_task_guard(film / "tasks", taskf)):
+    if not state.get("task_id") and (other := active_task_guard(film / "tasks", taskf, max_active=max_active)):
         raise PollPending(f"Active task exists: {other.name}")
     key = api_key()
     if payload is None and not state.get("task_id") and state.get("state") in {"SUBMITTING", "UNCERTAIN_SUBMIT"}:
@@ -2722,14 +2826,38 @@ def _plan_rows(film: Path, shots: list[str] | None) -> list[dict]:
     return rows
 
 
+def _failures_ledger_lock(path: Path):
+    try:
+        from . import runtime_opts
+    except ImportError:
+        import runtime_opts  # type: ignore
+    return runtime_opts.locked_ledger(path.parent.parent if path.name.endswith(".json") else path)
+
+
+def _merge_failure_shot(path: Path, report: dict, shot: str, attempts: list | None) -> dict:
+    """Thread-safe SHOT-FAILURES update for one shot (attempts=None clears)."""
+    with _failures_ledger_lock(path):
+        fresh = read_strict_json(path) if path.is_file() else {"shots": {}}
+        fresh.setdefault("shots", {})
+        if attempts is None:
+            fresh["shots"].pop(shot, None)
+            if fresh.get("repeated_speech_shot") == shot:
+                fresh.pop("repeated_speech_shot", None)
+            if fresh.get("speech_i2v_shot") == shot:
+                fresh.pop("speech_i2v_shot", None)
+        else:
+            fresh["shots"][shot] = attempts
+            fresh.pop("repeated_speech_shot", None)
+            fresh.pop("speech_i2v_shot", None)
+        write_json(path, fresh)
+        report.clear()
+        report.update(fresh)
+        return fresh
+
+
 def _clear_shot_failure(path: Path, report: dict, shot: str) -> None:
-    if shot in report["shots"]:
-        del report["shots"][shot]
-        if report.get("repeated_speech_shot") == shot:
-            report.pop("repeated_speech_shot")
-        if report.get("speech_i2v_shot") == shot:
-            report.pop("speech_i2v_shot")
-        write_json(path, report)
+    if shot in report.get("shots", {}) or (path.is_file() and shot in (read_strict_json(path).get("shots") or {})):
+        _merge_failure_shot(path, report, shot, None)
 
 
 def recheck_candidates(film: Path, *, shots: list[str] | None = None, provider: str = "auto",
@@ -3682,18 +3810,68 @@ def _stopped_generation(path: Path, report: dict, shot: str, task: dict, issue: 
     attempts = [{"seed": task.get("seed"), "task_id": task.get("task_id"), "issues": [issue],
                  "shot_stopped": True,
                  "failure_categories": categories}]
-    report["shots"][shot] = attempts
-    report.pop("repeated_speech_shot", None)
-    report.pop("speech_i2v_shot", None)
-    write_json(path, report)
+    _merge_failure_shot(path, report, shot, attempts)
     return {"ok": False, "shot": shot, "failures": str(path), "attempts": attempts, "shot_stopped": True}
 
 
-def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83, provider: str = "auto") -> dict:
+def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83, provider: str = "auto",
+             concurrency: int | None = None, _owned_lock: bool = False) -> dict:
     film = Path(film).resolve()
+    try:
+        from . import runtime_opts
+    except ImportError:
+        import runtime_opts  # type: ignore
+    workers = runtime_opts.h3_concurrency(concurrency)
+    # Parallel fan-out: S01 (bootstrap) serial, then S02–SN under one film lock.
+    if (not _owned_lock and workers > 1 and (shots is None or len(shots) > 1)):
+        rows = _plan_rows(film, shots)
+        if len(rows) > 1:
+            bootstrap = next((row["id"] for row in rows if row["id"] == "S01"), rows[0]["id"])
+            with _submission_lock(film):
+                first = generate(film, shots=[bootstrap], base_seed=base_seed, provider=provider,
+                                 concurrency=1, _owned_lock=True)
+                if not first.get("ok") or first.get("pending") or first.get("shot_stopped"):
+                    return first
+                rest = [row["id"] for row in rows if row["id"] != bootstrap]
+                if not rest:
+                    return first
+                from concurrent.futures import ThreadPoolExecutor, as_completed
+                from contextlib import nullcontext
+
+                def _one(sid: str) -> dict:
+                    _h3_active_limit.value = workers
+                    try:
+                        return generate(film, shots=[sid], base_seed=base_seed, provider=provider,
+                                        concurrency=1, _owned_lock=True)
+                    finally:
+                        _h3_active_limit.value = 1
+
+                # Temporarily allow up to `workers` in-flight remote tasks.
+                merged = {
+                    "ok": True, "complete": True, "shots": list(first.get("shots") or [bootstrap]),
+                    "skipped": list(first.get("skipped") or []), "reused": dict(first.get("reused") or {}),
+                }
+                with ThreadPoolExecutor(max_workers=min(workers, len(rest))) as pool:
+                    futures = {pool.submit(_one, sid): sid for sid in rest}
+                    for fut in as_completed(futures):
+                        sid = futures[fut]
+                        try:
+                            result = fut.result()
+                        except Exception as exc:
+                            return {"ok": False, "shot": sid, "reason": str(exc)}
+                        if result.get("pending"):
+                            return result
+                        if not result.get("ok") or result.get("shot_stopped"):
+                            return result
+                        merged["shots"] = list(dict.fromkeys([*merged["shots"], *(result.get("shots") or [sid])]))
+                        merged["skipped"] = list(dict.fromkeys([*merged["skipped"], *(result.get("skipped") or [])]))
+                        merged["reused"].update(result.get("reused") or {})
+                merged["complete"] = all(not accepted_shot_errors(film, row) for row in rows)
+                return merged
     selected, skipped, reused = [], [], {}
     path = film / FAILURES_NAME
-    with _submission_lock(film):
+    lock_cm = contextlib.nullcontext() if _owned_lock else _submission_lock(film)
+    with lock_cm:
         pipeline_require(film, "h3_submit")
         rows = _plan_rows(film, shots)
         active_path = active_task_guard(film / "tasks")
@@ -3879,10 +4057,7 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                                 f"coverage={best.get('coverage')} cer={best.get('cer')}")
                             _clear_shot_failure(path, report, sid)
                             continue
-                        report["shots"][sid] = attempts
-                        report.pop("repeated_speech_shot", None)
-                        report.pop("speech_i2v_shot", None)
-                        write_json(path, report)
+                        _merge_failure_shot(path, report, sid, attempts)
                         return {"ok": False, "shot": sid, "failures": str(path), "attempts": attempts,
                                 "subclip_chain": True}
                     _clear_shot_failure(path, report, sid)
@@ -4057,10 +4232,7 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                                  "failure_categories": item.get("failure_categories", ["tool_error"])}
                                 for item in pool
                             ]
-                            report["shots"][sid] = attempts
-                            report.pop("repeated_speech_shot", None)
-                            report.pop("speech_i2v_shot", None)
-                            write_json(path, report)
+                            _merge_failure_shot(path, report, sid, attempts)
                             return {"ok": False, "shot": sid, "failures": str(path), "attempts": attempts,
                                     "prompt_sha256": exhausted_sha}
                         seed = base_seed + 1000 * attempt

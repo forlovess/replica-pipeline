@@ -1145,7 +1145,10 @@ def cmd_generate(args: argparse.Namespace) -> int:
     except ImportError:
         from h3_submit import generate
     film = Path(args.film).resolve()
-    result = generate(film, shots=args.shot, base_seed=args.seed, provider=args.provider)
+    result = generate(
+        film, shots=args.shot, base_seed=args.seed, provider=args.provider,
+        concurrency=getattr(args, "h3_concurrency", None),
+    )
     print(json.dumps(result, ensure_ascii=False))
     if not result["ok"]:
         return 2
@@ -1282,6 +1285,8 @@ def cmd_automation(args: argparse.Namespace) -> int:
                 enable_tts_fallback=bool(getattr(args, "enable_tts_fallback", False)),
                 require_tts=bool(getattr(args, "require_tts", False)),
                 on_stage_cmd=getattr(args, "on_stage_cmd", None),
+                stills_concurrency=getattr(args, "stills_concurrency", None),
+                h3_concurrency=getattr(args, "h3_concurrency", None),
             )
             ok = result["verdict"] in {"PASS", "RUNNING"}
         else:
@@ -1291,9 +1296,11 @@ def cmd_automation(args: argparse.Namespace) -> int:
                 if args.cmd == "make-stills":
                     if cmd_require(argparse.Namespace(film=film, action="stills", shot=None)):
                         return 2
-                    result = automation.make_stills(film, provider=args.provider,
-                                                    attempts=automation.STILL_ATTEMPTS if args.attempts is None
-                                                    else args.attempts)
+                    result = automation.make_stills(
+                        film, provider=args.provider,
+                        attempts=automation.STILL_ATTEMPTS if args.attempts is None else args.attempts,
+                        concurrency=getattr(args, "stills_concurrency", None),
+                    )
                 else:
                     if args.cmd != "beat-sheet" and not beats.script_film(film):
                         raise ValueError("Prepare the source and run beat-sheet for a new script replication film")
@@ -1667,6 +1674,8 @@ def main() -> int:
     p.add_argument("--shot", action="append")
     p.add_argument("--seed", type=int, default=83)
     p.add_argument("--provider", choices=("auto", "codex", "openai"), default="auto")
+    p.add_argument("--h3-concurrency", type=int, default=None,
+                   help="Parallel H3 workers for S02–SN after S01 bootstrap (default 2)")
     p.set_defaults(func=cmd_generate)
 
     p = sub.add_parser("recheck-candidates")
@@ -1747,8 +1756,14 @@ def main() -> int:
             p.add_argument("--on-stage-cmd",
                            help="Optional shell command run on progress events "
                                 "(env: PROGRESS_EVENT/FILM/STAGE/SHOT/STATUS/MESSAGE); failures are ignored")
+            p.add_argument("--stills-concurrency", type=int, default=None,
+                           help="Parallel still generation/review workers after PERSON-LOCK (default 3)")
+            p.add_argument("--h3-concurrency", type=int, default=None,
+                           help="Parallel H3 workers for S02–SN after S01 bootstrap (default 2)")
         if name == "make-stills":
             p.add_argument("--attempts", type=int)
+            p.add_argument("--stills-concurrency", type=int, default=None,
+                           help="Parallel still generation/review workers after PERSON-LOCK (default 3)")
 
     for name in ("night-batch", "batch-autorun"):
         p = sub.add_parser(name, help="Serial overnight autorun queue across multiple films")

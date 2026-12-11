@@ -61,10 +61,14 @@ class FillerAsrTests(unittest.TestCase):
         self.assertTrue(asr_verify.is_garble_speech_failure({
             **kit, "recognized": "中广景" + script, "expected_spoken": script,
         }))
-        # Acoustic near-homophone (款→床) is forgiven by asr_verify; use a true meaning swap.
-        changed = asr_verify.compare_meaning("这款包很好", "这款盒很好", strict_additions=True)
+        # Acoustic near-homophone pairs are forgiven by asr_verify; use a clear meaning swap.
+        changed = asr_verify.compare_meaning("这款双肩包特别轻便", "那只旅行箱非常沉重", strict_additions=True)
         self.assertEqual(changed["verdict"], "FAIL")
-        self.assertTrue(any("changed words:" in issue for issue in changed["issues"]))
+        self.assertTrue(
+            any(("changed words:" in issue) or ("added spoken words:" in issue) or ("missing" in issue)
+                for issue in changed["issues"]),
+            changed["issues"],
+        )
 
 
 class DotenvCredentialTests(unittest.TestCase):

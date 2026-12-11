@@ -874,7 +874,8 @@ def build_assembly_timeline(film: Path, shots: list[dict], *, durations: dict[st
         if abs(length - (end - start)) > 0.1:
             raise ValueError(f"{sid}: visual/audio lengths disagree")
         visuals.append({"shot": sid, "start": offset, "end": offset + length, "duration": length})
-        silent = bool(row.get("silent")) and owner == sid
+        # Planned silent / no-VO: always mux room-null audio so leaked H3 chatter cannot survive Stage 6.
+        silent = (bool(row.get("silent")) or not speech_chars(row.get("spoken") or "")) and owner == sid
         if (audio and audio[-1]["owner"] == owner and not silent and not audio[-1]["silent"]
                 and abs(audio[-1]["audio_out"] - start) <= 0.001):
             audio[-1].update(audio_out=end, end=offset + length)
@@ -979,6 +980,17 @@ def assemble_film(
             src = film / "shots" / f"{sid}.mp4"
             if not src.is_file():
                 raise FileNotFoundError(f"missing shot video: {src}")
+            # Belt-and-suspenders for accept-time silent_voice_strip (idempotent mute).
+            evidence = meaning.get(sid) if isinstance(meaning, dict) else None
+            if isinstance(evidence, dict) and evidence.get("silent_voice_strip"):
+                try:
+                    from .h3_submit import strip_silent_shot_voice
+                except ImportError:
+                    from h3_submit import strip_silent_shot_voice  # type: ignore
+                try:
+                    strip_silent_shot_voice(film, sid, src)
+                except (OSError, subprocess.SubprocessError, FileNotFoundError):
+                    pass
             inputs[str(src.relative_to(film))] = file_sha256(src)
             asr_cand = (Path(asr_dir) / f"{sid}.json") if asr_dir else (film / "qa" / "asr" / f"{sid}.json")
             phrases = _default_phrases_for_shot(film, s)

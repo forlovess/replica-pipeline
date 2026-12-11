@@ -4787,11 +4787,18 @@ def _still_passed(film: Path, shot_id: str) -> bool:
                for item in history)
 
 
-def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATTEMPTS) -> dict:
+def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATTEMPTS,
+                concurrency: int | None = None) -> dict:
     if attempts < 1:
         raise ValueError("Still attempts must be positive")
+    try:
+        from . import runtime_opts
+    except ImportError:
+        import runtime_opts  # type: ignore
+    workers = runtime_opts.stills_concurrency(concurrency)
     path = film / STILL_RUN
     rows = read_strict_json(film / PLAN_NAME)["shots"]
+    ledger_lock = runtime_opts.ledger_lock(film)
     state = pipeline.load(film) if pipeline.film_pipeline(film).is_file() else {}
     repair = state.get("vo_pronunciation_repair", {})
     locked = set(repair["accepted"]) if repair.get("second_repair_shot_id") else set()
@@ -4929,8 +4936,9 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                       "parent_sha256": parent_sha256}
             if binding is not None:
                 record["subclip_still_redraw"] = binding
-            result["history"].append(record)
-            write_json(path, result)
+            with ledger_lock:
+                result["history"].append(record)
+                write_json(path, result)
             try:
                 options = {"parent": parent} if fresh or parent is not None else {}
                 record["generation"] = _draw_still(film, row, kind, fixes, provider=provider, **options)
@@ -4948,7 +4956,8 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                 if count[kind] >= limit or retry == STILL_TOOL_RETRIES:
                     raise StageFailure(str(exc), "tool_error") from exc
             finally:
-                write_json(path, result)
+                with ledger_lock:
+                    write_json(path, result)
 
     records = _reusable_stills(film, rows, result["history"], canon_sid, stable_canon=stable_canon)
     if missing := (locked | placement_locked | outcome_locked) - records.keys():
@@ -4995,10 +5004,10 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
         preserved = set(records) - records_needing_review if redraw else set()
         options = {"historical": {sid: independent[sid] for sid in preserved & independent.keys()}} if independent else {}
         with preserve_still_review_bindings(film, preserved, **options):
-            for row in rows:
+            def _still_one(row: dict) -> None:
                 sid = row["id"]
                 if sid not in redraw and sid not in canon_users:
-                    continue
+                    return
                 feedback = redraw.get(sid, "")
                 record = records.get(sid) if sid not in redraw else None
                 while True:
@@ -5014,7 +5023,8 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                             record["lock_evidence"] = decision
                         if (sid, "first") in previous_candidates:
                             record["worse_edits"] = previous_candidates[sid, "first"]["worse"]
-                        write_json(path, result)
+                        with ledger_lock:
+                            write_json(path, result)
                         if not can_draw_again(sid, "first", decision, exc.categories):
                             raise
                         feedback = decision.get("blocking_issues") or str(exc)
@@ -5022,8 +5032,9 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                     else:
                         remember(record, record["lock_evidence"], final=False)
                         record["status"] = "locks_pass"
-                        records[sid] = record
-                        write_json(path, result)
+                        with ledger_lock:
+                            records[sid] = record
+                            write_json(path, result)
                         try:
                             from . import progress as _progress
                         except ImportError:
@@ -5034,24 +5045,41 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                         reporter = _progress.current() if _progress is not None else None
                         if reporter is not None:
                             try:
-                                reporter.ensure_shot(sid)
-                                reporter.shots[sid]["status"] = "PASS"
-                                reporter.shots[sid]["attempts"] = max(
-                                    int(reporter.shots[sid].get("attempts") or 0),
-                                    int((result.get("attempts") or {}).get(sid, {}).get("first") or 1),
-                                )
-                                idx, total = reporter._shot_progress(sid)
-                                reporter.emit(
-                                    "still_pass",
-                                    stage="4_stills",
-                                    shot=sid,
-                                    status="PASS",
-                                    detail="still locks_pass",
-                                    stdout_line=f"[Stage 4 | {idx}/{total}] {sid} PASS (still) locks_pass",
-                                )
+                                with ledger_lock:
+                                    reporter.ensure_shot(sid)
+                                    reporter.shots[sid]["status"] = "PASS"
+                                    reporter.shots[sid]["attempts"] = max(
+                                        int(reporter.shots[sid].get("attempts") or 0),
+                                        int((result.get("attempts") or {}).get(sid, {}).get("first") or 1),
+                                    )
+                                    idx, total = reporter._shot_progress(sid)
+                                    reporter.emit(
+                                        "still_pass",
+                                        stage="4_stills",
+                                        shot=sid,
+                                        status="PASS",
+                                        detail="still locks_pass",
+                                        stdout_line=f"[Stage 4 | {idx}/{total}] {sid} PASS (still) locks_pass",
+                                    )
                             except Exception:
                                 pass
                         break
+
+            todo = [row for row in rows if row["id"] in redraw or row["id"] in canon_users]
+            # PERSON-LOCK / canon first, then controlled parallel for the rest.
+            canon_rows = [row for row in todo if row["id"] == canon_sid]
+            other_rows = [row for row in todo if row["id"] != canon_sid]
+            for row in canon_rows:
+                _still_one(row)
+            if workers <= 1 or len(other_rows) <= 1:
+                for row in other_rows:
+                    _still_one(row)
+            else:
+                from concurrent.futures import ThreadPoolExecutor, as_completed
+                with ThreadPoolExecutor(max_workers=min(workers, len(other_rows))) as pool:
+                    futures = [pool.submit(_still_one, row) for row in other_rows]
+                    for fut in as_completed(futures):
+                        fut.result()
         geometry = inspect_film_stills(film)
         if not geometry["ok"]:
             failed = [shot for shot in geometry.get("shots", []) if not shot["ok"]]
@@ -5181,7 +5209,8 @@ def _check_expected_cuts(film: Path, expected: int | None) -> None:
 
 
 def _run_stage(film: Path, stage: str, *, source: Path | None, kit: dict | None, provider: str,
-               seed: int, assemble: bool, export_dir: Path | None = None) -> dict | None:
+               seed: int, assemble: bool, export_dir: Path | None = None,
+               stills_concurrency: int | None = None, h3_concurrency: int | None = None) -> dict | None:
     if stage == "1_read_source":
         if not (film / "qa/source.json").is_file():
             if source is None:
@@ -5221,9 +5250,9 @@ def _run_stage(film: Path, stage: str, *, source: Path | None, kit: dict | None,
             for row in plan["shots"]:
                 row["generation_mode"] = beats.SCRIPT_STILL_MODE
             write_json(film / PLAN_NAME, plan)
-        return make_stills(film, provider=provider)
+        return make_stills(film, provider=provider, concurrency=stills_concurrency)
     if stage == "5_h3":
-        result = generate(film, base_seed=seed, provider=provider)
+        result = generate(film, base_seed=seed, provider=provider, concurrency=h3_concurrency)
         if result.get("pending"):
             return result
         if not result["ok"]:
@@ -5439,7 +5468,9 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
             enable_tts_fallback: bool = False,
             require_tts: bool = False,
             on_stage_cmd: str | None = None,
-            progress_reporter=None) -> dict:
+            progress_reporter=None,
+            stills_concurrency: int | None = None,
+            h3_concurrency: int | None = None) -> dict:
     if not 0 <= resume_after < through_stage <= 5 or assemble and through_stage != 5:
         raise ValueError("Invalid autorun stage range")
     try:
@@ -5489,6 +5520,8 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
             enable_tts_fallback=enable_tts_fallback,
             require_tts=require_tts,
             progress=progress,
+            stills_concurrency=stills_concurrency,
+            h3_concurrency=h3_concurrency,
         )
         try:
             verdict = result.get("verdict") if isinstance(result, dict) else None
@@ -5509,7 +5542,8 @@ def _autorun_locked(film: Path, *, source: Path | None, product_kit: Path | None
                     closeness: str | None, selected_beat: str | None, allow_action_swap: bool,
                     presenter_template: Path | None, master_voice_bank: Path | None,
                     export_dir: Path | None, enable_tts_fallback: bool, require_tts: bool,
-                    progress) -> dict:
+                    progress, stills_concurrency: int | None = None,
+                    h3_concurrency: int | None = None) -> dict:
     with run_lock(film / "qa/.autorun.lock"):
         exists = pipeline.film_pipeline(film).is_file()
         state = pipeline.load(film) if exists else pipeline.blank_state(film.name)
@@ -5641,7 +5675,9 @@ def _autorun_locked(film: Path, *, source: Path | None, product_kit: Path | None
                     lookup_used = set()
                     while True:
                         detail = _run_stage(film, stage, source=source, kit=kit, provider=provider, seed=active_seed,
-                                            assemble=assemble, export_dir=export_dir)
+                                            assemble=assemble, export_dir=export_dir,
+                                            stills_concurrency=stills_concurrency,
+                                            h3_concurrency=h3_concurrency)
                         if stage != "5_h3" or not detail or not detail.get("pending"):
                             break
                         shot, reason = detail["shot"], detail["reason"]
