@@ -4426,23 +4426,33 @@ def _write_still_reviews(film: Path, row: dict, provider: str) -> dict:
 def _apply_still_lock_review(film: Path, sid: str, response: dict, evidence: dict,
                              refs: list, size: dict, person: dict) -> None:
     status = evidence["verdict"]
-    path = film / PRODUCT_LOCK_NAME
-    product = read_strict_json(path) if path.is_file() else build_product_lock()
-    product = apply_product_review(film, product, sid, **dict.fromkeys(PRODUCT_FLAGS, True),
-                                   note=response["note"], status=status)
-    mode = response["scale"]["mode"]
-    checked_size = apply_size_review(size, sid, mode={"held": "handheld", "desk": "other"}.get(mode, mode),
-                                     vs_user_spec="match", vs_source_occupancy="n/a", numeric=True,
-                                     refs_used=[p.name for label, p in refs if label in {"size_diagram", "worn_scale_ref"}],
+    try:
+        from . import runtime_opts
+    except ImportError:
+        import runtime_opts  # type: ignore
+    # Serialize read-modify-write of shared PERSON/SIZE/PRODUCT locks across
+    # concurrent Stage 4 workers (otherwise shot entries can be lost → KeyError).
+    with runtime_opts.ledger_lock(film):
+        path = film / PRODUCT_LOCK_NAME
+        product = read_strict_json(path) if path.is_file() else build_product_lock()
+        # Re-read live locks under the film lock so concurrent updates are not clobbered.
+        size = read_strict_json(film / "qa/SIZE-LOCK.json") if (film / "qa/SIZE-LOCK.json").is_file() else size
+        person = read_strict_json(film / "qa/PERSON-LOCK.json") if (film / "qa/PERSON-LOCK.json").is_file() else person
+        product = apply_product_review(film, product, sid, **dict.fromkeys(PRODUCT_FLAGS, True),
+                                       note=response["note"], status=status)
+        mode = response["scale"]["mode"]
+        checked_size = apply_size_review(size, sid, mode={"held": "handheld", "desk": "other"}.get(mode, mode),
+                                         vs_user_spec="match", vs_source_occupancy="n/a", numeric=True,
+                                         refs_used=[p.name for label, p in refs if label in {"size_diagram", "worn_scale_ref"}],
+                                         note=response["note"], status=status, film=film)
+        person = apply_person_review(person, sid, **dict.fromkeys(PERSON_FLAGS, True),
                                      note=response["note"], status=status, film=film)
-    person = apply_person_review(person, sid, **dict.fromkeys(PERSON_FLAGS, True),
-                                 note=response["note"], status=status, film=film)
-    product["shots"][sid].update({flag: response[flag] for flag in PRODUCT_FLAGS})
-    person["shots"][sid].update({flag: response[flag] for flag in PERSON_FLAGS})
-    for path, lock in ((path, product), (film / "qa/SIZE-LOCK.json", checked_size),
-                       (film / "qa/PERSON-LOCK.json", person)):
-        lock["shots"][sid]["evidence"] = evidence
-        write_json(path, lock)
+        product["shots"][sid].update({flag: response[flag] for flag in PRODUCT_FLAGS})
+        person["shots"][sid].update({flag: response[flag] for flag in PERSON_FLAGS})
+        for path, lock in ((path, product), (film / "qa/SIZE-LOCK.json", checked_size),
+                           (film / "qa/PERSON-LOCK.json", person)):
+            lock["shots"][sid]["evidence"] = evidence
+            write_json(path, lock)
 
 
 def _init_person(film: Path, provider: str, *, resume: bool = False) -> None:
