@@ -107,6 +107,65 @@ class CanonAnchorTests(unittest.TestCase):
             self.assertTrue(order.index("done:S01") < order.index("start:S03"))
 
 
+class ConcurrentLockWriteTests(unittest.TestCase):
+    def test_parallel_apply_still_lock_review_keeps_all_shot_entries(self):
+        """PERSON/SIZE lock RMW must not drop peer shots under stills concurrency."""
+        sids = [f"S0{i}" for i in range(1, 6)]
+        response = {
+            "note": "ok",
+            "scale": {"mode": "held"},
+            "features_intact": True,
+            "no_wrong_variant": True,
+            "no_hallucinated_tags": True,
+            "same_person": True,
+            "same_outfit": True,
+            "same_place": True,
+        }
+        evidence = {"verdict": "PASS"}
+        errors: list[BaseException] = []
+
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            still_dir = film / "first-frames" / "h3"
+            still_dir.mkdir(parents=True)
+            for sid in sids:
+                (still_dir / f"{sid}-first.jpg").write_bytes(b"fake-jpeg")
+            _write_json(film / "qa/PERSON-LOCK.json", {"canon_still": "qa/canon_still.jpg", "shots": {}})
+            _write_json(film / "qa/SIZE-LOCK.json", {"shots": {}})
+            _write_json(film / "qa/STILL-PRODUCT-LOCK.json", {"version": 1, "shots": {}})
+
+            def worker(sid: str) -> None:
+                try:
+                    # Stale in-memory snapshots (pre-fix race): each worker starts from empty.
+                    stale_size = {"shots": {}}
+                    stale_person = {"canon_still": "qa/canon_still.jpg", "shots": {}}
+                    automation._apply_still_lock_review(
+                        film, sid, response, evidence, refs=[], size=stale_size, person=stale_person,
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            with mock.patch.object(
+                automation, "check_still_geometry", return_value=(True, {"w": 480, "h": 864}, []),
+            ), mock.patch(
+                "replica_pipeline.still_qa.check_still_geometry",
+                return_value=(True, {"w": 480, "h": 864}, []),
+            ):
+                threads = [threading.Thread(target=worker, args=(sid,)) for sid in sids]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=10)
+
+            self.assertEqual(errors, [])
+            person = json.loads((film / "qa/PERSON-LOCK.json").read_text())
+            size = json.loads((film / "qa/SIZE-LOCK.json").read_text())
+            product = json.loads((film / "qa/STILL-PRODUCT-LOCK.json").read_text())
+            self.assertEqual(sorted(person["shots"]), sids)
+            self.assertEqual(sorted(size["shots"]), sids)
+            self.assertEqual(sorted(product["shots"]), sids)
+
+
 class RunLockStalePidTests(unittest.TestCase):
     def test_stale_pid_is_cleared_and_lock_acquired(self):
         with tempfile.TemporaryDirectory() as directory:
