@@ -9,14 +9,23 @@ from pathlib import Path
 from typing import Any, Iterable
 
 try:
+    from . import artifact_io
     from . import automation
     from . import h3_submit
+    from . import pipeline as film_pipeline
 except ImportError:
+    import artifact_io  # type: ignore
     import automation
     import h3_submit
+    import pipeline as film_pipeline  # type: ignore
 
 
 SOURCE_CANDIDATES = ("source-excerpt.mp4", "source.mp4", "qa/source.mp4")
+BATCH_MANIFEST = "BATCH_MANIFEST.json"
+BATCH_REPORT_JSON = "BATCH_REPORT.json"
+BATCH_REPORT_MD = "BATCH_REPORT.md"
+SKIPPED_CACHED_PASS = "SKIPPED (cached PASS)"
+SKIPPED_PRIOR_FAIL = "SKIPPED (prior FAIL)"
 
 
 def discover_films(paths: Iterable[Path]) -> list[Path]:
@@ -90,19 +99,23 @@ def _rollup_h3_usage(rows: list[dict[str, Any]]) -> dict[str, Any]:
 def _write_reports(out_dir: Path, rows: list[dict[str, Any]], *, started: float) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     h3_usage = _rollup_h3_usage(rows)
+    skipped = sum(1 for row in rows if str(row.get("status", "")).startswith("SKIPPED"))
+    passed = sum(1 for row in rows if row.get("status") == "PASS")
+    failed = sum(1 for row in rows if row.get("status") == "FAIL")
     summary = {
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(started)),
         "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "elapsed_sec": round(time.time() - started, 3),
         "total": len(rows),
-        "passed": sum(1 for row in rows if row.get("status") == "PASS"),
-        "failed": sum(1 for row in rows if row.get("status") == "FAIL"),
+        "passed": passed,
+        "failed": failed,
+        "skipped": skipped,
         "h3_mode": h3_usage.get("h3_mode"),
         "h3_usage": h3_usage,
         "films": rows,
     }
     json_text = h3_submit.redact_secrets(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
-    (out_dir / "BATCH_REPORT.json").write_text(json_text, encoding="utf-8")
+    artifact_io.atomic_write_text(out_dir / BATCH_REPORT_JSON, json_text)
     cost = h3_usage.get("estimated_cost_yuan", "N/A")
     lines = [
         f"# Batch report",
@@ -110,6 +123,7 @@ def _write_reports(out_dir: Path, rows: list[dict[str, Any]], *, started: float)
         f"- total: {summary['total']}",
         f"- passed: {summary['passed']}",
         f"- failed: {summary['failed']}",
+        f"- skipped: {summary['skipped']}",
         f"- elapsed_sec: {summary['elapsed_sec']}",
         f"- h3_mode: {h3_usage.get('h3_mode')}",
         f"- api_submit_count: {h3_usage.get('api_submit_count', 0)}",
@@ -135,8 +149,214 @@ def _write_reports(out_dir: Path, rows: list[dict[str, Any]], *, started: float)
             )
         )
     md = h3_submit.redact_secrets("\n".join(lines) + "\n")
-    (out_dir / "BATCH_REPORT.md").write_text(md, encoding="utf-8")
+    artifact_io.atomic_write_text(out_dir / BATCH_REPORT_MD, md)
     return summary
+
+
+def write_batch_manifest(out_dir: Path, films: list[Path], *, options: dict[str, Any]) -> dict[str, Any]:
+    """Persist batch identity so ``--resume`` can continue without rebuilding the queue."""
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": 1,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "films": [str(Path(f).resolve()) for f in films],
+        "options": options,
+    }
+    artifact_io.atomic_write_json(out_dir / BATCH_MANIFEST, payload)
+    return payload
+
+
+def load_batch_manifest(batch_dir: Path) -> dict[str, Any]:
+    path = Path(batch_dir).resolve() / BATCH_MANIFEST
+    if not path.is_file():
+        raise ValueError(f"night_batch --resume: missing {BATCH_MANIFEST} in {batch_dir}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        raise ValueError(f"night_batch --resume: corrupt {BATCH_MANIFEST}: {exc}") from exc
+    films = data.get("films")
+    if not isinstance(films, list) or not films:
+        raise ValueError(f"night_batch --resume: {BATCH_MANIFEST} has no films")
+    return data
+
+
+def load_prior_batch_rows(batch_dir: Path) -> dict[str, dict[str, Any]]:
+    path = Path(batch_dir).resolve() / BATCH_REPORT_JSON
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    by_film: dict[str, dict[str, Any]] = {}
+    for row in data.get("films") or []:
+        if isinstance(row, dict) and row.get("film"):
+            by_film[str(Path(row["film"]).resolve())] = dict(row)
+    return by_film
+
+
+def export_intact(film: Path, export: str | None = None) -> bool:
+    """True when archived export path exists and passes video integrity."""
+    candidates: list[Path] = []
+    if export:
+        candidates.append(Path(export))
+    receipt = film / "qa" / "assemble-export.json"
+    if receipt.is_file():
+        try:
+            value = read_export_path(receipt)
+            if value:
+                candidates.append(Path(value))
+        except Exception:
+            pass
+    for rel in ("qa/captioned.mp4", "qa/strict-with-bgm.mp4"):
+        candidates.append(film / rel)
+    seen: set[Path] = set()
+    for path in candidates:
+        try:
+            resolved = path.expanduser().resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if not resolved.is_file():
+            continue
+        try:
+            artifact_io.validate_video_file(resolved)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def last_fully_passed_stage(film: Path) -> int:
+    """Return count of leading fully-passed stages in STAGE_ORDER (0–6).
+
+    Used as ``resume_after`` for autorun (skip stages with index < resume_after).
+    """
+    film = Path(film).resolve()
+    if not film_pipeline.film_pipeline(film).is_file():
+        return 0
+    try:
+        state = film_pipeline.load(film)
+    except Exception:
+        return 0
+    stages = state.get("stages") or {}
+    passed = 0
+    for name in film_pipeline.STAGE_ORDER:
+        entry = stages.get(name) or {}
+        if entry.get("status") != "pass":
+            break
+        passed += 1
+    return passed
+
+
+def classify_film_resume(
+    film: Path,
+    prior: dict[str, Any] | None,
+    *,
+    retry_failed: bool,
+    assemble: bool,
+) -> dict[str, Any]:
+    """Decide skip / continue / retry for one film under ``--resume``."""
+    film = Path(film).resolve()
+    prior = prior or {}
+    prior_status = str(prior.get("status") or "")
+    export = prior.get("export")
+
+    if prior_status == "PASS" or prior_status.startswith("SKIPPED (cached"):
+        if export_intact(film, export if isinstance(export, str) else None):
+            return {
+                "action": "skip_pass",
+                "status": SKIPPED_CACHED_PASS,
+                "reason": "cached PASS",
+                "export": export or prior.get("export"),
+                "resume_after": None,
+            }
+        # Corrupt/missing export → treat as incomplete and continue.
+
+    if prior_status == "FAIL" or prior_status.startswith("SKIPPED (prior"):
+        if not retry_failed:
+            return {
+                "action": "skip_fail",
+                "status": SKIPPED_PRIOR_FAIL,
+                "reason": prior.get("reason") or "prior FAIL",
+                "failure_stage": prior.get("failure_stage") or prior.get("stage"),
+                "export": export,
+                "resume_after": None,
+            }
+        return {
+            "action": "retry",
+            "status": "pending",
+            "reason": "retry-failed",
+            "resume_after": 0,
+        }
+
+    # Mid-run / pending / unknown: resume from next unfinished stage.
+    passed = last_fully_passed_stage(film)
+    # Cap at stage-5 index for autorun resume_after (< through_stage).
+    resume_after = min(passed, 4)
+    if assemble and passed >= 5:
+        # Stage 5 done but assemble incomplete — continue with assemble path.
+        resume_after = 4
+    return {
+        "action": "continue",
+        "status": "pending",
+        "reason": f"resume after stage index {resume_after}",
+        "resume_after": resume_after,
+    }
+
+
+def prepare_film_for_resume(film: Path, *, action: str) -> None:
+    """Clear stale locks / leftover temps; optionally reset failed stage state."""
+    film = Path(film).resolve()
+    artifact_io.cleanup_leftover_tmps(film)
+    lock = film / "qa" / ".autorun.lock"
+    try:
+        automation.clear_stale_run_lock(lock)
+    except Exception:
+        pass
+    # Drop abandoned lock file when pid marker is gone.
+    pid = Path(str(lock) + ".pid")
+    if lock.exists() and not pid.is_file():
+        try:
+            lock.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if action == "retry" and film_pipeline.film_pipeline(film).is_file():
+        try:
+            state = film_pipeline.load(film)
+        except Exception:
+            return
+        stages = state.get("stages") or {}
+        for name, entry in stages.items():
+            if isinstance(entry, dict) and entry.get("status") == "fail":
+                entry["status"] = "pending"
+                entry.pop("note", None)
+        for name in film_pipeline.STAGE_ORDER:
+            entry = stages.get(name) or {}
+            if entry.get("status") != "pass":
+                state["current"] = name
+                break
+        try:
+            film_pipeline.save(film, state)
+        except Exception:
+            pass
+        # Clear inflight markers on FAIL shots so retry can resubmit cleanly when reclaim fails.
+        tasks = film / "tasks"
+        if tasks.is_dir():
+            for taskf in tasks.glob("*.task.json"):
+                try:
+                    task = json.loads(taskf.read_text(encoding="utf-8"))
+                except (OSError, ValueError, TypeError):
+                    continue
+                if task.get("acceptance") == "FAIL" or task.get("state") in h3_submit.FAILURE_STATES:
+                    task.pop("inflight_job_id", None)
+                    try:
+                        artifact_io.atomic_write_json(taskf, task)
+                    except Exception:
+                        pass
 
 
 def _best_effort_shots(film: Path) -> list[str]:
@@ -270,8 +490,15 @@ def batch_autorun(
     h3_endpoints: str | list[str] | None = None,
     h3_mode: str | None = None,
     h3_batch_slots: int | None = None,
+    resume: Path | str | None = None,
+    retry_failed: bool = False,
 ) -> dict[str, Any]:
-    """Run autorun across films; optionally overlap Stage 1–4 prefetch / Stage 5 / Stage 6."""
+    """Run autorun across films; optionally overlap Stage 1–4 prefetch / Stage 5 / Stage 6.
+
+    ``resume`` points at an existing batch directory (with BATCH_MANIFEST.json). It continues
+    from interrupt points without wiping or rebuilding the batch. ``retry_failed`` (with resume)
+    re-runs films previously marked FAIL.
+    """
     try:
         from . import runtime_opts
     except ImportError:
@@ -288,9 +515,56 @@ def batch_autorun(
     )
     resolved_concurrency = profile["h3_concurrency"]
     resolved_slots = profile["h3_batch_slots"]
-    queue = discover_films(films)
+
+    resume_dir: Path | None = Path(resume).expanduser().resolve() if resume else None
+    prior_rows: dict[str, dict[str, Any]] = {}
+    film_plans: list[dict[str, Any]] | None = None
+    if resume_dir is not None:
+        if not resume_dir.is_dir():
+            raise ValueError(f"night_batch --resume: not a directory: {resume_dir}")
+        # Never wipe/rebuild: clean leftover temps only, keep manifest + reports.
+        artifact_io.cleanup_leftover_tmps(resume_dir)
+        manifest = load_batch_manifest(resume_dir)
+        prior_rows = load_prior_batch_rows(resume_dir)
+        queue = [Path(p).expanduser().resolve() for p in manifest["films"]]
+        # Prefer options captured at original batch start when CLI left them default-ish.
+        saved = manifest.get("options") if isinstance(manifest.get("options"), dict) else {}
+        if closeness is None and saved.get("closeness") is not None:
+            closeness = saved.get("closeness")
+        report_dir = resume_dir
+        film_plans = []
+        for film in queue:
+            plan = classify_film_resume(
+                film, prior_rows.get(str(film)), retry_failed=retry_failed, assemble=assemble,
+            )
+            prepare_film_for_resume(film, action=plan["action"])
+            film_plans.append(plan)
+    else:
+        queue = discover_films(films)
     if not queue:
         raise ValueError("night_batch: no runnable film directories found")
+
+    report_root = Path(report_dir) if report_dir is not None else (
+        resume_dir if resume_dir is not None else Path(queue[0]).resolve().parent
+    )
+    write_batch_manifest(
+        report_root,
+        queue,
+        options={
+            "assemble": assemble,
+            "through_stage": through_stage,
+            "overlap_stages": overlap_stages,
+            "h3_mode": profile["h3_mode"],
+            "h3_concurrency": resolved_concurrency,
+            "h3_batch_slots": resolved_slots,
+            "closeness": closeness,
+            "seed": seed,
+            "provider": provider,
+            "retry_failed": bool(retry_failed),
+            "resume": bool(resume_dir),
+        },
+    )
+
     common = _autorun_kwargs(
         product_kit=product_kit,
         provider=provider,
@@ -312,16 +586,29 @@ def batch_autorun(
             queue,
             assemble=assemble,
             through_stage=through_stage,
-            report_dir=report_dir,
+            report_dir=report_root,
+            film_plans=film_plans,
             **common,
         )
     return _batch_overlap(
         queue,
         assemble=assemble,
-        report_dir=report_dir,
+        report_dir=report_root,
         h3_batch_slots=resolved_slots,
+        film_plans=film_plans,
         **common,
     )
+
+
+def _apply_skip_plan(row: dict[str, Any], plan: dict[str, Any]) -> None:
+    row["status"] = plan.get("status") or SKIPPED_CACHED_PASS
+    row["verdict"] = "SKIPPED"
+    row["reason"] = plan.get("reason") or row.get("reason")
+    row["failure_stage"] = plan.get("failure_stage")
+    row["stage"] = plan.get("failure_stage") or "skipped"
+    if plan.get("export"):
+        row["export"] = plan["export"]
+    row["elapsed_sec"] = 0.0
 
 
 def _batch_serial(
@@ -330,6 +617,7 @@ def _batch_serial(
     assemble: bool,
     through_stage: int,
     report_dir: Path | None,
+    film_plans: list[dict[str, Any]] | None = None,
     **common: Any,
 ) -> dict[str, Any]:
     """Original whole-film serial queue (also used by --no-overlap-stages)."""
@@ -348,7 +636,29 @@ def _batch_serial(
         film = Path(film).resolve()
         t0 = time.time()
         row = _blank_row(film)
+        plan = (film_plans[index] if film_plans and index < len(film_plans) else None) or {}
+        action = plan.get("action")
+        if action in {"skip_pass", "skip_fail"}:
+            _apply_skip_plan(row, plan)
+            try:
+                batch_progress.film_start(index, film, role="SKIPPED")
+                batch_progress.film_done(
+                    index, film, status=row["status"], elapsed_s=0.0,
+                    detail=row.get("reason") or "",
+                )
+            except Exception:
+                pass
+            rows.append(row)
+            with report_lock:
+                _write_reports(report_root, rows + [
+                    {**_blank_row(Path(f).resolve()), "status": "pending"}
+                    for f in queue[len(rows):]
+                ], started=started)
+            continue
         film_progress = batch_progress.film_start(index, film, role="RUNNING")
+        resume_after = int(plan.get("resume_after") or 0)
+        if resume_after >= through_stage:
+            resume_after = max(0, through_stage - 1)
         try:
             source = _default_source(film)
             result = automation.autorun(
@@ -356,6 +666,7 @@ def _batch_serial(
                 source=source,
                 assemble=assemble,
                 through_stage=through_stage,
+                resume_after=resume_after,
                 progress_reporter=film_progress,
                 **common,
             )
@@ -391,6 +702,7 @@ def _batch_overlap(
     assemble: bool,
     report_dir: Path | None,
     h3_batch_slots: int = 1,
+    film_plans: list[dict[str, Any]] | None = None,
     **common: Any,
 ) -> dict[str, Any]:
     """Producer-consumer overlap: prefetch 1–4 | Stage 5 (up to h3_batch_slots) | async Stage 6.
@@ -410,6 +722,9 @@ def _batch_overlap(
     rows: list[dict[str, Any]] = [_blank_row(Path(film).resolve()) for film in queue]
     for row in rows:
         row["status"] = "pending"
+    plans = list(film_plans or [{} for _ in queue])
+    while len(plans) < len(queue):
+        plans.append({})
     rows_lock = threading.Lock()
     slots = max(1, int(h3_batch_slots or 1))
     h3_slot = threading.Semaphore(slots)
@@ -419,8 +734,35 @@ def _batch_overlap(
             snapshot = [dict(row) for row in rows]
         _write_reports(report_root, snapshot, started=started)
 
+    # Apply cached PASS / prior FAIL skips before scheduling work.
+    for index, plan in enumerate(plans):
+        if plan.get("action") in {"skip_pass", "skip_fail"}:
+            with rows_lock:
+                _apply_skip_plan(rows[index], plan)
+            try:
+                film = Path(queue[index]).resolve()
+                batch_progress.film_start(index, film, role="SKIPPED")
+                batch_progress.film_done(
+                    index, film, status=rows[index]["status"], elapsed_s=0.0,
+                    detail=rows[index].get("reason") or "",
+                )
+            except Exception:
+                pass
+    publish_reports()
+
     def run_prefetch(index: int, film: Path) -> dict[str, Any]:
         film = Path(film).resolve()
+        plan = plans[index] if index < len(plans) else {}
+        action = plan.get("action")
+        if action in {"skip_pass", "skip_fail"}:
+            return {"verdict": "SKIPPED", "skip": True}
+        resume_after = int(plan.get("resume_after") or 0)
+        # Stages 1–4 already green → skip prefetch; H3 path will continue mid-Stage 5.
+        if resume_after >= 4:
+            batch_progress.film_start(index, film, role="READY")
+            batch_progress.set_film_role(index, "READY", stage="5_h3",
+                                        detail="resume · stages 1–4 cached")
+            return {"verdict": "PASS", "skipped_prefetch": True, "resume_after": resume_after}
         reporter = batch_progress.film_start(index, film, role="PREFETCH")
         batch_progress.set_film_role(index, "PREFETCH", stage="1_read_source",
                                      detail="Stage 1–4 prefetching")
@@ -431,7 +773,7 @@ def _batch_overlap(
                 source=_default_source(film),
                 assemble=False,
                 through_stage=4,
-                resume_after=0,
+                resume_after=min(resume_after, 3),
                 progress_reporter=reporter,
                 **common,
             )
@@ -470,13 +812,16 @@ def _batch_overlap(
         film = Path(film).resolve()
         reporter = batch_progress.attach_reporter(index, film, role="H3")
         batch_progress.set_film_role(index, "H3", stage="5_h3", detail="Stage 5 H3")
+        plan = plans[index] if index < len(plans) else {}
+        resume_after = int(plan.get("resume_after") or 4)
+        resume_after = min(max(resume_after, 4), 4) if resume_after >= 4 else 4
         try:
             return automation.autorun(
                 film,
                 source=_default_source(film),
                 assemble=False,
                 through_stage=5,
-                resume_after=4,
+                resume_after=resume_after,
                 progress_reporter=reporter,
                 **common,
             )
@@ -579,6 +924,8 @@ def _batch_overlap(
             else:
                 next_prefetch = None
 
+            if prefetch_result.get("skip"):
+                continue
             if prefetch_result.get("verdict") != "PASS":
                 # Prefetch FAIL already recorded; do not touch the live H3 film.
                 continue

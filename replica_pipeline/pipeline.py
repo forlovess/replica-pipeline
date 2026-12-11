@@ -1228,6 +1228,14 @@ def cmd_night_batch(args: argparse.Namespace) -> int:
     if args.parent:
         films.extend(Path(p) for p in args.parent)
     endpoints = getattr(args, "h3_endpoints", None)
+    resume = getattr(args, "batch_resume", None)
+    if resume is None:
+        resume = getattr(args, "resume_batch", None)
+    retry_failed = bool(getattr(args, "retry_failed", False))
+    if retry_failed and not resume:
+        raise SystemExit("night_batch: --retry-failed requires --resume PATH")
+    if not resume and not films and not args.parent:
+        raise SystemExit("night_batch: provide film paths / --parent, or --resume PATH")
     result = batch_autorun(
         films,
         product_kit=Path(args.product_kit) if args.product_kit else None,
@@ -1250,8 +1258,11 @@ def cmd_night_batch(args: argparse.Namespace) -> int:
         h3_endpoints=endpoints,
         h3_mode=getattr(args, "h3_mode", None),
         h3_batch_slots=getattr(args, "h3_batch_slots", None),
+        resume=Path(resume) if resume else None,
+        retry_failed=retry_failed,
     )
     print(json.dumps({"passed": result["passed"], "failed": result["failed"],
+                      "skipped": result.get("skipped", 0),
                       "total": result["total"], "elapsed_sec": result["elapsed_sec"]},
                      ensure_ascii=False))
     return 0 if result["failed"] == 0 else 2
@@ -1848,6 +1859,11 @@ def main() -> int:
         p.add_argument("--h3-endpoints", default=None,
                        help="Comma-separated local H3 base URLs for least-inflight multi-node pool "
                             "(env H3_LOCAL_ENDPOINTS / H3_ENDPOINTS); online uses H3_ONLINE_BASE_URL")
+        p.add_argument("--resume", dest="batch_resume", metavar="PATH", default=None,
+                       help="Resume an existing batch directory (reads BATCH_MANIFEST.json + "
+                            "per-film progress; does not wipe/rebuild)")
+        p.add_argument("--retry-failed", action="store_true", default=False,
+                       help="With --resume: also rerun films previously marked FAIL (default: skip)")
         p.set_defaults(func=cmd_night_batch)
 
     p = sub.add_parser("extract-bgm")

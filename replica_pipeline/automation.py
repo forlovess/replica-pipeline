@@ -4344,7 +4344,14 @@ def _draw_still(film: Path, row: dict, kind: str, feedback: str, *, provider: st
             shutil.copyfile(normalized, work / "archive.jpg")
             (work / "archive.jpg").replace(archive)
             evidence.update(archive_path=str(archive.relative_to(film)), still_sha256=file_sha256(archive))
-            normalized.replace(still)
+            # Atomic still publish: .tmp → JPEG/PNG integrity → os.replace.
+            try:
+                from . import artifact_io
+            except ImportError:
+                import artifact_io  # type: ignore
+            artifact_io.publish_file(
+                normalized, still, validate=artifact_io.validate_image_file, copy=True,
+            )
         except ERRORS as exc:
             raise StageFailure(str(exc), "tool_error", evidence=evidence) from exc
     return evidence

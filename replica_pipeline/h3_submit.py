@@ -29,7 +29,7 @@ from uuid import uuid4
 _h3_active_limit = threading.local()
 
 try:
-    from . import asr_verify, beats, review_policy, subclip_plan
+    from . import artifact_io, asr_verify, beats, review_policy, subclip_plan
     from .asr_verify import ASRToolError, CJK, validate_meaning_lock_data, verify_shot_meaning, write_meaning
     from .candidates import CANDIDATES_DIR, archive_current_shot, cache_candidate_asr, load_candidates, save_candidates
     from .config import MAX_SHOT_SEC, MIN_SHOT_SEC, motion_config, parse_h3_size
@@ -53,6 +53,7 @@ try:
         voice_lock_dir, voice_lock_path, voice_requirements,
     )
 except ImportError:  # flat `_pipeline/` on disk
+    import artifact_io  # type: ignore
     import asr_verify, beats, review_policy, subclip_plan
     from asr_verify import ASRToolError, CJK, validate_meaning_lock_data, verify_shot_meaning, write_meaning
     from candidates import CANDIDATES_DIR, archive_current_shot, cache_candidate_asr, load_candidates, save_candidates
@@ -643,6 +644,146 @@ def should_skip_online_submit(state: dict, *, prompt_sha256: str | None = None,
             if saved.get("width") != h3_size.get("width") or saved.get("height") != h3_size.get("height"):
                 return False
     return True
+
+
+def compute_request_hash(state: dict) -> str:
+    """Stable hash of stills + prompt + generation params for inflight reclaim."""
+    size = state.get("h3_size") if isinstance(state.get("h3_size"), dict) else {}
+    blob = {
+        "prompt_sha256": state.get("prompt_sha256") or state.get("speech_prompt_sha256"),
+        "image_sha256": state.get("image_sha256"),
+        "voice_sha256": state.get("voice_sha256"),
+        "seed": state.get("seed"),
+        "duration_requested": state.get("duration_requested"),
+        "width": state.get("width") or size.get("width"),
+        "height": state.get("height") or size.get("height"),
+        "mode": state.get("mode") or (state.get("generation_mode") or {}).get("mode"),
+        "generation_mode": (state.get("generation_mode") or {}).get("mode")
+        if isinstance(state.get("generation_mode"), dict) else state.get("generation_mode"),
+    }
+    return hashlib.sha256(json.dumps(blob, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+def clear_inflight_job(state: dict) -> dict:
+    for key in ("inflight_job_id", "inflight_endpoint", "inflight_key_index",
+                "inflight_h3_mode", "inflight_request_hash", "inflight_submitted_at"):
+        state.pop(key, None)
+    return state
+
+
+def persist_inflight_job(state: dict, *, job_id: str, endpoint: str | None = None,
+                         key_index: int | None = None, h3_mode: str | None = None,
+                         request_hash: str | None = None) -> dict:
+    """Record reclaimable in-flight H3 job BEFORE polling starts."""
+    state["inflight_job_id"] = str(job_id)
+    if endpoint:
+        state["inflight_endpoint"] = endpoint
+        state["h3_endpoint"] = endpoint
+    if key_index is not None:
+        state["inflight_key_index"] = int(key_index)
+        state["key_index"] = int(key_index)
+    mode = h3_mode
+    if mode is None:
+        try:
+            from . import runtime_opts
+        except ImportError:
+            import runtime_opts  # type: ignore
+        mode = runtime_opts.h3_mode()
+    state["inflight_h3_mode"] = mode
+    state["h3_mode"] = mode
+    state["inflight_request_hash"] = request_hash or compute_request_hash(state)
+    state["request_hash"] = state["inflight_request_hash"]
+    state["inflight_submitted_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    state.setdefault("submitted_at", state["inflight_submitted_at"])
+    return state
+
+
+def query_remote_job_status(job_id: str, *, key: str, base: str,
+                            key_index: int | None = None) -> str:
+    """Return uppercased remote status or NOT_FOUND / ERROR."""
+    endpoint = "/v1/videos/" + str(job_id)
+    kwargs = {"timeout": 40, "base": base}
+    if key_index is not None:
+        kwargs["key_index"] = key_index
+    try:
+        raw = json.loads(req(key, endpoint, **kwargs))
+        obj = raw.get("data") or raw
+        status = str(obj.get("status", "")).upper()
+        return status or "NOT_FOUND"
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return "NOT_FOUND"
+        return "ERROR"
+    except (OSError, ValueError, TypeError, AttributeError):
+        return "ERROR"
+
+
+def reclaim_inflight_job(state: dict, *, current_hash: str | None = None) -> str:
+    """Try to reclaim a persisted inflight_job_id.
+
+    Returns one of: ``reattach`` (poll existing), ``completed`` (download ready),
+    ``resubmit`` (clear and submit again), ``none`` (no inflight to reclaim).
+    """
+    job_id = state.get("inflight_job_id") or state.get("task_id")
+    if not job_id or state.get("acceptance") == "PASS":
+        return "none"
+    expected = state.get("inflight_request_hash") or state.get("request_hash")
+    actual = current_hash or compute_request_hash(state)
+    if expected and actual and expected != actual:
+        clear_inflight_job(state)
+        if state.get("task_id") == job_id and state.get("state") not in SUCCESS_STATES | {"NEEDS_ACCEPTANCE", "DOWNLOADED"}:
+            state.pop("task_id", None)
+        return "resubmit"
+    # Prefer original endpoint / mode / key.
+    base = state.get("inflight_endpoint") or state.get("h3_endpoint")
+    key_index = state.get("inflight_key_index")
+    if key_index is None:
+        key_index = state.get("key_index")
+    try:
+        from . import runtime_opts
+    except ImportError:
+        import runtime_opts  # type: ignore
+    mode = state.get("inflight_h3_mode") or state.get("h3_mode") or runtime_opts.h3_mode()
+    if mode == "online":
+        idx, key, online_base = acquire_online_credentials()
+        base = base or online_base
+        try:
+            status = query_remote_job_status(
+                str(job_id), key=key, base=base,
+                key_index=int(key_index) if isinstance(key_index, int) else idx,
+            )
+        finally:
+            release_online_credentials(idx)
+    else:
+        key = api_key()
+        pool = endpoint_pool()
+        if isinstance(base, str) and base.strip():
+            h3_base = pool.acquire_existing(base)
+        else:
+            h3_base = pool.acquire()
+            base = h3_base
+        try:
+            status = query_remote_job_status(str(job_id), key=key, base=h3_base)
+        finally:
+            pool.release(h3_base)
+    if status in SUCCESS_STATES:
+        state["task_id"] = str(job_id)
+        state["state"] = status
+        state["h3_endpoint"] = base
+        return "completed"
+    if status in {"QUEUED", "RUNNING", "PENDING", "PROCESSING", "SUBMITTED"} or (
+            status and status not in FAILURE_STATES | {"NOT_FOUND", "ERROR"}
+    ):
+        state["task_id"] = str(job_id)
+        state["state"] = status if status not in {"", "ERROR"} else "SUBMITTED"
+        state["h3_endpoint"] = base
+        return "reattach"
+    # FAILED / NOT_FOUND / ERROR → clear and resubmit.
+    clear_inflight_job(state)
+    if state.get("task_id") == job_id:
+        state.pop("task_id", None)
+    state["state"] = "SUBMITTING"
+    return "resubmit"
 
 
 MAX_ATTEMPTS = 3  # tightened from 4: ordinary shots / subclips get 3 content takes
@@ -2310,7 +2451,12 @@ def _masked_beat_motion(film: Path, meta: dict, output: Path) -> Path:
 
 
 def _save_task(path: Path, state: dict) -> None:
-    write_json(path, state)
+    """Atomic task.json write (temp → integrity → os.replace)."""
+    try:
+        artifact_io.atomic_write_json(path, state)
+    except Exception:
+        # Fall back to legacy write_json if adjacent .tmp publish fails on exotic FS.
+        write_json(path, state)
 
 
 def _saved_generic_carry(state: dict) -> bool:
@@ -2881,6 +3027,7 @@ def _finish_acceptance(film: Path, shot: str, state: dict, role: str, bootstrap:
     state.update(state="DOWNLOADED", acceptance="PASS", file=str(film / "shots" / f"{shot}.mp4"))
     if not state.get("audio_source"):
         state["audio_source"] = "h3"
+    clear_inflight_job(state)
     _save_task(film / "tasks" / f"{shot}.task.json", state)
     try:
         from .automation import mark_shot_passed
@@ -3149,6 +3296,16 @@ def _accept_attempt(film: Path, shot: str, provider: str) -> None:
         raise
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         raise AttemptFailed(str(exc)) from exc
+    # Clear reclaimable inflight marker after final acceptance.
+    taskf = film / "tasks" / f"{shot}.task.json"
+    if taskf.is_file():
+        try:
+            state = read_strict_json(taskf)
+        except (OSError, ValueError, TypeError):
+            return
+        if state.get("acceptance") == "PASS":
+            clear_inflight_job(state)
+            _save_task(taskf, state)
 
 
 def _submit_and_download(film: Path, row: dict, taskf: Path, video: Path, state: dict,
@@ -3163,9 +3320,28 @@ def _submit_and_download(film: Path, row: dict, taskf: Path, video: Path, state:
         import runtime_opts  # type: ignore
     mode = runtime_opts.h3_mode()
     state["h3_mode"] = mode
+    # Ensure request_hash is present for inflight reclaim matching.
+    if not state.get("request_hash"):
+        state["request_hash"] = compute_request_hash(state)
+    # Reclaim a previously submitted job before spending another submit.
+    if state.get("acceptance") != "PASS" and (
+            state.get("inflight_job_id") or (state.get("task_id") and payload is None)
+    ):
+        outcome = reclaim_inflight_job(state, current_hash=state.get("request_hash"))
+        _save_task(taskf, state)
+        if outcome == "resubmit":
+            # Cleared; fall through to fresh submit when payload is provided.
+            pass
+        elif outcome in {"reattach", "completed"}:
+            # Force poll/download path; do not POST again.
+            payload = None
+            log(shot, "INFLIGHT_RECLAIM", outcome, state.get("task_id"), state.get("h3_endpoint"))
     key_index: int | None = None
     if mode == "online":
         key_index, key, h3_base = acquire_online_credentials()
+        # Prefer original endpoint recorded for reclaim when present.
+        if isinstance(state.get("h3_endpoint"), str) and state["h3_endpoint"].strip():
+            h3_base = state["h3_endpoint"]
         state["h3_endpoint"] = h3_base
         state["key_index"] = key_index  # redacted index only — never the secret
         persist_usage_to_task(state, extra={"key_index": key_index, "h3_mode": mode})
@@ -3179,7 +3355,7 @@ def _submit_and_download(film: Path, row: dict, taskf: Path, video: Path, state:
             release_online_credentials(key_index)
     key = api_key()
     pool = endpoint_pool()
-    existing = state.get("h3_endpoint")
+    existing = state.get("h3_endpoint") or state.get("inflight_endpoint")
     if isinstance(existing, str) and existing.strip():
         h3_base = pool.acquire_existing(existing)
     else:
@@ -3280,8 +3456,16 @@ def _submit_and_download_on_base(film: Path, row: dict, taskf: Path, video: Path
         if key_index is not None:
             state["key_index"] = key_index
         persist_usage_to_task(state)
+        # Persist reclaimable inflight_job_id BEFORE polling (save compute/API $ on resume).
+        persist_inflight_job(
+            state,
+            job_id=str(state["task_id"]),
+            endpoint=h3_base,
+            key_index=key_index,
+            request_hash=state.get("request_hash") or compute_request_hash(state),
+        )
         _save_task(taskf, state)
-        log(shot, "SUBMITTED", state["task_id"], state["generation_mode"]["mode"], h3_base,
+        log(shot, "SUBMITTED", state["task_id"], state.get("generation_mode", {}).get("mode"), h3_base,
             f"key_index={key_index}" if key_index is not None else "")
 
     if not isinstance(state.get("poll_started_epoch"), (int, float)):
@@ -3328,10 +3512,22 @@ def _submit_and_download_on_base(film: Path, row: dict, taskf: Path, video: Path
                 raise AttemptFailed(f"Remote failure: {json.dumps(obj, ensure_ascii=False)[:700]}")
         if status in SUCCESS_STATES or recovered:
             content = recovered or req(key, endpoint + "/file", **file_kwargs)
-            part = video.with_suffix(".part")
-            part.write_bytes(content)
-            trim = _normalize_beat_download(film, row, part, state["task_id"]) if normalize else {}
-            part.replace(video)
+            # Atomic publish: .tmp → ffprobe integrity → os.replace (no half-corrupt .mp4).
+            tmp = Path(str(video) + ".tmp")
+            try:
+                with open(tmp, "wb") as handle:
+                    handle.write(content)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                trim = _normalize_beat_download(film, row, tmp, state["task_id"]) if normalize else {}
+                artifact_io.validate_video_file(tmp)
+                os.replace(tmp, video)
+            except Exception:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
             if recovered:
                 state["recovered_from_comfy"] = True
             duration = float(state.get("duration_requested") or row.get("sec") or 0)
@@ -3418,6 +3614,20 @@ def _run(
             archive_current_shot(film, shot, note="h3 completed download")
         return 0
 
+    # Stage 5 resume: reclaim inflight_job_id before building a new submit payload.
+    if (not reroll and state.get("acceptance") != "PASS" and state.get("inflight_job_id")
+            and not video.is_file()):
+        if not state.get("request_hash"):
+            state["request_hash"] = compute_request_hash(state)
+        outcome = reclaim_inflight_job(state, current_hash=state.get("request_hash"))
+        _save_task(taskf, state)
+        log(shot, "INFLIGHT_RECLAIM", outcome, state.get("task_id") or state.get("inflight_job_id"))
+        if outcome == "resubmit":
+            # Job gone — drop active ids so payload rebuild + fresh submit below can run.
+            for key in ("task_id", "state", "poll_started_epoch", "error", "terminal_error"):
+                state.pop(key, None)
+            _save_task(taskf, state)
+
     payload = None
     if not state.get("task_id") and state.get("state") not in {"SUBMITTING", "UNCERTAIN_SUBMIT"}:
         if submission is None:
@@ -3470,6 +3680,7 @@ def _run(
             usage_stats().record_business_qc_retry(1)
         state = {**meta, "state": "SUBMITTING", "shot": shot, "duration_requested": duration, "seed": seed,
                  "generation": generation, "task_id": None, "submitted_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+        state["request_hash"] = compute_request_hash(state)
         if "beat_input_binding" in meta and "speech_i2v" not in meta:
             # Only the first acceptance of a newly submitted take can supply retry evidence.
             state["track_speech_failure"] = True

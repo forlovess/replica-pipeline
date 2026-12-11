@@ -1790,6 +1790,10 @@ def qc_assembled_film(film: Path, *, video: Path | None = None,
 def export_assembled_film(film: Path, export_dir: Path | None = None, *,
                           video: Path | None = None, name: str | None = None) -> Path:
     """Copy QC-passed deliverable into the export pool with a compliance-safe filename."""
+    try:
+        from . import artifact_io
+    except ImportError:
+        import artifact_io  # type: ignore
     film = Path(film)
     video = Path(video) if video is not None else film / "qa" / "captioned.mp4"
     export_dir = Path(export_dir) if export_dir is not None else film.parent / "exports"
@@ -1797,7 +1801,11 @@ def export_assembled_film(film: Path, export_dir: Path | None = None, *,
     stem = sanitize_export_name(name or film.name, fallback=film.name or "film")
     destination = export_dir / f"{stem}.mp4"
     if destination.resolve() != video.resolve():
-        shutil.copy2(video, destination)
+        artifact_io.publish_file(
+            video, destination, validate=artifact_io.validate_video_file, copy=True,
+        )
+    else:
+        artifact_io.validate_video_file(destination)
     receipt = {
         "film": str(film),
         "source": str(video),
@@ -1805,8 +1813,7 @@ def export_assembled_film(film: Path, export_dir: Path | None = None, *,
         "exported_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "sha256": file_sha256(destination),
     }
-    (film / "qa" / "assemble-export.json").write_text(
-        json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
+    artifact_io.atomic_write_json(film / "qa" / "assemble-export.json", receipt)
     return destination
 
 
