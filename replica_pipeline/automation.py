@@ -2894,6 +2894,11 @@ def _split_subclip_shot(film: Path, state: dict, row: dict, *, provider: str) ->
         "part's spoken meaning (wear/carry, touch/point a surface detail, open/reveal a compartment, "
         "adjust a fit control, or tilt/turn for a new face). Do not let later parts inherit Part 1's vague "
         "hold/display/static pose or a talking-head standstill. "
+        "Respect the product's physical structure: never invent straps, relocate hardware, change strap count, "
+        "or force a carry mode the product does not support (for a pure dual-shoulder backpack, forbid "
+        "one-shoulder/sling actions; prefer dual-strap wear, top-handle lift, dual-strap adjust, or front detail touch). "
+        "Keep dual-backpack parts front-facing or three-quarter; do not rotate into a rear-only buckle close-up "
+        "that loses the decorated front and invents a different carry silhouette. "
         "Keep the presenter, product, camera framing and setting continuous throughout. "
         "Describe no cuts or media tags in the jobs. Part 1 starts from the shot's opening still. "
         "Each later part starts directly from the preceding part's final visual state, supplied as <Picture 1>. "
@@ -2904,7 +2909,8 @@ def _split_subclip_shot(film: Path, state: dict, row: dict, *, provider: str) ->
     response, raw = ask(film, sid, "subclip-split", [still] if still.is_file() else [], prompt,
                         SUBCLIP_SPLIT_SCHEMA, provider, subclip_plan.evidence_inputs(row, binding, plan_sha))
     try:
-        parts = subclip_plan.validate_parts(row, subclip_plan.ensure_interaction_jobs(response["parts"]))
+        parts = subclip_plan.validate_parts(
+            row, subclip_plan.ensure_interaction_jobs(response["parts"], film=film, row=row))
     except ValueError:
         return False
     if file_sha256(path) != plan_sha or subclip_plan.shot_binding(film, row) != binding:

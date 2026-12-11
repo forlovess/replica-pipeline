@@ -28,6 +28,7 @@
     "captions": {"severity": "blocking"},
     "impossible_contact": {"severity": "blocking"},
     "low_motion_loop": {"severity": "blocking"},
+    "structure_hallucination": {"severity": "blocking"},
     "product_not_visible": {"severity": "blocking"},
     "added_presenter": {"severity": "blocking"},
     "still_geometry": {"severity": "blocking", "deterministic_only": true},

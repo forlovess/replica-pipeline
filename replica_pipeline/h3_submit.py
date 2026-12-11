@@ -829,7 +829,7 @@ def shot_prompt(film: Path, row: dict, mode: str, image_count: int, *, beat_vers
 VISUAL_RETRY_CATEGORIES = {
     "beat_action", "beat_intent", "beat_duration", "gross_framing", "framing", "size_out_of_tolerance", "worn_rule",
     "identity", "person", "captions", "product_not_visible", "action_match", "carry_pose", "shot_size",
-    "hook_composition", "impossible_contact", "low_motion_loop",
+    "hook_composition", "impossible_contact", "low_motion_loop", "structure_hallucination",
 }
 
 
@@ -2077,7 +2077,8 @@ def _save_schema_failure(task: Path, state: dict, exc: ReviewSchemaError) -> Non
 _STITCHED_SECONDARY_REVIEW_CATS = frozenset({
     "asr_meaning", "beat_intent", "beat_action", "identity", "hook_composition", "hook_strength",
     "size_out_of_tolerance", "framing", "gross_framing", "product_not_visible", "visual",
-    "gate_error", "subclip_visual", "impossible_contact", "low_motion_loop", "job_achieved",
+    "gate_error", "subclip_visual", "impossible_contact", "low_motion_loop", "structure_hallucination",
+    "job_achieved",
 })
 
 
@@ -2899,6 +2900,12 @@ def _review_subclip(film: Path, row: dict, part: dict, take: Path, images: list[
         "Set low_motion_loop true when this non-freeze part lasts over about 3 seconds and the subject stands "
         "still with nearly zero hand or product displacement while only the head repeats a mechanical micro-nod "
         "(talking-head loop). Intentional brief holds after a completed action are fine. "
+        "Set structure_hallucination true when the product's physical structure is altered versus OPENING ANCHOR "
+        "and PRODUCT REF: invented or relocated straps/hardware, changed strap count or attachment points, "
+        "a dual-shoulder backpack growing a new single-shoulder strap from a side D-ring, or a handle that "
+        "disappears or shifts. Do not invent convertible carry modes absent from the references. "
+        "Do not set structure_hallucination merely for a legitimate rear/side view of the original dual straps, "
+        "buckles, or adjusters already present on PRODUCT REF — only flag net-new or relocated hardware. "
         f"Set size_out_of_tolerance when product scale visibly falls outside the {tolerance:.0%} tolerance for "
         f"the locked product size {json.dumps(size, ensure_ascii=False)} and the opening anchor. "
         "For size_evidence, name the numbered GEN frame showing the mismatch and the anthropometric cue "
@@ -2931,6 +2938,9 @@ def _review_subclip(film: Path, row: dict, part: dict, take: Path, images: list[
     if "low_motion_loop" in failures:
         raise AttemptFailed(f"subclip visual review failed: {', '.join(failures)}",
                             "subclip_visual", "low_motion_loop")
+    if "structure_hallucination" in failures:
+        raise AttemptFailed(f"subclip visual review failed: {', '.join(failures)}",
+                            "subclip_visual", "structure_hallucination")
     if failures:
         raise AttemptFailed(f"subclip visual review failed: {', '.join(failures)}", "subclip_visual")
 

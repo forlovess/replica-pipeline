@@ -2267,7 +2267,7 @@ class SubclipChainTests(unittest.TestCase):
             reject = any(job in prompt for job in rejected_jobs) if visual_repair else (
                 not opening_fallback and part_reviews == 2)
             response.update(impossible_contact=False, size_out_of_tolerance=False, low_motion_loop=False,
-                            size_evidence="",
+                            structure_hallucination=False, size_evidence="",
                             job_achieved=not (visual_repair and reject),
                             job_gap=("The dial never changes position, and the lamp remains still."
                                      if visual_repair and reject else ""),

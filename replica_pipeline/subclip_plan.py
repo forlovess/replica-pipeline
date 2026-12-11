@@ -22,7 +22,7 @@ except ImportError:
     from vlm_review import bound_raw_path
 
 SUBCLIP_PLANS_NAME = "qa/SUBCLIP-PLANS.json"
-SUBCLIP_PLAN_VERSION = 3
+SUBCLIP_PLAN_VERSION = 4
 SUBCLIP_SPLIT_SCHEMA = object_schema(parts={"type": "array", "items": object_schema(
     sec={"type": "number"}, spoken={"type": "string"}, job={"type": "string"},
 )})
@@ -34,36 +34,54 @@ MIN_PART_SEC = 2.5
 SUBCLIP_VISUAL_FLAGS = {"identity_ok": True, "person_consistent": True, "no_baked_captions": True,
                        "no_hallucinated_tags": True, "product_visible": True, "job_achieved": True,
                        "opening_continuity": True, "impossible_contact": False, "size_out_of_tolerance": False,
-                       "low_motion_loop": False}
+                       "low_motion_loop": False, "structure_hallucination": False}
 
 # Generic spoken→interaction buckets (cross-category: apparel, bags, beauty, electronics, housewares).
 # Prefer coarse hand/upper-body outcomes; never product-SKU keywords.
+_JOB_TOUCH_DETAIL = (
+    "Raise the free hand to lightly touch or point at the front surface detail so that feature reads clearly.")
+_JOB_OPEN_COMPARTMENT = (
+    "Open or part the near compartment with one hand and hold the interior briefly visible to camera.")
+_JOB_ADJUST_CONTROL = (
+    "Use one hand to adjust the near fit control (strap, dial, or buckle) until a clear change is visible.")
+_JOB_TILT_TURN = (
+    "Tilt or turn the product with both hands so a new face catches the light, then settle into a brief front hold.")
+_JOB_SINGLE_SHOULDER = (
+    "Slip one strap or the near wear point onto the body and lightly settle it so the worn/carry pose reads clearly.")
+_JOB_DUAL_HANDLE_LIFT = (
+    "Raise and lower the bag by its top handle with both hands so both original straps keep hanging unchanged.")
+_JOB_DUAL_STRAP_WEAR = (
+    "Place both original shoulder straps over the shoulders and wear the bag on the back briefly, "
+    "without adding or relocating strap hardware.")
+_JOB_DUAL_STRAP_ADJUST = (
+    "Use one hand to adjust a rear dual-strap buckle or slider until a clear change is visible, "
+    "keeping both original straps attached at their factory points.")
+
 _INTERACTION_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(
         r"搭|背|穿|戴|肩|出门|日常|外出|怎么用|上身|佩戴|"
         r"\b(?:wear|worn|carry|shoulder|outfit|daily|go[- ]?out|put\s+on|slip\s+on)\b", re.I),
-     "Slip one strap or the near wear point onto the body and lightly settle it so the worn/carry pose reads clearly."),
+     _JOB_SINGLE_SHOULDER),
     (re.compile(
         r"细节|装饰|点缀|俏皮|特写|指|摸|轻触|看清|纹理|缝线|"
         r"\b(?:detail|accent|feature|texture|stitch|point|touch|tap|highlight)\b", re.I),
-     "Raise the free hand to lightly touch or point at the front surface detail so that feature reads clearly."),
+     _JOB_TOUCH_DETAIL),
     (re.compile(
         r"打开|拉开|里面|口袋|分层|分区|内里|拉链|"
         r"\b(?:open|unzip|reveal|inside|interior|pocket|compartment|zip)\b", re.I),
-     "Open or part the near compartment with one hand and hold the interior briefly visible to camera."),
+     _JOB_OPEN_COMPARTMENT),
     (re.compile(
         r"调|调节|长短|松紧|扣|旋钮|开关|"
         r"\b(?:adjust|tune|loosen|tighten|dial|switch|buckle|slider)\b", re.I),
-     "Use one hand to adjust the near fit control (strap, dial, or buckle) until a clear change is visible."),
+     _JOB_ADJUST_CONTROL),
     (re.compile(
         r"颜色|外观|整体|样子|提着|正面|转|侧|"
         r"\b(?:color|look|style|front|angle|turn|tilt|display|show)\b", re.I),
-     "Tilt or turn the product with both hands so a new face catches the light, then settle into a brief front hold."),
+     _JOB_TILT_TURN),
 )
-_DEFAULT_INTERACTIONS = (
-    "Raise the free hand to lightly touch or point at the front surface detail so that feature reads clearly.",
-    "Slip one strap or the near wear point onto the body and lightly settle it so the worn/carry pose reads clearly.",
-    "Open or part the near compartment with one hand and hold the interior briefly visible to camera.",
+_DEFAULT_INTERACTIONS = (_JOB_TOUCH_DETAIL, _JOB_SINGLE_SHOULDER, _JOB_OPEN_COMPARTMENT)
+_DUAL_BACKPACK_INTERACTIONS = (
+    _JOB_DUAL_HANDLE_LIFT, _JOB_DUAL_STRAP_WEAR, _JOB_DUAL_STRAP_ADJUST, _JOB_TOUCH_DETAIL, _JOB_TILT_TURN,
 )
 _STATIC_HOLD_JOB = re.compile(
     r"\b(?:hold(?:s|ing)?|held|keep(?:s|ing)?|kept|remain(?:s|ing)?|stay(?:s|ing)?|steady|static)\b"
@@ -72,6 +90,123 @@ _STATIC_HOLD_JOB = re.compile(
     r"|\b(?:no\s+(?:hand|arm|body)\s+(?:move|motion|change)|stands?\s+still|talking[- ]?head)\b",
     re.I,
 )
+_DUAL_BACKPACK_CUE = re.compile(
+    r"双肩包|双肩背|两根肩带|两条肩带|\b(?:backpacks?|rucksacks?|knapsacks?|both\s+straps?)\b", re.I)
+_SINGLE_SHOULDER_PRODUCT = re.compile(
+    r"斜挎|单肩包|单肩斜挎|腋下包|\b(?:cross[- ]?body|shoulder\s+bags?|sling\s+bags?|messenger\s+bags?)\b", re.I)
+_SINGLE_SHOULDER_ACTION = re.compile(
+    r"\b(?:slip one strap|one strap|single[- ]shoulder|one[- ]shoulder|sling(?:s|ing|ed)?|"
+    r"cross[- ]?body|over one shoulder)\b|单肩|斜挎", re.I)
+_STRUCTURE_MUTATION = re.compile(
+    r"\b(?:add(?:s|ing)?|invent(?:s|ing)?|grow(?:s|ing)?|new)\b[^.]{0,40}\b(?:strap|hardware|fitting|ring|buckle)\b|"
+    r"\b(?:relocat(?:e|es|ing)|move(?:s|ing)?|shift(?:s|ing)?)\b[^.]{0,40}\b(?:strap|attachment|hardware|D[- ]?ring)\b",
+    re.I,
+)
+
+
+def _structure_context_text(*, film: Path | None = None, row: dict | None = None) -> str:
+    chunks: list[str] = []
+    if isinstance(row, dict):
+        beat = row.get("beat") if isinstance(row.get("beat"), dict) else {}
+        for key in ("job", "spoken"):
+            value = row.get(key)
+            if isinstance(value, str) and value.strip():
+                chunks.append(value)
+        for key in ("subject", "action_category", "copy_visual_sync", "opening_composition", "intent"):
+            value = beat.get(key)
+            if isinstance(value, str) and value.strip():
+                chunks.append(value)
+    if film is not None:
+        try:
+            from .beats import product_is_backpack
+        except ImportError:
+            from beats import product_is_backpack
+        for name in ("BRIEF-RULES", "SIZE-LOCK", "PRODUCT-KIT"):
+            path = Path(film) / "qa" / f"{name}.json"
+            if not path.is_file():
+                continue
+            try:
+                payload = read_strict_json(path)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            for key in ("product_name", "product_category", "category", "phrase", "worn_rule",
+                        "user_spec_text", "rules"):
+                value = payload.get(key)
+                if isinstance(value, str) and value.strip():
+                    chunks.append(value)
+                elif isinstance(value, dict):
+                    chunks.extend(str(item) for item in value.values() if isinstance(item, str))
+            claims = payload.get("allowed_claims")
+            if isinstance(claims, list):
+                chunks.extend(claim for claim in claims if isinstance(claim, str))
+        if product_is_backpack(film=Path(film)):
+            chunks.append("backpack dual shoulder")
+    return "\n".join(chunks)
+
+
+def product_structure_profile(*, film: Path | None = None, row: dict | None = None) -> dict:
+    """Infer cross-category physical carry/use structure for interaction compatibility."""
+    text = _structure_context_text(film=film, row=row)
+    single = bool(_SINGLE_SHOULDER_PRODUCT.search(text))
+    dual = bool(_DUAL_BACKPACK_CUE.search(text))
+    if dual and not single:
+        return {
+            "kind": "dual_backpack",
+            "allows_single_shoulder_action": False,
+            "allows_dual_wear": True,
+        }
+    if single and not dual:
+        return {
+            "kind": "single_shoulder",
+            "allows_single_shoulder_action": True,
+            "allows_dual_wear": False,
+        }
+    if dual and single:
+        # Explicit dual + convertible: still forbid inventing a one-shoulder sling by default.
+        return {
+            "kind": "dual_backpack",
+            "allows_single_shoulder_action": False,
+            "allows_dual_wear": True,
+        }
+    return {
+        "kind": "generic",
+        "allows_single_shoulder_action": True,
+        "allows_dual_wear": True,
+    }
+
+
+def job_conflicts_structure(job: str, structure: dict | None = None) -> bool:
+    """True when a derived action would alter strap count/hardware or invent a conflicting carry mode."""
+    if not isinstance(job, str) or not job.strip():
+        return False
+    structure = structure or {"kind": "generic", "allows_single_shoulder_action": True}
+    if _STRUCTURE_MUTATION.search(job):
+        return True
+    if not structure.get("allows_single_shoulder_action", True) and _SINGLE_SHOULDER_ACTION.search(job):
+        return True
+    return False
+
+
+def _structure_safe_defaults(structure: dict) -> tuple[str, ...]:
+    if structure.get("kind") == "dual_backpack":
+        return _DUAL_BACKPACK_INTERACTIONS
+    if structure.get("kind") == "single_shoulder":
+        return (_JOB_SINGLE_SHOULDER, _JOB_TOUCH_DETAIL, _JOB_OPEN_COMPARTMENT, _JOB_TILT_TURN)
+    return _DEFAULT_INTERACTIONS
+
+
+def _map_job_for_structure(job: str, structure: dict) -> str:
+    if not job_conflicts_structure(job, structure):
+        return job
+    if structure.get("kind") == "dual_backpack":
+        if job == _JOB_SINGLE_SHOULDER or _SINGLE_SHOULDER_ACTION.search(job):
+            return _JOB_DUAL_STRAP_WEAR
+        if job == _JOB_ADJUST_CONTROL:
+            return _JOB_DUAL_STRAP_ADJUST
+    defaults = _structure_safe_defaults(structure)
+    return defaults[0]
 
 
 def valid_visual_response(response: object, *, require_gap: bool = False) -> bool:
@@ -111,23 +246,34 @@ def part_count(row: dict) -> int:
     return min(4, max(2, math.ceil(float(row["sec"]) / MAX_I2V_PART_SEC)))
 
 
-def interaction_job_for_spoken(spoken: str, *, part_index: int, prior_jobs: list[str] | None = None) -> str:
-    """Map part spoken semantics to a coarse hand/upper-body interaction (category-agnostic)."""
+def interaction_job_for_spoken(
+    spoken: str,
+    *,
+    part_index: int,
+    prior_jobs: list[str] | None = None,
+    film: Path | None = None,
+    row: dict | None = None,
+    structure: dict | None = None,
+) -> str:
+    """Map part spoken semantics to a structure-compatible hand/upper-body interaction."""
     text = spoken or ""
+    profile = structure or product_structure_profile(film=film, row=row)
     prior = [job.strip().casefold() for job in (prior_jobs or []) if isinstance(job, str)]
+    defaults = _structure_safe_defaults(profile)
     candidates: list[str] = []
     for pattern, job in _INTERACTION_RULES:
         if pattern.search(text):
-            candidates.append(job)
+            candidates.append(_map_job_for_structure(job, profile))
     if not candidates:
-        candidates.append(_DEFAULT_INTERACTIONS[(max(part_index, 1) - 1) % len(_DEFAULT_INTERACTIONS)])
+        candidates.append(defaults[(max(part_index, 1) - 1) % len(defaults)])
+    # Drop any residual structure-conflicting candidates.
+    candidates = [job for job in candidates if not job_conflicts_structure(job, profile)] or list(defaults)
     for job in candidates:
         if job.strip().casefold() not in prior:
             return job
-    # Rotate defaults until distinct from prior parts.
-    for offset in range(len(_DEFAULT_INTERACTIONS)):
-        job = _DEFAULT_INTERACTIONS[(max(part_index, 1) - 1 + offset) % len(_DEFAULT_INTERACTIONS)]
-        if job.strip().casefold() not in prior:
+    for offset in range(len(defaults)):
+        job = defaults[(max(part_index, 1) - 1 + offset) % len(defaults)]
+        if job.strip().casefold() not in prior and not job_conflicts_structure(job, profile):
             return job
     return candidates[0]
 
@@ -136,10 +282,17 @@ def job_is_static_hold(job: str) -> bool:
     return bool(isinstance(job, str) and _STATIC_HOLD_JOB.search(job))
 
 
-def ensure_interaction_jobs(parts: list[dict]) -> list[dict]:
-    """Force part2+ to carry a distinct interaction; rewrite vague hold/display clones."""
+def ensure_interaction_jobs(
+    parts: list[dict],
+    *,
+    film: Path | None = None,
+    row: dict | None = None,
+    structure: dict | None = None,
+) -> list[dict]:
+    """Force part2+ distinct interactions; rewrite structure-conflicting or static hold clones."""
     if not isinstance(parts, list) or not parts:
         return parts
+    profile = structure or product_structure_profile(film=film, row=row)
     updated: list[dict] = []
     for index, part in enumerate(parts, 1):
         if not isinstance(part, dict):
@@ -147,17 +300,26 @@ def ensure_interaction_jobs(parts: list[dict]) -> list[dict]:
             continue
         job = part.get("job")
         prior = [item.get("job", "") for item in updated if isinstance(item, dict)]
-        needs = index > 1 and (
-            job_is_static_hold(str(job or ""))
-            or (isinstance(job, str) and any(
-                job.strip().casefold() == str(prev or "").strip().casefold() for prev in prior))
+        conflicts = job_conflicts_structure(str(job or ""), profile)
+        needs = conflicts or (
+            index > 1 and (
+                job_is_static_hold(str(job or ""))
+                or (isinstance(job, str) and any(
+                    job.strip().casefold() == str(prev or "").strip().casefold() for prev in prior))
+            )
         )
         if needs:
-            updated.append({
-                **part,
-                "job": interaction_job_for_spoken(
-                    str(part.get("spoken") or ""), part_index=index, prior_jobs=prior),
-            })
+            replacement = interaction_job_for_spoken(
+                str(part.get("spoken") or ""),
+                part_index=index,
+                prior_jobs=prior,
+                structure=profile,
+            )
+            # If spoken mapping still conflicts (should not), fall back to structure-safe default.
+            if job_conflicts_structure(replacement, profile):
+                replacement = _structure_safe_defaults(profile)[(max(index, 1) - 1)
+                                                               % len(_structure_safe_defaults(profile))]
+            updated.append({**part, "job": replacement})
         else:
             updated.append(part)
     return updated
@@ -197,6 +359,8 @@ def validate_parts(row: dict, parts: object) -> list[dict]:
             raise ValueError("subclip part requires plain English job directions without cuts")
         if i > 1 and (job_is_static_hold(job) or job.strip().casefold() in prior_jobs):
             raise ValueError("subclip part2+ requires a distinct interaction job, not a static hold/display")
+        if job_conflicts_structure(job, product_structure_profile(row=row)):
+            raise ValueError("subclip job conflicts with product physical structure")
         prior_jobs.append(job.strip().casefold())
         spoken = compile_shot_text(spoken)["spoken"]
         try:
@@ -542,7 +706,8 @@ def current(film: Path, row: dict) -> dict | None:
                 raise ValueError("subclip split evidence requires the original job")
             if inputs["job"] != row["job"]:
                 return None
-        replayed = ensure_interaction_jobs(_replay_visual_repairs(film, row, entry, response["parts"]))
+        replayed = ensure_interaction_jobs(
+            _replay_visual_repairs(film, row, entry, response["parts"]), film=film, row=row)
         if replayed != entry["parts"]:
             raise ValueError("subclip split evidence differs from the current shot or saved parts")
         validate_parts(row, entry["parts"])
