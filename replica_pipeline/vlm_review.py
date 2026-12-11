@@ -363,7 +363,11 @@ def _still_inputs(film: Path, shot: str, still: Path, refs: list[tuple[str, Path
                                           else review_policy.VISUAL_REVIEW_SCHEMA_VERSION)
     person = film / "qa/PERSON-LOCK.json"
     if script:
-        inputs.update(beats.review_context(row), job=row["job"],
+        try:
+            from .automation import shot_visual_job
+        except ImportError:
+            from automation import shot_visual_job  # type: ignore
+        inputs.update(beats.review_context(row), job=shot_visual_job(row),
                       target_person={k: _load_person_lock(film).get(k) for k in ("traits", "place", "canon_still")})
         if "placement_repair" in row:
             inputs["placement_repair"] = row["placement_repair"]
@@ -424,8 +428,12 @@ def _review_still(film: Path, shot: str, kind: str, provider: str) -> dict:
         if "beat" in inputs:
             row = shot_row(film, shot)
             schema = BEAT_STILL_SCHEMA
+            try:
+                from .automation import shot_visual_job
+            except ImportError:
+                from automation import shot_visual_job  # type: ignore
             prompt += (
-                f" {beats.visual_directions(row)} Target visual plan: {row['job']}. "
+                f" {beats.visual_directions(row)} Target visual plan: {shot_visual_job(row)}. "
                 f"{still_substitution_prompt(row)}"
                 f"{review_policy.SHOT_SIZE_PROMPT}"
                 "For opening_composition_match, check spatial relationships described for an own hook; otherwise return true. "

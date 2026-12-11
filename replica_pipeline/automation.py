@@ -645,15 +645,167 @@ def _merge_pair(left: dict, right: dict, neighbor: dict, *, keep_words: bool) ->
     return merged
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _run_lock_pid_path(path: Path) -> Path:
+    return Path(str(path) + ".pid")
+
+
+def clear_stale_run_lock(path: Path) -> bool:
+    """Remove abandoned autorun lock PID marker when the holder is dead. Returns True if cleared."""
+    path = Path(path)
+    pid_path = _run_lock_pid_path(path)
+    if not pid_path.is_file():
+        return False
+    try:
+        recorded = int(pid_path.read_text().strip())
+    except (OSError, ValueError):
+        pid_path.unlink(missing_ok=True)
+        return True
+    if _pid_alive(recorded):
+        return False
+    pid_path.unlink(missing_ok=True)
+    return True
+
+
 @contextmanager
 def run_lock(path: Path):
+    """Exclusive film autorun lock with stale-PID auto-clear.
+
+    fcntl flock is released when a process dies; the companion .pid file lets us
+    distinguish a live overlapping run from a leftover marker after a hard kill.
+    """
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as lock:
+    pid_path = _run_lock_pid_path(path)
+    clear_stale_run_lock(path)
+    lock = path.open("a+")
+    try:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise ValueError(f"Run already active: {path.parent}") from exc
-        yield
+            # Holder may have died between flock release and pid cleanup on some FS.
+            if clear_stale_run_lock(path):
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as retry_exc:
+                    holder = pid_path.read_text().strip() if pid_path.is_file() else "?"
+                    raise ValueError(
+                        f"Run already active: {path.parent} (pid={holder})"
+                    ) from retry_exc
+            else:
+                holder = pid_path.read_text().strip() if pid_path.is_file() else "?"
+                if holder.isdigit() and _pid_alive(int(holder)):
+                    raise ValueError(
+                        f"Run already active: {path.parent} (pid={holder})"
+                    ) from exc
+                # No live pid recorded but flock still busy — refuse rather than corrupt.
+                raise ValueError(f"Run already active: {path.parent}") from exc
+        pid_path.write_text(f"{os.getpid()}\n")
+        try:
+            yield
+        finally:
+            if pid_path.is_file():
+                try:
+                    if pid_path.read_text().strip() == str(os.getpid()):
+                        pid_path.unlink(missing_ok=True)
+                except OSError:
+                    pid_path.unlink(missing_ok=True)
+    finally:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock.close()
+
+
+def shot_visual_job(row: dict) -> str:
+    """Return the locked visual job, or a beat-derived fallback when job is absent.
+
+    Stage 4 must not KeyError on missing ``job`` (e.g. mid-repair plan races).
+    """
+    raw = row.get("job")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    beat = row.get("beat") if isinstance(row.get("beat"), dict) else {}
+    parts = []
+    for key in ("opening_composition", "intent", "action_category", "subject"):
+        value = beat.get(key)
+        if isinstance(value, str) and value.strip():
+            parts.append(value.strip())
+    if parts:
+        return " ".join(parts)
+    try:
+        return beats.visual_directions(row)
+    except Exception:
+        return ""
+
+
+def _vo_density_beat_sheet_drift(errors: list[str] | tuple[str, ...] | None) -> bool:
+    return any("source rows differ from the beat sheet" in str(item) for item in (errors or []))
+
+
+def _invalidate_stage_for_rerun(film: Path, stage: str) -> None:
+    """Mark a previously-passing stage pending so autorun recomputes it."""
+    if not pipeline.film_pipeline(film).is_file():
+        return
+    state = pipeline.load(film)
+    stages = state.setdefault("stages", {})
+    entry = stages.setdefault(stage, {})
+    entry["status"] = "pending"
+    entry.pop("note", None)
+    # Downstream stages that depend on VO density must not stay falsely green.
+    order = list(pipeline.STAGE_ORDER)
+    if stage in order:
+        for later in order[order.index(stage) + 1:]:
+            later_entry = stages.get(later)
+            if isinstance(later_entry, dict) and later_entry.get("status") == "pass":
+                later_entry["status"] = "pending"
+    # Keep current pointing at the earliest pending production stage.
+    for name in order:
+        if stages.get(name, {}).get("status") != "pass":
+            state["current"] = name
+            break
+    pipeline.save(film, state)
+
+
+def resolve_still_canon_shot_id(person: dict, rows: list[dict]) -> str:
+    """Resolve the Stage 4 anchor shot that must run before still concurrency.
+
+    ``qa/canon_still.jpg`` (bootstrap template) must NOT parse as shot id
+    ``canon_still`` — fall back to first presenter-visible beat, else S01/first.
+    """
+    ids = [row["id"] for row in rows if isinstance(row, dict) and row.get("id")]
+    id_set = set(ids)
+    canon = str((person or {}).get("canon_still") or "")
+    name = Path(canon).name
+    match = re.match(r"(S\d+)-", name)
+    if match and match.group(1) in id_set:
+        return match.group(1)
+    # first-frames/h3/S01-first.jpg style without trailing kind is already handled;
+    # also accept exact Sxx.mp4 / Sxx.jpg stems.
+    stem = Path(name).stem
+    if stem in id_set:
+        return stem
+    for row in rows:
+        beat = row.get("beat") if isinstance(row.get("beat"), dict) else {}
+        if beat.get("presenter_visible") and row.get("id") in id_set:
+            return row["id"]
+    if "S01" in id_set:
+        return "S01"
+    return ids[0] if ids else "S01"
 
 
 def ask(film: Path, shot: str, kind: str, images: list[Path], prompt: str, schema: dict, provider: str,
@@ -4238,7 +4390,7 @@ def _write_still_reviews(film: Path, row: dict, provider: str) -> dict:
                 f"{review_policy.SHOT_SIZE_PROMPT} The still can precede "
                 "the action outcome. Match the required opening hook and, where applicable, the described spatial "
                 "composition. Treat outfit and place as approximate visual continuity. "
-                f"{beats.visual_directions(row)} Target visual plan: {row['job']}. "
+                f"{beats.visual_directions(row)} Target visual plan: {shot_visual_job(row)}. "
                 f"{still_substitution_prompt(row)}"
                 f"{PRODUCT_IDENTITY_RULE} {OUTFIT_RULE} {review_policy.STILL_ISSUES} {review_policy.SCALE_PROMPT} "
             )
@@ -4802,7 +4954,20 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
         import runtime_opts  # type: ignore
     workers = runtime_opts.stills_concurrency(concurrency)
     path = film / STILL_RUN
-    rows = read_strict_json(film / PLAN_NAME)["shots"]
+    plan_path = film / PLAN_NAME
+    plan_doc = read_strict_json(plan_path)
+    rows = plan_doc["shots"]
+    # Materialize missing job strings so Stage 4 never KeyErrors on row["job"].
+    jobs_filled = False
+    for row in rows:
+        if isinstance(row, dict) and not (isinstance(row.get("job"), str) and row["job"].strip()):
+            filled = shot_visual_job(row)
+            if filled:
+                row["job"] = filled
+                jobs_filled = True
+    if jobs_filled:
+        write_json(plan_path, plan_doc)
+        rows = read_strict_json(plan_path)["shots"]
     ledger_lock = runtime_opts.ledger_lock(film)
     state = pipeline.load(film) if pipeline.film_pipeline(film).is_file() else {}
     repair = state.get("vo_pronunciation_repair", {})
@@ -4813,7 +4978,8 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
     for row in rows:
         sid = row["id"]
         request = pending.get(sid)
-        if not request or hashlib.sha256(row["job"].encode()).hexdigest() != request["job_sha256"]:
+        job_text = shot_visual_job(row)
+        if not request or not job_text or hashlib.sha256(job_text.encode()).hexdigest() != request["job_sha256"]:
             continue
         still = subclip_plan.opening(film, row)
         if not still.is_file():
@@ -4835,12 +5001,12 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
     stable_canon = False
     if beats.script_film(film):
         person = read_strict_json(film / "qa/PERSON-LOCK.json")
-        canon_sid = Path(person["canon_still"]).name.split("-")[0]
+        canon_sid = resolve_still_canon_shot_id(person, rows)
         rows.sort(key=lambda row: row["id"] != canon_sid)
         _pin_placement_canon(film, person, rows[0], previous.get("history", []), redraw=canon_sid in opening_redraws or canon_sid == outcome_shot)
         stable_canon = bool(person.get("placement_canon"))
     else:
-        canon_sid = "S01"
+        canon_sid = resolve_still_canon_shot_id({}, rows)
     totals = previous.get("total_attempts", previous.get("attempts", {}))
     result = {"attempts": {row["id"]: {"first": 0, "end": 0} for row in rows},
               "total_attempts": totals, "history": previous.get("history", [])}
@@ -5071,15 +5237,38 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                         break
 
             todo = [row for row in rows if row["id"] in redraw or row["id"] in canon_users]
-            # PERSON-LOCK / canon first, then controlled parallel for the rest.
+            # PERSON-LOCK / canon first (serial), then controlled parallel for the rest.
+            # Mirror Stage 5 S01 rule: never concurrent-race before the anchor lock is on disk.
             canon_rows = [row for row in todo if row["id"] == canon_sid]
             other_rows = [row for row in todo if row["id"] != canon_sid]
+            if not canon_rows and other_rows and canon_sid in {row["id"] for row in rows}:
+                # Anchor still needed for PERSON-LOCK even when not in redraw this pass.
+                anchor = next(row for row in rows if row["id"] == canon_sid)
+                if canon_sid not in records or records.get(canon_sid, {}).get("status") not in {
+                    "pass", "locks_pass",
+                }:
+                    canon_rows = [anchor]
+                    other_rows = [row for row in other_rows if row["id"] != canon_sid]
             for row in canon_rows:
                 _still_one(row)
+            person_lock_path = film / "qa/PERSON-LOCK.json"
+            if other_rows and person_lock_path.is_file():
+                person_lock = read_strict_json(person_lock_path)
+                anchor_shot = (person_lock.get("shots") or {}).get(canon_sid) or {}
+                if not anchor_shot or str(anchor_shot.get("status") or "").upper() not in {"PASS", "OK"}:
+                    # Force serial completion of remaining work if anchor lock is not ready.
+                    print(
+                        f"[replica-pipeline] stills: PERSON-LOCK/{canon_sid} not ready; "
+                        f"running remaining shots serially",
+                        flush=True,
+                    )
+                    for row in other_rows:
+                        _still_one(row)
+                    other_rows = []
             if workers <= 1 or len(other_rows) <= 1:
                 for row in other_rows:
                     _still_one(row)
-            else:
+            elif other_rows:
                 from concurrent.futures import ThreadPoolExecutor, as_completed
                 with ThreadPoolExecutor(max_workers=min(workers, len(other_rows))) as pool:
                     futures = [pool.submit(_still_one, row) for row in other_rows]
@@ -5181,10 +5370,28 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                 raise
             except ERRORS as exc:
                 record = end_record or records.get(sid)
+                detail = f"{type(exc).__name__}: {exc}"
+                context = {
+                    "shot": sid,
+                    "has_job": bool(shot_visual_job(row)),
+                    "job_preview": (shot_visual_job(row) or "")[:160],
+                    "row_keys": sorted(row.keys()),
+                    "canon_sid": canon_sid,
+                    "error": detail,
+                }
+                print(
+                    f"[replica-pipeline] still review failed context: {json.dumps(context, ensure_ascii=False)}",
+                    flush=True,
+                )
                 if record is not None:
-                    record.update(status="fail", reason=str(exc), failure_categories=["tool_error"])
+                    record.update(
+                        status="fail",
+                        reason=detail,
+                        failure_categories=["tool_error"],
+                        error_context=context,
+                    )
                     write_json(path, result)
-                raise StageFailure(f"{sid}: still review failed: {exc}", "tool_error") from exc
+                raise StageFailure(f"{sid}: still review failed: {detail}", "tool_error") from exc
         if not redraw:
             break
     if opening_redraws:
@@ -5648,12 +5855,27 @@ def _autorun_locked(film: Path, *, source: Path | None, product_kit: Path | None
                     last = previous_stages.get(stage, {})
                     if stage_state["status"] == "pass":
                         errors = pipeline._validate_stage(film, stage, state=stage_state)
-                        if errors:
+                        if errors and _vo_density_beat_sheet_drift(errors):
+                            # Beat sheet regenerated underfoot — recompute VO density instead of hard-fail.
+                            print(
+                                f"[replica-pipeline] vo-density drift vs beat sheet; "
+                                f"recomputing Stage 2 for {film.name}",
+                                flush=True,
+                            )
+                            _invalidate_stage_for_rerun(film, "2_vo_adapt")
+                            stage_state = pipeline.load(film)["stages"][stage]
+                            if stage == "2_vo_adapt" and stage_state["status"] != "pass":
+                                # Fall through into the running path below.
+                                pass
+                            else:
+                                errors = pipeline._validate_stage(film, stage, state=stage_state)
+                        if errors and stage_state["status"] == "pass":
                             raise StageFailure(f"{stage}: " + "; ".join(errors))
-                        report["stages"][stage] = {**last, **stage_observations(film, stage),
-                                                   "status": "pass", "attempts": last.get("attempts", 0)}
-                        write_json(path, report)
-                        continue
+                        if stage_state["status"] == "pass":
+                            report["stages"][stage] = {**last, **stage_observations(film, stage),
+                                                       "status": "pass", "attempts": last.get("attempts", 0)}
+                            write_json(path, report)
+                            continue
                     if pipeline.STAGE_ORDER.index(stage) < resume_after:
                         raise StageFailure(f"{stage}: prior passing stage required for continuation")
                     record = report["stages"][stage]
