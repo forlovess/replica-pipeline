@@ -739,28 +739,35 @@ def lint_prompt(
                 errors.append(f"{shot_id}: {ce} in dialogue '{seg}'")
 
         if shot_sec is not None and speech_info is not None:
-            est = speech_info["estimated_sec"]
             sayable = speech_sayable_budget(shot_sec)
             headroom = speech_headroom_sec(shot_sec)
-            # Hard fail when speech overflows the sayable window (shot − tail headroom).
-            if est > sayable:
+            est_normal = estimate_zh_speech(combined_speech, pace="normal")["estimated_sec"]
+            est_fast = estimate_zh_speech(combined_speech, pace="fast")["estimated_sec"]
+            # Match vo_speech_timing: allow fast pace before hard-failing the sayable budget.
+            if est_fast > sayable:
                 errors.append(
-                    f"{shot_id}: dialogue estimates ~{est:.1f}s ({speech_info['units']:.0f} units "
-                    f"at {pace}) > sayable {sayable:g}s "
+                    f"{shot_id}: dialogue estimates ~{est_fast:.1f}s ({speech_info['units']:.0f} units "
+                    f"at fast) > sayable {sayable:g}s "
                     f"({shot_sec:g}s shot − {headroom:g}s tail) — risk of clipped final syllable"
                 )
-            elif est > sayable * 0.92:
+            elif est_normal > sayable:
                 warnings.append(
-                    f"{shot_id}: tight timing (~{est:.1f}s vs {sayable:g}s sayable); "
+                    f"{shot_id}: tight timing (~{est_normal:.1f}s normal / {est_fast:.1f}s fast "
+                    f"vs {sayable:g}s sayable); prefer fast pace or shorter copy"
+                )
+            elif est_normal > sayable * 0.92:
+                warnings.append(
+                    f"{shot_id}: tight timing (~{est_normal:.1f}s vs {sayable:g}s sayable); "
                     f"shorten copy or leave silent showcase on <= {SHORT_SHOT_SEC:g}s cuts"
                 )
-            elif est > shot_sec * 1.05:
+            elif est_normal > shot_sec * 1.05:
                 warnings.append(
-                    f"{shot_id}: tight timing (~{est:.1f}s vs {shot_sec}s shot); consider 'fast' pace or shorter copy"
+                    f"{shot_id}: tight timing (~{est_normal:.1f}s vs {shot_sec}s shot); "
+                    f"consider 'fast' pace or shorter copy"
                 )
-            elif est < shot_sec * 0.25 and shot_sec >= 6:
+            elif est_normal < shot_sec * 0.25 and shot_sec >= 6:
                 warnings.append(
-                    f"{shot_id}: sparse speech (~{est:.1f}s vs {shot_sec}s shot) — risk of dead air"
+                    f"{shot_id}: sparse speech (~{est_normal:.1f}s vs {shot_sec}s shot) — risk of dead air"
                 )
 
     for claim_err in lint_claims(text, rules or {}):
