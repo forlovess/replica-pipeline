@@ -139,6 +139,7 @@ def batch_autorun(
     report_dir: Path | None = None,
     enable_tts_fallback: bool = False,
     require_tts: bool = False,
+    on_stage_cmd: str | None = None,
 ) -> dict[str, Any]:
     """Run autorun serially across films; never abort the queue on a single FAIL."""
     queue = discover_films(films)
@@ -147,7 +148,14 @@ def batch_autorun(
     started = time.time()
     rows: list[dict[str, Any]] = []
     report_root = Path(report_dir) if report_dir is not None else Path(queue[0]).resolve().parent
-    for film in queue:
+    try:
+        from . import progress as _progress
+    except ImportError:
+        import progress as _progress  # type: ignore
+    batch_progress = _progress.BatchProgressReporter(
+        report_root, queue, on_stage_cmd=on_stage_cmd,
+    )
+    for index, film in enumerate(queue):
         film = Path(film).resolve()
         t0 = time.time()
         row: dict[str, Any] = {
@@ -160,6 +168,7 @@ def batch_autorun(
             "verdict": None,
             "h3_best_effort_shots": [],
         }
+        film_progress = batch_progress.film_start(index, film)
         try:
             source = _default_source(film)
             result = automation.autorun(
@@ -177,6 +186,8 @@ def batch_autorun(
                 export_dir=export_dir,
                 enable_tts_fallback=enable_tts_fallback,
                 require_tts=require_tts,
+                on_stage_cmd=on_stage_cmd,
+                progress_reporter=film_progress,
             )
             row["verdict"] = result.get("verdict")
             row["status"] = "PASS" if result.get("verdict") == "PASS" else "FAIL"
@@ -200,6 +211,16 @@ def batch_autorun(
             row["reason"] = str(exc)
             row["failure_stage"] = row["failure_stage"] or "autorun"
         row["elapsed_sec"] = round(time.time() - t0, 3)
+        try:
+            batch_progress.film_done(
+                index,
+                film,
+                status=row["status"],
+                elapsed_s=row["elapsed_sec"],
+                detail=row.get("failure_stage") or row.get("reason") or "",
+            )
+        except Exception:
+            pass
         rows.append(row)
     return _write_reports(report_root, rows, started=started)
 

@@ -456,6 +456,25 @@ def mark_shot_failed(report: dict, shot_id: str, category: str, reason: str, sta
     elif stage == "h3_video":
         updates["video_status"] = "failed"
     record.update(updates)
+    try:
+        from . import progress as _progress
+    except ImportError:
+        try:
+            import progress as _progress  # type: ignore
+        except ImportError:
+            _progress = None
+    reporter = _progress.current() if _progress is not None else None
+    if reporter is not None:
+        try:
+            reporter.shot_done(
+                shot_id,
+                status="FAIL",
+                attempts=record.get("video_attempts") or record.get("still_attempts"),
+                note=reason,
+                stage="4_stills" if stage == "still" else "5_h3",
+            )
+        except Exception:
+            pass
 
 
 def mark_shot_passed(film: Path, shot_id: str, *, stage: str = "h3_video",
@@ -485,6 +504,28 @@ def mark_shot_passed(film: Path, shot_id: str, *, stage: str = "h3_video",
     if tts_cache_key:
         record["tts_cache_key"] = tts_cache_key
     write_json(path, report)
+    try:
+        from . import progress as _progress
+    except ImportError:
+        try:
+            import progress as _progress  # type: ignore
+        except ImportError:
+            _progress = None
+    reporter = _progress.current() if _progress is not None else None
+    if reporter is not None:
+        try:
+            if reporter.shots.get(shot_id, {}).get("status") != "PASS":
+                reporter.shot_done(
+                    shot_id,
+                    status="PASS",
+                    audio_source=record.get("audio_source") or "h3",
+                    attempts=record.get("video_attempts"),
+                    stage="5_h3",
+                )
+            else:
+                reporter.sync_from_report(report)
+        except Exception:
+            pass
 
 
 def note_shot_rollback(report: dict, shot_id: str, rollback: str, *, video: bool = False, still: bool = False) -> None:
@@ -4983,6 +5024,33 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                         record["status"] = "locks_pass"
                         records[sid] = record
                         write_json(path, result)
+                        try:
+                            from . import progress as _progress
+                        except ImportError:
+                            try:
+                                import progress as _progress  # type: ignore
+                            except ImportError:
+                                _progress = None
+                        reporter = _progress.current() if _progress is not None else None
+                        if reporter is not None:
+                            try:
+                                reporter.ensure_shot(sid)
+                                reporter.shots[sid]["status"] = "PASS"
+                                reporter.shots[sid]["attempts"] = max(
+                                    int(reporter.shots[sid].get("attempts") or 0),
+                                    int((result.get("attempts") or {}).get(sid, {}).get("first") or 1),
+                                )
+                                idx, total = reporter._shot_progress(sid)
+                                reporter.emit(
+                                    "still_pass",
+                                    stage="4_stills",
+                                    shot=sid,
+                                    status="PASS",
+                                    detail="still locks_pass",
+                                    stdout_line=f"[Stage 4 | {idx}/{total}] {sid} PASS (still) locks_pass",
+                                )
+                            except Exception:
+                                pass
                         break
         geometry = inspect_film_stills(film)
         if not geometry["ok"]:
@@ -5369,7 +5437,9 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
             master_voice_bank: Path | None = None,
             export_dir: Path | None = None,
             enable_tts_fallback: bool = False,
-            require_tts: bool = False) -> dict:
+            require_tts: bool = False,
+            on_stage_cmd: str | None = None,
+            progress_reporter=None) -> dict:
     if not 0 <= resume_after < through_stage <= 5 or assemble and through_stage != 5:
         raise ValueError("Invalid autorun stage range")
     try:
@@ -5388,6 +5458,58 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
     if export_dir is not None:
         export_dir = Path(export_dir).expanduser().resolve()
     (film / "qa").mkdir(parents=True, exist_ok=True)
+    try:
+        from . import progress as _progress
+    except ImportError:
+        import progress as _progress  # type: ignore
+    progress = progress_reporter
+    if progress is None:
+        progress = _progress.ProgressReporter(
+            film,
+            on_stage_cmd=on_stage_cmd,
+            shot_ids=_progress.load_shot_ids(film) or None,
+        )
+    progress_token = _progress.bind(progress)
+    try:
+        result = _autorun_locked(
+            film,
+            source=source,
+            product_kit=product_kit,
+            provider=provider,
+            seed=seed,
+            assemble=assemble,
+            through_stage=through_stage,
+            resume_after=resume_after,
+            closeness=closeness,
+            selected_beat=selected_beat,
+            allow_action_swap=allow_action_swap,
+            presenter_template=presenter_template,
+            master_voice_bank=master_voice_bank,
+            export_dir=export_dir,
+            enable_tts_fallback=enable_tts_fallback,
+            require_tts=require_tts,
+            progress=progress,
+        )
+        try:
+            verdict = result.get("verdict") if isinstance(result, dict) else None
+            if verdict in {"PASS", "FAIL"} and progress.status == "RUNNING":
+                progress.film_done(
+                    verdict,
+                    detail=result.get("stop_reason") or result.get("reason") or result.get("failure_stage"),
+                )
+        except Exception:
+            pass
+        return result
+    finally:
+        _progress.reset(progress_token)
+
+
+def _autorun_locked(film: Path, *, source: Path | None, product_kit: Path | None, provider: str,
+                    seed: int, assemble: bool, through_stage: int, resume_after: int,
+                    closeness: str | None, selected_beat: str | None, allow_action_swap: bool,
+                    presenter_template: Path | None, master_voice_bank: Path | None,
+                    export_dir: Path | None, enable_tts_fallback: bool, require_tts: bool,
+                    progress) -> dict:
     with run_lock(film / "qa/.autorun.lock"):
         exists = pipeline.film_pipeline(film).is_file()
         state = pipeline.load(film) if exists else pipeline.blank_state(film.name)
@@ -5449,6 +5571,10 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                       "stop_reason": reason, "reason": str(exc), "failure_category": exc.categories[0],
                       "failure_categories": exc.categories}
             write_json(path, failed)
+            try:
+                progress.film_done("FAIL", detail=reason)
+            except Exception:
+                pass
             return failed
         if through_stage >= 5:
             try:
@@ -5459,6 +5585,10 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                           "stop_reason": reason, "reason": str(exc), "failure_category": exc.categories[0],
                           "failure_categories": exc.categories, "tts_configured": False}
                 write_json(path, failed)
+                try:
+                    progress.film_done("FAIL", detail=reason)
+                except Exception:
+                    pass
                 return failed
         start_at = 0
         bootstrap_gate_repairs = 0
@@ -5490,6 +5620,19 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                     record = report["stages"][stage]
                     record.update(status="running", attempts=last.get("attempts", 0) + 1)
                     write_json(path, report)
+                    try:
+                        if stage in {"4_stills", "5_h3"}:
+                            from_plan = None
+                            try:
+                                from_plan = [row["id"] for row in read_strict_json(film / PLAN_NAME).get("shots") or []
+                                             if isinstance(row, dict) and row.get("id")]
+                            except ERRORS:
+                                from_plan = None
+                            if from_plan:
+                                progress.set_shot_ids(from_plan)
+                        progress.stage_start(stage)
+                    except Exception:
+                        pass
                     if stage == "5_h3":
                         _split_repaired_parent_shots(film, provider=provider)
                     _gate_stage(film, stage, "running")
@@ -5504,6 +5647,10 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                         shot, reason = detail["shot"], detail["reason"]
                         record.update(shot=shot, reason=reason)
                         write_json(path, report)
+                        try:
+                            progress.shot_start(shot, stage=stage, detail=reason or "pending")
+                        except Exception:
+                            pass
                         task = _pending_task_state(film, shot)
                         if not task.get("task_id"):
                             if shot in lookup_used:
@@ -5538,6 +5685,10 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                         if stage == "5_h3":
                             sync_video_attempt_ledger(film, report)
                         record_passed_shots(film, report, stage)
+                        try:
+                            progress.sync_from_report(report)
+                        except Exception:
+                            pass
                         failed_ids = stage_failed_shot_ids(report, stage)
                         if failed_ids:
                             raise StageFailure(
@@ -5560,6 +5711,11 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                         if detail.get("qc"):
                             record["qc"] = detail["qc"]
                     write_json(path, report)
+                    try:
+                        progress.stage_done(stage, "pass")
+                        progress.sync_from_report(report)
+                    except Exception:
+                        pass
             except ERRORS as exc:
                 categories = exc.categories if isinstance(exc, StageFailure) else [
                     "gate_error" if isinstance(exc, GateError) else "tool_error"
@@ -5580,6 +5736,11 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                     except ERRORS as detail_error:
                         record["attempts_error"] = str(detail_error)
                     _gate_stage(film, stage, "fail", str(exc))
+                    try:
+                        progress.stage_done(stage, "fail", detail=str(exc)[:160])
+                        progress.sync_from_report(report)
+                    except Exception:
+                        pass
                 write_json(path, failed)
                 if isinstance(exc, StageFailure) and (exc.evidence or {}).get("isolated"):
                     failed["stop_reason"] = "one or more shots failed"
@@ -5833,4 +5994,9 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                         report["stages"]["7_superres"] = {"status": "pass", "attempts": attempts}
                         report["superres"] = {"status": "pass"}
                 write_json(path, report)
+                try:
+                    progress.sync_from_report(report)
+                    progress.film_done("PASS")
+                except Exception:
+                    pass
                 return report

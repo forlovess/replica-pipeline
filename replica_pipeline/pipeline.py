@@ -1232,6 +1232,7 @@ def cmd_night_batch(args: argparse.Namespace) -> int:
         report_dir=Path(args.report_dir) if args.report_dir else None,
         enable_tts_fallback=bool(getattr(args, "enable_tts_fallback", False)),
         require_tts=bool(getattr(args, "require_tts", False)),
+        on_stage_cmd=getattr(args, "on_stage_cmd", None),
     )
     print(json.dumps({"passed": result["passed"], "failed": result["failed"],
                       "total": result["total"], "elapsed_sec": result["elapsed_sec"]},
@@ -1280,6 +1281,7 @@ def cmd_automation(args: argparse.Namespace) -> int:
                 export_dir=Path(args.export_dir) if getattr(args, "export_dir", None) else None,
                 enable_tts_fallback=bool(getattr(args, "enable_tts_fallback", False)),
                 require_tts=bool(getattr(args, "require_tts", False)),
+                on_stage_cmd=getattr(args, "on_stage_cmd", None),
             )
             ok = result["verdict"] in {"PASS", "RUNNING"}
         else:
@@ -1742,6 +1744,9 @@ def main() -> int:
             p.add_argument("--require-tts", action="store_true",
                            help="Fail preflight when Doubao TTS credentials are missing "
                                 "(also enables --enable-tts-fallback)")
+            p.add_argument("--on-stage-cmd",
+                           help="Optional shell command run on progress events "
+                                "(env: PROGRESS_EVENT/FILM/STAGE/SHOT/STATUS/MESSAGE); failures are ignored")
         if name == "make-stills":
             p.add_argument("--attempts", type=int)
 
@@ -1766,6 +1771,9 @@ def main() -> int:
         p.add_argument("--require-tts", action="store_true",
                        help="Fail preflight when Doubao TTS credentials are missing "
                             "(also enables --enable-tts-fallback)")
+        p.add_argument("--on-stage-cmd",
+                       help="Optional shell command run on progress events "
+                            "(env: PROGRESS_EVENT/FILM/STAGE/SHOT/STATUS/MESSAGE); failures are ignored")
         p.set_defaults(func=cmd_night_batch)
 
     p = sub.add_parser("extract-bgm")

@@ -240,6 +240,17 @@ def base_url() -> str:
 
 def log(shot: str, *a) -> None:
     print(time.strftime("%H:%M:%S"), shot, *a, flush=True)
+    try:
+        from . import progress as _progress
+    except ImportError:
+        try:
+            import progress as _progress  # type: ignore
+        except ImportError:
+            return
+    try:
+        _progress.note_h3_log(shot, *a)
+    except Exception:
+        pass
 
 
 def api_key() -> str:
@@ -3255,6 +3266,21 @@ def _generate_subclip_part(film: Path, row: dict, part: dict, index: int, plan_s
         attempts.append({"part": index, "seed": inputs["seed"], "task_id": state.get("task_id"),
                          "candidate": str(take.relative_to(film)), "issues": [state["acceptance_error"]],
                          "failure_categories": state["failure_categories"]})
+        try:
+            from . import progress as _progress
+        except ImportError:
+            try:
+                import progress as _progress  # type: ignore
+            except ImportError:
+                _progress = None
+        if _progress is not None:
+            try:
+                _progress.note_retry(
+                    row["id"], state.get("failure_categories") or [],
+                    attempt=attempt + 1, max_attempts=MAX_ATTEMPTS,
+                )
+            except Exception:
+                pass
     return _try_accept_subclip_best_effort(
         film, row, part, index, plan_sha, images, voice, meta, base_seed, provider,
         part_mode=part_mode, scopes=scopes, attempts=attempts,
