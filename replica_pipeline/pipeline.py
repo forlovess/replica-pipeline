@@ -1461,6 +1461,7 @@ def cmd_assemble(args: argparse.Namespace) -> int:
             allow_uncaptioned=bool(args.allow_uncaptioned),
             matrix_seed=getattr(args, "matrix_seed", None),
             differentiate=getattr(args, "differentiate", False),
+            strip_h3_music=getattr(args, "strip_h3_music", True),
         )
     except (FileNotFoundError, ValueError, RuntimeError) as e:
         print(str(e), file=sys.stderr)
@@ -1849,6 +1850,8 @@ def main() -> int:
     p.add_argument("--allow-uncaptioned", action="store_true")
     p.add_argument("--matrix-seed")
     p.add_argument("--differentiate", action="store_true")
+    p.add_argument("--strip-h3-music", action=argparse.BooleanOptionalAction, default=True,
+                   help="Detect and strip hallucinated H3 BGM before Stage 6 mux (default on)")
     p.set_defaults(func=cmd_assemble)
 
     p = sub.add_parser("review-html")

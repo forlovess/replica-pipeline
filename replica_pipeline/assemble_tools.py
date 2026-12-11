@@ -547,6 +547,101 @@ def _projected_alignment(phrases: list[dict], chars: list[dict], *, shot: str) -
     return result
 
 
+CLIP_AFADE_SEC = 0.02
+
+
+def speech_window_for_clip(video_path: Path, chars: list[dict[str, Any]] | None = None) -> tuple[float, float]:
+    """VAD / ASR-derived active speech window; falls back to full duration."""
+    dur = max(0.2, ffprobe_duration(video_path))
+    if chars:
+        start = max(0.0, float(chars[0]["start"]) - 0.04)
+        end = min(dur, float(chars[-1]["end"]) + 0.10)
+        if end > start + 0.15:
+            return round(start, 3), round(end, 3)
+    try:
+        scan = scan_audio_glitches(video_path)
+        segs = scan.get("segments") or []
+        if segs:
+            return round(float(segs[0][0]), 3), round(min(dur, float(segs[-1][1])), 3)
+    except Exception:
+        pass
+    return 0.0, round(dur, 3)
+
+
+def proportional_align_phrases(
+    phrases: list[tuple[str, int] | str | dict],
+    *,
+    clip_dur: float,
+    trim_t0: float = 0.0,
+    offset: float = 0.0,
+    shot: str = "",
+    window: tuple[float, float] | None = None,
+) -> list[dict[str, Any]]:
+    """Distribute planned phrase captions across a speech window by character weight."""
+    items: list[tuple[str, int]] = []
+    for item in phrases:
+        if isinstance(item, dict):
+            text = script_caption_text(item)
+            count = len(speech_chars(item.get("spoken") or text))
+            if count:
+                items.append((text, count))
+            continue
+        if isinstance(item, tuple):
+            text, count = item[0], int(item[1])
+        else:
+            text = str(item)
+            count = len("".join(ch for ch in text if ch not in PUNCTUATION))
+        if count > 0:
+            items.append((script_caption_text(text), count))
+    if not items:
+        return []
+    win0, win1 = window if window is not None else (0.0, max(0.2, clip_dur))
+    win0 = max(0.0, float(win0) - float(trim_t0))
+    win1 = min(float(clip_dur), max(win0 + 0.2, float(win1) - float(trim_t0)))
+    span = max(0.2, win1 - win0)
+    total = sum(count for _, count in items)
+    cursor = win0
+    cues: list[dict[str, Any]] = []
+    for index, (text, count) in enumerate(items):
+        share = span * (count / total)
+        start = cursor
+        end = win1 if index == len(items) - 1 else min(win1, start + max(0.2, share))
+        if end <= start:
+            end = min(win1, start + 0.2)
+        cues.append({
+            "start": round(offset + start, 3),
+            "end": round(offset + end, 3),
+            "text": text,
+            "shot": shot,
+            "source": "script",
+            "align": "proportional",
+        })
+        cursor = end
+    return ensure_cue_monotone(cues)
+
+
+def ensure_cue_monotone(cues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Enforce start < end and non-overlapping adjacent cues before SRT/burn-in."""
+    fixed: list[dict[str, Any]] = []
+    for cue in sorted(cues, key=lambda row: (float(row.get("start") or 0.0), float(row.get("end") or 0.0))):
+        start = float(cue.get("start") or 0.0)
+        end = float(cue.get("end") or 0.0)
+        if end <= start:
+            end = start + 0.2
+        if fixed and start < float(fixed[-1]["end"]) - 1e-6:
+            start = float(fixed[-1]["end"])
+            if end <= start:
+                end = start + 0.2
+            # Pull previous end back slightly when clamped.
+            if start < float(fixed[-1]["end"]):
+                fixed[-1]["end"] = round(max(float(fixed[-1]["start"]) + 0.15, start), 3)
+                start = float(fixed[-1]["end"])
+                if end <= start:
+                    end = start + 0.2
+        fixed.append({**cue, "start": round(start, 3), "end": round(end, 3)})
+    return fixed
+
+
 def detect_trim_window(
     video_path: Path,
     chars: list[dict[str, Any]],
@@ -640,6 +735,7 @@ def align_phrases_to_asr(
     skip_head: int = 0,
     skip_tail: int = 0,
     window_fallback: bool = False,
+    allow_proportional: bool = True,
 ) -> list[dict[str, Any]]:
     """Align spoken phrases 1-to-1 with ASR char timestamps + audio energy end detection."""
     norm_phrases: list[tuple[str, int]] = []
@@ -656,7 +752,21 @@ def align_phrases_to_asr(
     used = chars[skip_head:end_idx]
     expected = sum(cnt for _, cnt in norm_phrases)
     projected = bool(phrases and isinstance(phrases[0], dict))
+
+    def _proportional() -> list[dict[str, Any]]:
+        window = speech_window_for_clip(video_path, used or chars)
+        return proportional_align_phrases(
+            phrases, clip_dur=clip_dur, trim_t0=trim_t0, offset=offset, shot=shot, window=window,
+        )
+
+    if not used:
+        if allow_proportional and phrases:
+            return _proportional()
+        raise ASRTimingMismatch(shot, "missing ASR word timestamps")
+
     if not projected and expected != len(used):
+        if allow_proportional:
+            return _proportional()
         raise ValueError(
             f"{shot}: phrase char count {expected} != ASR chars {len(used)} "
             f"({''.join(c['text'] for c in used)})"
@@ -664,34 +774,42 @@ def align_phrases_to_asr(
 
     dbs = audio_db_bins(video_path)
     spans: list[list[Any]] = []
-    if projected:
-        try:
-            aligned = _projected_alignment(phrases, used, shot=shot)
-        except ASRTimingMismatch:
-            if not window_fallback:
-                raise
-            # Partition the replacement word timings in source-shot coordinates.
-            # Keeping their absolute times lets the normal trim and offset logic place the cues.
-            windows: dict[int, list[dict]] = {}
-            for word in used:
-                windows.setdefault(int(word["start"] // 6), []).append(word)
+    try:
+        if projected:
+            try:
+                aligned = _projected_alignment(phrases, used, shot=shot)
+            except ASRTimingMismatch:
+                if window_fallback:
+                    # Partition the replacement word timings in source-shot coordinates.
+                    windows: dict[int, list[dict]] = {}
+                    for word in used:
+                        windows.setdefault(int(word["start"] // 6), []).append(word)
+                    aligned = []
+                    duration = ffprobe_duration(video_path)
+                    for index in range(max(1, ceil(duration / 6))):
+                        window_end = min(duration, (index + 1) * 6)
+                        for text, first, last, following in _projected_alignment(
+                            phrases, windows.get(index, []), shot=shot
+                        ):
+                            bound = min(following, window_end) if following is not None else window_end
+                            aligned.append((text, first, last, bound))
+                elif allow_proportional:
+                    return _proportional()
+                else:
+                    raise
+        else:
             aligned = []
-            duration = ffprobe_duration(video_path)
-            for index in range(max(1, ceil(duration / 6))):
-                window_end = min(duration, (index + 1) * 6)
-                for text, first, last, following in _projected_alignment(
-                    phrases, windows.get(index, []), shot=shot
-                ):
-                    bound = min(following, window_end) if following is not None else window_end
-                    aligned.append((text, first, last, bound))
-    else:
-        aligned = []
-        pos = 0
-        for text, count in norm_phrases:
-            if count > 0:
-                end = pos + count
-                aligned.append((text, used[pos], used[end - 1], used[end]["start"] if end < len(used) else None))
-                pos = end
+            pos = 0
+            for text, count in norm_phrases:
+                if count > 0:
+                    end = pos + count
+                    aligned.append((text, used[pos], used[end - 1], used[end]["start"] if end < len(used) else None))
+                    pos = end
+    except ASRTimingMismatch:
+        if allow_proportional:
+            return _proportional()
+        raise
+
     for text, first_c, last_c, next_start in aligned:
         if next_start is None or next_start <= last_c["start"]:
             next_start = min(trim_t0 + clip_dur, max(last_c["end"], last_c["start"] + 0.05))
@@ -709,16 +827,17 @@ def align_phrases_to_asr(
         if spans[i][2] > nxt - 0.03:
             spans[i][2] = max(spans[i][1] + 0.20, nxt - 0.03)
 
-    return [
+    return ensure_cue_monotone([
         {
             "start": round(offset + s, 3),
             "end": round(offset + e, 3),
             "text": text,
             "shot": shot,
             "source": "script",
+            "align": "asr_words",
         }
         for text, s, e in spans
-    ]
+    ])
 
 
 def _default_phrases_for_shot(film: Path, shot_obj: dict[str, Any]) -> list[dict]:
@@ -772,7 +891,10 @@ def _has_audio_stream(video_path: Path) -> bool:
 
 def _encode_trimmed_clip(src: Path, dest: Path, t0: float, t1: float, *, width: int, height: int, mute: bool = False, variation: dict | None = None) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    fade_out_st = max(t0, t1 - 0.03)
+    fade = CLIP_AFADE_SEC
+    local_dur = max(fade * 2 + 1e-3, t1 - t0)
+    # afade timestamps are relative to the trimmed output timeline after -ss/-to.
+    fade_out_st = max(0.0, local_dur - fade)
     has_audio = not mute and _has_audio_stream(src)
     vf = (
         f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
@@ -785,6 +907,10 @@ def _encode_trimmed_clip(src: Path, dest: Path, t0: float, t1: float, *, width: 
     if mute:
         cmd = ["ffmpeg", "-y", "-ss", f"{t0:.3f}", "-i", str(src), "-t", f"{t1-t0:.3f}", "-an", "-vf", vf]
     elif has_audio:
+        try:
+            from .music_strip import clip_afade_filter
+        except ImportError:
+            from music_strip import clip_afade_filter  # type: ignore
         cmd = [
             "ffmpeg",
             "-y",
@@ -797,7 +923,7 @@ def _encode_trimmed_clip(src: Path, dest: Path, t0: float, t1: float, *, width: 
             "-vf",
             vf,
             "-af",
-            f"afade=t=in:st={t0:.3f}:d=0.025,afade=t=out:st={fade_out_st:.3f}:d=0.03",
+            clip_afade_filter(duration=local_dur, fade=fade),
         ]
     else:
         dur = max(0.2, t1 - t0)
@@ -907,8 +1033,16 @@ def _mux_timeline_audio(film: Path, video: Path, timeline: dict, destination: Pa
                 leading_trim[span["owner"]] = scan["recommended_trim"][0] if scan.get("leading_glitch") else 0.0
             suppress_until = max(0.0, leading_trim[span["owner"]] - start)
         reduction = f",volume=0:enable='lt(t,{suppress_until:.6f})'" if suppress_until else ""
-        filters.append(f"[{idx}:a:0]atrim=start={start:.6f}:end={end:.6f},asetpts=PTS-STARTPTS,"
-                       f"aformat=sample_rates=48000:channel_layouts=stereo{reduction},apad,atrim=duration={duration:.6f}[a{idx}]")
+        try:
+            from .music_strip import clip_afade_filter
+        except ImportError:
+            from music_strip import clip_afade_filter  # type: ignore
+        micro = clip_afade_filter(duration=duration, fade=CLIP_AFADE_SEC)
+        filters.append(
+            f"[{idx}:a:0]atrim=start={start:.6f}:end={end:.6f},asetpts=PTS-STARTPTS,"
+            f"aformat=sample_rates=48000:channel_layouts=stereo{reduction},"
+            f"{micro},apad,atrim=duration={duration:.6f}[a{idx}]"
+        )
     count = len(filters)
     filters.append("".join(f"[a{idx}]" for idx in range(1, count + 1)) + f"concat=n={count}:v=0:a=1[aout]")
     cmd.extend(["-filter_complex", ";".join(filters), "-map", "0:v:0", "-map", "[aout]", "-c:v", "copy",
@@ -930,6 +1064,7 @@ def assemble_film(
     language: str = "zh",
     differentiate: bool = False,
     matrix_seed: str | int | None = None,
+    strip_h3_music: bool | None = None,
     _timing_asr: tuple[str, Path] | None = None,
 ) -> dict[str, Any]:
     """Trim glitches, concatenate shots, duck BGM, align ASR cues, and emit final deliverables."""
@@ -951,6 +1086,13 @@ def assemble_film(
         errors = validate_visual_lock_data(read_strict_json(visual_lock), film, shots)
         if errors:
             raise ValueError("; ".join(errors))
+    try:
+        from . import music_strip as _music_strip
+    except ImportError:
+        import music_strip as _music_strip  # type: ignore
+    music_summary = _music_strip.strip_film_shots(film, ids, enabled=strip_h3_music)
+    for line in music_summary.get("log_lines") or []:
+        print(f"[replica-pipeline] {line}", flush=True)
     adaptations = adaptation_report(shots)
     spanning = any({"audio_owner", "audio_in", "audio_out", "visual_sec"} & row.keys() for row in shots)
     timeline = build_assembly_timeline(film, shots) if spanning else None
@@ -1018,10 +1160,7 @@ def assemble_film(
             if phrases and asr_cand.is_file():
                 inputs[str(asr_cand.resolve())] = file_sha256(asr_cand)
             chars = asr_chars(asr_cand) if phrases and asr_cand.is_file() else []
-            if phrases and not chars and sid == timing_shot:
-                raise ASRTimingMismatch(sid, phrases[0]["spoken"])
-            if phrases and not chars and (not allow_uncaptioned or not skip_gate):
-                raise ValueError(f"{sid}: verified ASR needs usable word timestamps for captions")
+            # Missing word timestamps no longer hard-fail: Stage 6 falls back to proportional cues.
             if timeline:
                 length = timeline["visuals"][len(trim_jobs)]["duration"]
                 win = {"t0": 0.0, "t1": length, "skip_head_chars": 0}
@@ -1090,32 +1229,54 @@ def assemble_film(
             _clean_remux(raw_concat, strict_bgm)
 
         cues: list[dict[str, Any]] = []
+        caption_fallbacks: list[dict[str, Any]] = []
+        align_modes: set[str] = set()
         offset = 0.0
         for s, src, dest, chars, win, phrases in ([] if timeline else trim_jobs):
             sid = s["id"]
             clip_dur = ffprobe_duration(dest)
-            if chars and phrases:
-                cues.extend(
-                    align_phrases_to_asr(
-                        src,
-                        chars,
-                        phrases,
-                        trim_t0=win["t0"],
-                        clip_dur=clip_dur,
-                        offset=offset,
-                        shot=sid,
-                        skip_head=win["skip_head_chars"],
-                        window_fallback=sid == timing_shot,
-                    )
+            if phrases:
+                shot_cues = align_phrases_to_asr(
+                    src,
+                    chars,
+                    phrases,
+                    trim_t0=win["t0"],
+                    clip_dur=clip_dur,
+                    offset=offset,
+                    shot=sid,
+                    skip_head=win.get("skip_head_chars") or 0,
+                    window_fallback=sid == timing_shot,
+                    allow_proportional=True,
                 )
+                if any(cue.get("align") == "proportional" for cue in shot_cues):
+                    caption_fallbacks.append({"shot": sid, "caption_align_fallback": "proportional"})
+                    align_modes.add("proportional")
+                    print(f"[replica-pipeline] caption_align_fallback: proportional ({sid})", flush=True)
+                else:
+                    align_modes.add("asr_words")
+                cues.extend(shot_cues)
             offset += clip_dur
         if timeline:
             owner_cues = {}
             for row, src, _, chars, _, phrases in trim_jobs:
-                if chars and phrases:
-                    owner_cues[row["id"]] = align_phrases_to_asr(src, chars, phrases, trim_t0=0,
-                                                               clip_dur=ffprobe_duration(src), shot=row["id"],
-                                                               window_fallback=row["id"] == timing_shot)
+                if phrases:
+                    shot_cues = align_phrases_to_asr(
+                        src, chars, phrases, trim_t0=0,
+                        clip_dur=ffprobe_duration(src), shot=row["id"],
+                        window_fallback=row["id"] == timing_shot, allow_proportional=True,
+                    )
+                    if any(cue.get("align") == "proportional" for cue in shot_cues):
+                        caption_fallbacks.append(
+                            {"shot": row["id"], "caption_align_fallback": "proportional"}
+                        )
+                        align_modes.add("proportional")
+                        print(
+                            f"[replica-pipeline] caption_align_fallback: proportional ({row['id']})",
+                            flush=True,
+                        )
+                    else:
+                        align_modes.add("asr_words")
+                    owner_cues[row["id"]] = shot_cues
             for span in timeline["audio"]:
                 for cue in owner_cues.get(span["owner"], []):
                     start = max(cue["start"], span["audio_in"])
@@ -1125,6 +1286,7 @@ def assemble_film(
                         cues.append({**cue, "start": round(start + shift, 3), "end": round(end + shift, 3)})
             offset = timeline["duration"]
 
+        cues = ensure_cue_monotone(cues)
         if not cues and (not allow_uncaptioned or (has_spoken and not skip_gate)):
             raise ValueError(
                 "No caption cues produced (fail-closed). Check qa/asr/Sxx.json & spoken text, "
@@ -1140,7 +1302,12 @@ def assemble_film(
             burn_subtitles(strict_bgm, cues, captioned, width=width, height=height, ass_path=ass_path, work_dir=work / "pngs")
             if not ass_path.exists():
                 ass_path.write_text(build_ass_subtitles(cues, width=width, height=height))
-            align_mode = "asr_words"
+            if "proportional" in align_modes and "asr_words" not in align_modes:
+                align_mode = "proportional"
+            elif "proportional" in align_modes:
+                align_mode = "asr_words+proportional"
+            else:
+                align_mode = "asr_words"
         else:
             ass_path.write_text(build_ass_subtitles([], width=width, height=height))
             _clean_remux(strict_bgm, captioned)
@@ -1154,6 +1321,12 @@ def assemble_film(
             "explicit_silent": bool(not cues and allow_uncaptioned),
             "cues_count": len(cues),
             "caption_align": align_mode,
+            "caption_align_fallback": caption_fallbacks,
+            "music_strip": {
+                "stripped_shots": music_summary.get("stripped_shots") or [],
+                "log_lines": music_summary.get("log_lines") or [],
+            },
+            "clip_afade_sec": CLIP_AFADE_SEC,
             "width": width,
             "height": height,
             "caption_font_px": recommended_font_size(width),
@@ -1276,10 +1449,10 @@ def validate_assemble_data(film: Path, *, strict: bool = False) -> list[str]:
         )
     elif has_captions:
         align = str(chk.get("caption_align") or "").strip().lower()
-        if align != "asr_words":
+        if align not in {"asr_words", "proportional", "asr_words+proportional"}:
             errs.append(
                 "assemble-check.json: caption_align must be 'asr_words' "
-                "(linear uniform cue splitting causes caption drift)"
+                "(or proportional fallback) — linear uniform cue splitting causes caption drift"
             )
         width = int(chk.get("width") or 0)
         font_px = int(chk.get("caption_font_px") or 0)
