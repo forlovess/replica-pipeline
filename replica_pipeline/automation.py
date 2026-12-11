@@ -4530,18 +4530,23 @@ def _write_shot_record(film: Path, shot_id: str, mutate) -> dict:
 
 def charge_still_attempt(film: Path, shot_id: str) -> bool:
     """Count one still draw against the shot ledger. Missing autorun state does not impose the cross-run cap."""
-    report = _load_autorun_report(film)
-    if not report:
+    try:
+        from . import runtime_opts
+    except ImportError:
+        import runtime_opts  # type: ignore
+    with runtime_opts.locked_ledger(film):
+        report = _load_autorun_report(film)
+        if not report:
+            return True
+        record = ensure_shot_state(report, shot_id)
+        cap = STILL_HARD_CAP if record.get("still_rollback_used") else STILL_ATTEMPTS
+        if int(record.get("still_attempts") or 0) >= cap:
+            return False
+        record["still_attempts"] = int(record.get("still_attempts") or 0) + 1
+        record["stage"] = "still"
+        record["status"] = "running"
+        write_json(film / REPORT_NAME, report)
         return True
-    record = ensure_shot_state(report, shot_id)
-    cap = STILL_HARD_CAP if record.get("still_rollback_used") else STILL_ATTEMPTS
-    if int(record.get("still_attempts") or 0) >= cap:
-        return False
-    record["still_attempts"] = int(record.get("still_attempts") or 0) + 1
-    record["stage"] = "still"
-    record["status"] = "running"
-    write_json(film / REPORT_NAME, report)
-    return True
 
 
 def _apply_still_action_rollback(film: Path, shot_id: str, reason: str) -> bool:

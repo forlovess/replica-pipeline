@@ -1236,6 +1236,8 @@ def cmd_night_batch(args: argparse.Namespace) -> int:
         enable_tts_fallback=bool(getattr(args, "enable_tts_fallback", False)),
         require_tts=bool(getattr(args, "require_tts", False)),
         on_stage_cmd=getattr(args, "on_stage_cmd", None),
+        stills_concurrency=getattr(args, "stills_concurrency", None),
+        h3_concurrency=getattr(args, "h3_concurrency", None),
     )
     print(json.dumps({"passed": result["passed"], "failed": result["failed"],
                       "total": result["total"], "elapsed_sec": result["elapsed_sec"]},
@@ -1789,6 +1791,10 @@ def main() -> int:
         p.add_argument("--on-stage-cmd",
                        help="Optional shell command run on progress events "
                             "(env: PROGRESS_EVENT/FILM/STAGE/SHOT/STATUS/MESSAGE); failures are ignored")
+        p.add_argument("--stills-concurrency", type=int, default=None,
+                       help="Per-film parallel still workers after PERSON-LOCK (default 3)")
+        p.add_argument("--h3-concurrency", type=int, default=None,
+                       help="Per-film parallel H3 workers for S02–SN after S01 (default 2)")
         p.set_defaults(func=cmd_night_batch)
 
     p = sub.add_parser("extract-bgm")

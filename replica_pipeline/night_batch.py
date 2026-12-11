@@ -140,6 +140,8 @@ def batch_autorun(
     enable_tts_fallback: bool = False,
     require_tts: bool = False,
     on_stage_cmd: str | None = None,
+    stills_concurrency: int | None = None,
+    h3_concurrency: int | None = None,
 ) -> dict[str, Any]:
     """Run autorun serially across films; never abort the queue on a single FAIL."""
     queue = discover_films(films)
@@ -188,6 +190,8 @@ def batch_autorun(
                 require_tts=require_tts,
                 on_stage_cmd=on_stage_cmd,
                 progress_reporter=film_progress,
+                stills_concurrency=stills_concurrency,
+                h3_concurrency=h3_concurrency,
             )
             row["verdict"] = result.get("verdict")
             row["status"] = "PASS" if result.get("verdict") == "PASS" else "FAIL"

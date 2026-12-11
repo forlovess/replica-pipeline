@@ -299,6 +299,61 @@ class SoftActionAndRetryCapTests(unittest.TestCase):
             self.assertIn("showcase", prompt.casefold())
 
 
+class StillAttemptChargeLockTests(unittest.TestCase):
+    def test_concurrent_charge_still_attempt_does_not_lose_counts(self):
+        from replica_pipeline import automation
+
+        with tempfile.TemporaryDirectory() as directory:
+            film = Path(directory)
+            (film / "qa").mkdir(parents=True)
+            _write_json(film / automation.REPORT_NAME, {
+                "shots": {"S02": {**automation.blank_shot_state(), "still_attempts": 0}},
+            })
+            barrier = threading.Barrier(8)
+            outcomes: list[bool] = []
+
+            def worker() -> None:
+                barrier.wait(timeout=5)
+                outcomes.append(automation.charge_still_attempt(film, "S02"))
+
+            threads = [threading.Thread(target=worker) for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+            report = json.loads((film / automation.REPORT_NAME).read_text())
+            attempts = int(report["shots"]["S02"]["still_attempts"])
+            self.assertEqual(attempts, sum(1 for ok in outcomes if ok))
+            self.assertLessEqual(attempts, automation.STILL_HARD_CAP)
+
+
+class NightBatchConcurrencyForwardTests(unittest.TestCase):
+    def test_batch_autorun_forwards_concurrency_kwargs(self):
+        from replica_pipeline import night_batch
+
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            film = parent / "01-x"
+            (film / "qa").mkdir(parents=True)
+            _write_json(film / "qa" / "PIPELINE.json", {"stages": {}})
+            captured: dict = {}
+
+            def fake_autorun(path, **kwargs):
+                captured.update(kwargs)
+                return {"verdict": "PASS"}
+
+            with patch.object(night_batch.automation, "autorun", side_effect=fake_autorun), \
+                    patch.object(night_batch, "_default_source", return_value=None), \
+                    patch.object(night_batch, "_write_reports",
+                                 return_value={"passed": 1, "failed": 0, "total": 1, "elapsed_sec": 0}):
+                night_batch.batch_autorun(
+                    [film], assemble=False, through_stage=1,
+                    stills_concurrency=4, h3_concurrency=3,
+                )
+            self.assertEqual(captured.get("stills_concurrency"), 4)
+            self.assertEqual(captured.get("h3_concurrency"), 3)
+
+
 class TimelineSilentMuxTests(unittest.TestCase):
     def test_empty_spoken_marked_silent_in_timeline(self):
         with tempfile.TemporaryDirectory() as directory:
