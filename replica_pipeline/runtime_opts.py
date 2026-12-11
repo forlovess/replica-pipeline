@@ -10,7 +10,20 @@ from typing import Iterator
 # After S01 PERSON-LOCK, fan out remaining stills; 4 covers a typical 5-shot film in one wave.
 DEFAULT_STILLS_CONCURRENCY = 4
 # Keep 2 as a local-H3 prequeue buffer: while shot A is downloaded/WhisperX/VLM'd, shot B stays on GPU.
-DEFAULT_H3_CONCURRENCY = 2
+DEFAULT_H3_CONCURRENCY_LOCAL = 2
+DEFAULT_H3_CONCURRENCY_ONLINE = 5
+# Backward-compatible alias: local profile default.
+DEFAULT_H3_CONCURRENCY = DEFAULT_H3_CONCURRENCY_LOCAL
+# night_batch Stage 5 concurrent films: exclusive locally; modest fan-out online.
+DEFAULT_H3_BATCH_SLOTS_LOCAL = 1
+DEFAULT_H3_BATCH_SLOTS_ONLINE = 2
+DEFAULT_H3_BATCH_SLOTS = DEFAULT_H3_BATCH_SLOTS_LOCAL
+DEFAULT_H3_MODE = "local"
+VALID_H3_MODES = frozenset({"local", "online"})
+
+# Process-wide CLI override (set by pipeline entry points). Env H3_MODE is the fallback.
+_cli_h3_mode: str | None = None
+_cli_h3_mode_guard = threading.Lock()
 
 # Visual categories that may be demoted after the first failed take / at exhaustion.
 SOFT_ACTION_CATEGORIES = frozenset({
@@ -35,13 +48,70 @@ def stills_concurrency(value: int | None = None) -> int:
     return DEFAULT_STILLS_CONCURRENCY
 
 
-def h3_concurrency(value: int | None = None) -> int:
+def normalize_h3_mode(value: str | None) -> str:
+    raw = (value or "").strip().lower()
+    if not raw:
+        return DEFAULT_H3_MODE
+    if raw not in VALID_H3_MODES:
+        raise ValueError(f"Invalid H3 mode {value!r}; expected local|online")
+    return raw
+
+
+def set_h3_mode(mode: str | None) -> str:
+    """Install CLI/process override for H3 mode (None clears back to env/default)."""
+    global _cli_h3_mode
+    resolved = None if mode is None else normalize_h3_mode(mode)
+    with _cli_h3_mode_guard:
+        _cli_h3_mode = resolved
+    return h3_mode()
+
+
+def h3_mode(value: str | None = None) -> str:
+    """Resolve H3 mode: explicit arg > CLI override > env H3_MODE > local."""
+    if value is not None:
+        return normalize_h3_mode(value)
+    with _cli_h3_mode_guard:
+        if _cli_h3_mode is not None:
+            return _cli_h3_mode
+    return normalize_h3_mode(os.environ.get("H3_MODE"))
+
+
+def h3_concurrency(value: int | None = None, *, mode: str | None = None) -> int:
+    """Per-film H3 workers. Explicit/CLI/env beat mode profile defaults (local=2, online=5)."""
     if value is not None:
         return max(1, int(value))
     env = os.environ.get("REPLICA_H3_CONCURRENCY", "").strip()
     if env.isdigit():
         return max(1, int(env))
-    return DEFAULT_H3_CONCURRENCY
+    resolved = h3_mode(mode)
+    if resolved == "online":
+        return DEFAULT_H3_CONCURRENCY_ONLINE
+    return DEFAULT_H3_CONCURRENCY_LOCAL
+
+
+def h3_batch_slots(value: int | None = None, *, mode: str | None = None) -> int:
+    """night_batch concurrent Stage 5 films. Explicit/env beat profile (local=1, online=2)."""
+    if value is not None:
+        return max(1, int(value))
+    env = os.environ.get("REPLICA_H3_BATCH_SLOTS", "").strip()
+    if env.isdigit():
+        return max(1, int(env))
+    resolved = h3_mode(mode)
+    if resolved == "online":
+        return DEFAULT_H3_BATCH_SLOTS_ONLINE
+    return DEFAULT_H3_BATCH_SLOTS_LOCAL
+
+
+def apply_h3_mode_profile(mode: str | None = None, *,
+                          h3_concurrency_cli: int | None = None,
+                          h3_batch_slots_cli: int | None = None) -> dict:
+    """Resolve mode + linked defaults; CLI knobs still override individual profile values."""
+    resolved = set_h3_mode(mode) if mode is not None else h3_mode()
+    return {
+        "h3_mode": resolved,
+        "h3_concurrency": h3_concurrency(h3_concurrency_cli, mode=resolved),
+        "h3_batch_slots": h3_batch_slots(h3_batch_slots_cli, mode=resolved),
+    }
 
 
 def ledger_lock(film: Path) -> threading.RLock:

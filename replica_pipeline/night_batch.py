@@ -69,8 +69,27 @@ def _default_source(film: Path) -> Path | None:
     return None
 
 
+def _rollup_h3_usage(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate per-film H3 usage into a batch-level rollup (no API key material)."""
+    rollup = h3_submit.H3UsageStats(h3_mode=str((rows[0] or {}).get("h3_mode") or "local") if rows else "local")
+    for row in rows:
+        usage = row.get("h3_usage")
+        if isinstance(usage, dict):
+            rollup.merge(usage)
+            continue
+        film = row.get("film")
+        if film:
+            try:
+                rollup.merge(h3_submit.collect_film_usage(Path(film)))
+            except Exception:
+                pass
+    data = rollup.as_dict()
+    return json.loads(h3_submit.redact_secrets(json.dumps(data, ensure_ascii=False)))
+
+
 def _write_reports(out_dir: Path, rows: list[dict[str, Any]], *, started: float) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
+    h3_usage = _rollup_h3_usage(rows)
     summary = {
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(started)),
         "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -78,10 +97,13 @@ def _write_reports(out_dir: Path, rows: list[dict[str, Any]], *, started: float)
         "total": len(rows),
         "passed": sum(1 for row in rows if row.get("status") == "PASS"),
         "failed": sum(1 for row in rows if row.get("status") == "FAIL"),
+        "h3_mode": h3_usage.get("h3_mode"),
+        "h3_usage": h3_usage,
         "films": rows,
     }
-    (out_dir / "BATCH_REPORT.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+    json_text = h3_submit.redact_secrets(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+    (out_dir / "BATCH_REPORT.json").write_text(json_text, encoding="utf-8")
+    cost = h3_usage.get("estimated_cost_yuan", "N/A")
     lines = [
         f"# Batch report",
         "",
@@ -89,6 +111,12 @@ def _write_reports(out_dir: Path, rows: list[dict[str, Any]], *, started: float)
         f"- passed: {summary['passed']}",
         f"- failed: {summary['failed']}",
         f"- elapsed_sec: {summary['elapsed_sec']}",
+        f"- h3_mode: {h3_usage.get('h3_mode')}",
+        f"- api_submit_count: {h3_usage.get('api_submit_count', 0)}",
+        f"- transport_retry_count (429/5xx): {h3_usage.get('transport_retry_count', 0)}",
+        f"- business_qc_retry_count: {h3_usage.get('business_qc_retry_count', 0)}",
+        f"- total_generated_video_sec: {h3_usage.get('total_generated_video_sec', 0)}",
+        f"- estimated_cost_yuan: {cost}",
         "",
         "| film | status | elapsed_sec | stage | reason | export | h3_best_effort |",
         "| --- | --- | ---: | --- | --- | --- | --- |",
@@ -106,7 +134,8 @@ def _write_reports(out_dir: Path, rows: list[dict[str, Any]], *, started: float)
                 best=",".join(best) if best else "",
             )
         )
-    (out_dir / "BATCH_REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    md = h3_submit.redact_secrets("\n".join(lines) + "\n")
+    (out_dir / "BATCH_REPORT.md").write_text(md, encoding="utf-8")
     return summary
 
 
@@ -128,6 +157,10 @@ def _best_effort_shots(film: Path) -> list[str]:
 
 
 def _blank_row(film: Path) -> dict[str, Any]:
+    try:
+        from . import runtime_opts
+    except ImportError:
+        import runtime_opts  # type: ignore
     return {
         "film": str(film),
         "status": "FAIL",
@@ -138,6 +171,8 @@ def _blank_row(film: Path) -> dict[str, Any]:
         "verdict": None,
         "h3_best_effort_shots": [],
         "stage": None,
+        "h3_mode": runtime_opts.h3_mode(),
+        "h3_usage": None,
     }
 
 
@@ -162,6 +197,21 @@ def _fill_row_from_result(row: dict[str, Any], film: Path, result: dict[str, Any
     if row["h3_best_effort_shots"]:
         note = "audio_source=h3_best_effort:" + ",".join(row["h3_best_effort_shots"])
         row["reason"] = f"{row['reason']}; {note}" if row.get("reason") else note
+    usage = result.get("h3_usage") if isinstance(result, dict) else None
+    if not isinstance(usage, dict):
+        stages = (result.get("stages") or {}) if isinstance(result, dict) else {}
+        usage = (stages.get("5_h3") or {}).get("h3_usage") if isinstance(stages, dict) else None
+    if not isinstance(usage, dict):
+        try:
+            collected = h3_submit.collect_film_usage(film)
+            if int(collected.get("api_submit_count") or 0) or collected.get("total_generated_video_sec"):
+                usage = collected
+        except Exception:
+            usage = None
+    if isinstance(usage, dict):
+        row["h3_usage"] = json.loads(h3_submit.redact_secrets(json.dumps(usage, ensure_ascii=False)))
+        row["h3_mode"] = usage.get("h3_mode") or row.get("h3_mode")
+    # else: keep any Stage 5 usage already stamped on the row
 
 
 def _autorun_kwargs(
@@ -218,10 +268,26 @@ def batch_autorun(
     h3_concurrency: int | None = None,
     overlap_stages: bool = True,
     h3_endpoints: str | list[str] | None = None,
+    h3_mode: str | None = None,
+    h3_batch_slots: int | None = None,
 ) -> dict[str, Any]:
     """Run autorun across films; optionally overlap Stage 1–4 prefetch / Stage 5 / Stage 6."""
-    if h3_endpoints is not None:
-        h3_submit.configure_h3_endpoints(h3_endpoints)
+    try:
+        from . import runtime_opts
+    except ImportError:
+        import runtime_opts  # type: ignore
+    profile = runtime_opts.apply_h3_mode_profile(
+        h3_mode,
+        h3_concurrency_cli=h3_concurrency,
+        h3_batch_slots_cli=h3_batch_slots,
+    )
+    h3_submit.configure_h3_mode(
+        profile["h3_mode"],
+        h3_endpoints=h3_endpoints,
+        fail_fast=True,
+    )
+    resolved_concurrency = profile["h3_concurrency"]
+    resolved_slots = profile["h3_batch_slots"]
     queue = discover_films(films)
     if not queue:
         raise ValueError("night_batch: no runnable film directories found")
@@ -238,7 +304,7 @@ def batch_autorun(
         require_tts=require_tts,
         on_stage_cmd=on_stage_cmd,
         stills_concurrency=stills_concurrency,
-        h3_concurrency=h3_concurrency,
+        h3_concurrency=resolved_concurrency,
     )
     # Overlap needs Stage 5 + optional Stage 6; otherwise keep the classic serial path.
     if not overlap_stages or through_stage < 5:
@@ -253,6 +319,7 @@ def batch_autorun(
         queue,
         assemble=assemble,
         report_dir=report_dir,
+        h3_batch_slots=resolved_slots,
         **common,
     )
 
@@ -323,9 +390,14 @@ def _batch_overlap(
     *,
     assemble: bool,
     report_dir: Path | None,
+    h3_batch_slots: int = 1,
     **common: Any,
 ) -> dict[str, Any]:
-    """Producer-consumer overlap: prefetch 1–4 | exclusive H3 Stage 5 | async Stage 6."""
+    """Producer-consumer overlap: prefetch 1–4 | Stage 5 (up to h3_batch_slots) | async Stage 6.
+
+    Local default keeps slots=1 (exclusive Stage 5). Online profile defaults to 2 so two
+    films can generate while others prefetch or export.
+    """
     started = time.time()
     report_root = Path(report_dir) if report_dir is not None else Path(queue[0]).resolve().parent
     try:
@@ -339,7 +411,8 @@ def _batch_overlap(
     for row in rows:
         row["status"] = "pending"
     rows_lock = threading.Lock()
-    h3_slot = threading.Semaphore(1)
+    slots = max(1, int(h3_batch_slots or 1))
+    h3_slot = threading.Semaphore(slots)
 
     def publish_reports() -> None:
         with rows_lock:
@@ -450,8 +523,49 @@ def _batch_overlap(
         publish_reports()
 
     prefetch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nb-prefetch")
+    h3_pool = ThreadPoolExecutor(max_workers=slots, thread_name_prefix="nb-h3")
     export_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nb-export")
     export_futures: list[Future] = []
+    export_futures_lock = threading.Lock()
+    h3_futures: list[Future] = []
+
+    def _queue_export(index: int, film: Path, t0: float) -> None:
+        fut = export_pool.submit(run_export, index, film, t0)
+        with export_futures_lock:
+            export_futures.append(fut)
+
+    def run_h3_then_export_safe(index: int, film: Path, t0: float) -> None:
+        with h3_slot:
+            h3_result = run_h3(index, film)
+        # Always capture Stage 5 usage onto the row before optional Stage 6 overwrites status.
+        with rows_lock:
+            _fill_row_from_result(rows[index], film, h3_result, fallback_stage="5_h3")
+        if h3_result.get("verdict") != "PASS":
+            elapsed = round(time.time() - t0, 3)
+            with rows_lock:
+                rows[index]["elapsed_sec"] = elapsed
+                status = rows[index]["status"]
+                detail = rows[index].get("failure_stage") or rows[index].get("reason") or ""
+            try:
+                batch_progress.film_done(index, film, status=status, elapsed_s=elapsed, detail=detail)
+            except Exception:
+                pass
+            publish_reports()
+            return
+        if assemble:
+            _queue_export(index, film, t0)
+            return
+        elapsed = round(time.time() - t0, 3)
+        with rows_lock:
+            rows[index]["elapsed_sec"] = elapsed
+            status = rows[index]["status"]
+            detail = rows[index].get("failure_stage") or rows[index].get("reason") or ""
+        try:
+            batch_progress.film_done(index, film, status=status, elapsed_s=elapsed, detail=detail)
+        except Exception:
+            pass
+        publish_reports()
+
     try:
         next_prefetch: Future | None = prefetch_pool.submit(run_prefetch, 0, queue[0])
         for index, film in enumerate(queue):
@@ -459,7 +573,7 @@ def _batch_overlap(
             t0 = time.time()
             assert next_prefetch is not None
             prefetch_result = next_prefetch.result()
-            # Kick next film's Stage 1–4 while this film takes the H3 slot.
+            # Kick next film's Stage 1–4 while this film takes an H3 slot.
             if index + 1 < len(queue):
                 next_prefetch = prefetch_pool.submit(run_prefetch, index + 1, queue[index + 1])
             else:
@@ -469,43 +583,18 @@ def _batch_overlap(
                 # Prefetch FAIL already recorded; do not touch the live H3 film.
                 continue
 
-            with h3_slot:
-                h3_result = run_h3(index, film)
+            # Submit Stage 5 onto the slot pool so up to `slots` films run concurrently.
+            h3_futures.append(h3_pool.submit(run_h3_then_export_safe, index, film, t0))
 
-            if h3_result.get("verdict") != "PASS":
-                elapsed = round(time.time() - t0, 3)
-                with rows_lock:
-                    _fill_row_from_result(rows[index], film, h3_result, fallback_stage="5_h3")
-                    rows[index]["elapsed_sec"] = elapsed
-                    status = rows[index]["status"]
-                    detail = rows[index].get("failure_stage") or rows[index].get("reason") or ""
-                try:
-                    batch_progress.film_done(index, film, status=status, elapsed_s=elapsed, detail=detail)
-                except Exception:
-                    pass
-                publish_reports()
-                continue
-
-            if assemble:
-                # Release H3 immediately; Stage 6 runs async on CPU/FFmpeg/Demucs.
-                export_futures.append(export_pool.submit(run_export, index, film, t0))
-            else:
-                elapsed = round(time.time() - t0, 3)
-                with rows_lock:
-                    _fill_row_from_result(rows[index], film, h3_result, fallback_stage="5_h3")
-                    rows[index]["elapsed_sec"] = elapsed
-                    status = rows[index]["status"]
-                    detail = rows[index].get("failure_stage") or rows[index].get("reason") or ""
-                try:
-                    batch_progress.film_done(index, film, status=status, elapsed_s=elapsed, detail=detail)
-                except Exception:
-                    pass
-                publish_reports()
-
-        for fut in export_futures:
+        for fut in h3_futures:
+            fut.result()
+        with export_futures_lock:
+            pending_exports = list(export_futures)
+        for fut in pending_exports:
             fut.result()
     finally:
         prefetch_pool.shutdown(wait=True, cancel_futures=False)
+        h3_pool.shutdown(wait=True, cancel_futures=False)
         export_pool.shutdown(wait=True, cancel_futures=False)
 
     with rows_lock:

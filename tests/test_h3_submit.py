@@ -30,16 +30,20 @@ class H3RequestTests(unittest.TestCase):
         self.assertEqual(self.urlopen.call_count, 3)
         self.assertEqual(self.sleep.call_args_list, [call(1), call(2)])
 
-    def test_fourth_timeout_raises(self):
-        last_error = TimeoutError("fourth request")
-        self.urlopen.side_effect = [TimeoutError(), TimeoutError(), TimeoutError(), last_error]
+    def test_transport_retries_exhausted_raises(self):
+        # Default budget: 1 attempt + DEFAULT_TRANSPORT_MAX_RETRIES (5) = 6 urlopen calls.
+        last_error = TimeoutError("final request")
+        self.urlopen.side_effect = [TimeoutError()] * 5 + [last_error]
 
         with self.assertRaises(TimeoutError) as caught:
             h3_submit.req("fake", "/v1/videos")
 
         self.assertIs(caught.exception, last_error)
-        self.assertEqual(self.urlopen.call_count, 4)
-        self.assertEqual(self.sleep.call_args_list, [call(1), call(2), call(4)])
+        self.assertEqual(self.urlopen.call_count, 6)
+        self.assertEqual(
+            self.sleep.call_args_list,
+            [call(1.0), call(2.0), call(4.0), call(8.0), call(16.0)],
+        )
 
     def test_http_400_raises_without_retry(self):
         error = HTTPError("http://example.test", 400, "Bad Request", {}, io.BytesIO(b"bad input"))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import fcntl
 import hashlib
+import io
 import json
 import math
 import os
@@ -78,6 +79,14 @@ except ImportError:  # flat `_pipeline/` on disk
 
 BASE = "http://10.10.254.110:28000"
 FAILURES_NAME = "qa/SHOT-FAILURES.json"
+USAGE_NAME = "qa/H3-USAGE.json"
+# Online prompt soft cap (chars). Oversized prompts fail before spend.
+ONLINE_PROMPT_MAX_CHARS = 12_000
+# Transport/rate-limit retries are independent of business QC MAX_ATTEMPTS.
+DEFAULT_TRANSPORT_MAX_RETRIES = 5
+DEFAULT_KEY_COOLDOWN_SEC = 15.0
+# H3_ONLINE_UNIT_PRICE convention: yuan per successful API submit call by default;
+# set H3_ONLINE_UNIT_PRICE_PER=sec to treat the price as yuan per generated video second.
 
 
 class H3EndpointPool:
@@ -136,13 +145,226 @@ class H3EndpointPool:
             return dict(self._inflight)
 
 
+class H3KeyPool:
+    """Least-inflight / round-robin multi-key pool with per-key 429 cooldown (online mode)."""
+
+    def __init__(self, keys: list[str] | None = None) -> None:
+        cleaned = [str(k).strip() for k in (keys or []) if str(k).strip()]
+        if not cleaned:
+            raise ValueError("H3KeyPool requires at least one API key")
+        self._keys = cleaned
+        self._inflight: dict[int, int] = {i: 0 for i in range(len(cleaned))}
+        self._cooldown_until: dict[int, float] = {}
+        self._lock = threading.Lock()
+        self._rr = 0
+
+    @property
+    def size(self) -> int:
+        return len(self._keys)
+
+    def acquire(self) -> tuple[int, str]:
+        with self._lock:
+            now = time.time()
+            healthy = [i for i in range(len(self._keys)) if self._cooldown_until.get(i, 0) <= now]
+            candidates = healthy or list(range(len(self._keys)))
+            # Prefer least inflight; break ties with rotating index for fairness.
+            chosen = min(
+                candidates,
+                key=lambda i: (self._inflight.get(i, 0), (i - self._rr) % len(self._keys)),
+            )
+            self._inflight[chosen] = self._inflight.get(chosen, 0) + 1
+            self._rr = (chosen + 1) % len(self._keys)
+            return chosen, self._keys[chosen]
+
+    def release(self, index: int | None) -> None:
+        if index is None:
+            return
+        with self._lock:
+            if index in self._inflight:
+                self._inflight[index] = max(0, self._inflight[index] - 1)
+
+    def mark_rate_limited(self, index: int | None, *, ttl_sec: float | None = None) -> None:
+        if index is None:
+            return
+        cool = DEFAULT_KEY_COOLDOWN_SEC if ttl_sec is None else max(1.0, float(ttl_sec))
+        with self._lock:
+            if 0 <= index < len(self._keys):
+                self._cooldown_until[index] = time.time() + cool
+
+    def inflight_snapshot(self) -> dict[int, int]:
+        with self._lock:
+            return dict(self._inflight)
+
+    def cooldown_snapshot(self) -> dict[int, float]:
+        with self._lock:
+            return dict(self._cooldown_until)
+
+
+class H3UsageStats:
+    """Thread-safe usage counters; never stores API key material."""
+
+    __slots__ = ("_lock", "h3_mode", "api_submit_count", "transport_retry_count",
+                 "business_qc_retry_count", "total_generated_video_sec")
+
+    def __init__(self, *, h3_mode: str = "local") -> None:
+        self._lock = threading.Lock()
+        self.h3_mode = h3_mode
+        self.api_submit_count = 0
+        self.transport_retry_count = 0
+        self.business_qc_retry_count = 0
+        self.total_generated_video_sec = 0.0
+
+    def record_submit(self) -> None:
+        with self._lock:
+            self.api_submit_count += 1
+
+    def record_transport_retry(self, n: int = 1) -> None:
+        with self._lock:
+            self.transport_retry_count += max(0, int(n))
+
+    def record_business_qc_retry(self, n: int = 1) -> None:
+        with self._lock:
+            self.business_qc_retry_count += max(0, int(n))
+
+    def record_generated_sec(self, sec: float) -> None:
+        with self._lock:
+            if isinstance(sec, (int, float)) and math.isfinite(sec) and sec > 0:
+                self.total_generated_video_sec += float(sec)
+
+    def merge(self, other: "H3UsageStats | dict | None") -> None:
+        if other is None:
+            return
+        if isinstance(other, H3UsageStats):
+            data = other.as_dict()
+        else:
+            data = other
+        with self._lock:
+            if data.get("h3_mode"):
+                self.h3_mode = str(data["h3_mode"])
+            self.api_submit_count += int(data.get("api_submit_count") or 0)
+            self.transport_retry_count += int(data.get("transport_retry_count") or 0)
+            self.business_qc_retry_count += int(data.get("business_qc_retry_count") or 0)
+            sec = data.get("total_generated_video_sec") or 0
+            if isinstance(sec, (int, float)) and math.isfinite(sec):
+                self.total_generated_video_sec += float(sec)
+
+    def as_dict(self) -> dict:
+        with self._lock:
+            return {
+                "h3_mode": self.h3_mode,
+                "api_submit_count": self.api_submit_count,
+                "transport_retry_count": self.transport_retry_count,
+                "business_qc_retry_count": self.business_qc_retry_count,
+                "total_generated_video_sec": round(self.total_generated_video_sec, 3),
+                "estimated_cost_yuan": estimate_h3_cost(
+                    api_submit_count=self.api_submit_count,
+                    total_generated_video_sec=self.total_generated_video_sec,
+                ),
+                "unit_price": _unit_price_raw(),
+                "unit_price_per": _unit_price_per(),
+            }
+
+
 _endpoint_pool_guard = threading.Lock()
 _endpoint_pool: H3EndpointPool | None = None
+_key_pool_guard = threading.Lock()
+_key_pool: H3KeyPool | None = None
+_online_base_url: str | None = None
+_usage_guard = threading.Lock()
+_usage_stats = H3UsageStats()
+
+
+def _unit_price_raw() -> float | None:
+    raw = os.environ.get("H3_ONLINE_UNIT_PRICE", "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def _unit_price_per() -> str:
+    raw = (os.environ.get("H3_ONLINE_UNIT_PRICE_PER") or "call").strip().lower()
+    return "sec" if raw in {"sec", "second", "seconds", "s"} else "call"
+
+
+def estimate_h3_cost(*, api_submit_count: int, total_generated_video_sec: float) -> float | str:
+    """Estimated yuan from H3_ONLINE_UNIT_PRICE; N/A when unset.
+
+    Convention: H3_ONLINE_UNIT_PRICE is yuan per successful API submit call unless
+    H3_ONLINE_UNIT_PRICE_PER=sec (then yuan per generated video second).
+    """
+    price = _unit_price_raw()
+    if price is None:
+        return "N/A"
+    if _unit_price_per() == "sec":
+        return round(price * float(total_generated_video_sec or 0), 4)
+    return round(price * int(api_submit_count or 0), 4)
+
+
+def redact_secrets(text: str, secrets: list[str] | None = None) -> str:
+    """Strip known API key plaintext from logs / JSON / Markdown dumps."""
+    blob = str(text or "")
+    keys = list(secrets or [])
+    with _key_pool_guard:
+        if _key_pool is not None:
+            keys.extend(_key_pool._keys)
+    for key in keys:
+        if key and key in blob:
+            blob = blob.replace(key, f"key[…{key[-4:]}]" if len(key) >= 4 else "key[redacted]")
+    # Also scrub common env dumps if present.
+    for env_name in ("H3_ONLINE_API_KEYS", "H3_ONLINE_API_KEY", "H3_API_KEY"):
+        val = os.environ.get(env_name, "")
+        if val and val in blob:
+            blob = blob.replace(val, f"${{{env_name}}}")
+        for part in val.split(","):
+            part = part.strip()
+            if part and part in blob:
+                blob = blob.replace(part, f"key[…{part[-4:]}]" if len(part) >= 4 else "key[redacted]")
+    return blob
+
+
+def parse_online_api_keys(value: str | list[str] | None = None) -> list[str]:
+    if isinstance(value, list):
+        items = [str(k).strip() for k in value if str(k).strip()]
+        return list(dict.fromkeys(items))
+    raw = (value if value is not None else (
+        os.environ.get("H3_ONLINE_API_KEYS") or os.environ.get("H3_ONLINE_API_KEY") or ""
+    )).strip()
+    if not raw:
+        return []
+    return list(dict.fromkeys(part.strip() for part in raw.split(",") if part.strip()))
+
+
+def resolve_online_config(*, base_url: str | None = None,
+                          api_keys: str | list[str] | None = None) -> dict:
+    """Validate online auth/endpoints; fail fast with a clear message."""
+    base = (base_url if base_url is not None else os.environ.get("H3_ONLINE_BASE_URL", "")).strip().rstrip("/")
+    keys = parse_online_api_keys(api_keys)
+    missing = []
+    if not base:
+        missing.append("H3_ONLINE_BASE_URL")
+    if not keys:
+        missing.append("H3_ONLINE_API_KEYS (or H3_ONLINE_API_KEY)")
+    if missing:
+        raise ValueError(
+            "online H3 mode requires " + " and ".join(missing)
+            + "; set them before --h3-mode online / H3_MODE=online"
+        )
+    return {"base_url": base, "api_keys": keys}
 
 
 def parse_h3_endpoints(value: str | None = None) -> list[str]:
-    """Parse comma-separated H3 base URLs from explicit value or H3_ENDPOINTS env."""
-    raw = (value if value is not None else os.environ.get("H3_ENDPOINTS", "")).strip()
+    """Parse comma-separated H3 base URLs.
+
+    Local priority when value is unset: H3_LOCAL_ENDPOINTS > H3_ENDPOINTS > H3_BASE_URL.
+    """
+    if value is not None:
+        raw = value.strip()
+    else:
+        raw = (os.environ.get("H3_LOCAL_ENDPOINTS") or os.environ.get("H3_ENDPOINTS") or "").strip()
     if raw:
         items = [part.strip().rstrip("/") for part in raw.split(",") if part.strip()]
         if items:
@@ -179,6 +401,249 @@ def reset_h3_endpoint_pool() -> None:
     global _endpoint_pool
     with _endpoint_pool_guard:
         _endpoint_pool = None
+
+
+def configure_h3_key_pool(keys: str | list[str] | None = None) -> H3KeyPool:
+    global _key_pool
+    parsed = parse_online_api_keys(keys)
+    if not parsed:
+        raise ValueError("online H3 mode requires H3_ONLINE_API_KEYS (or H3_ONLINE_API_KEY)")
+    pool = H3KeyPool(parsed)
+    with _key_pool_guard:
+        _key_pool = pool
+    return pool
+
+
+def key_pool() -> H3KeyPool | None:
+    with _key_pool_guard:
+        return _key_pool
+
+
+def reset_h3_key_pool() -> None:
+    global _key_pool, _online_base_url
+    with _key_pool_guard:
+        _key_pool = None
+        _online_base_url = None
+
+
+def online_base_url() -> str | None:
+    with _key_pool_guard:
+        return _online_base_url
+
+
+def usage_stats() -> H3UsageStats:
+    with _usage_guard:
+        return _usage_stats
+
+
+def reset_usage_stats(*, h3_mode: str | None = None) -> H3UsageStats:
+    global _usage_stats
+    try:
+        from . import runtime_opts
+    except ImportError:
+        import runtime_opts  # type: ignore
+    mode = h3_mode or runtime_opts.h3_mode()
+    with _usage_guard:
+        _usage_stats = H3UsageStats(h3_mode=mode)
+        return _usage_stats
+
+
+def configure_h3_mode(mode: str | None = None, *,
+                      h3_endpoints: str | list[str] | None = None,
+                      online_base_url_value: str | None = None,
+                      online_api_keys: str | list[str] | None = None,
+                      fail_fast: bool = True) -> dict:
+    """Apply local|online profile: endpoints/keys + usage ledger. Fail fast for online misconfig."""
+    try:
+        from . import runtime_opts
+    except ImportError:
+        import runtime_opts  # type: ignore
+    resolved = runtime_opts.set_h3_mode(mode) if mode is not None else runtime_opts.h3_mode()
+    reset_usage_stats(h3_mode=resolved)
+    global _online_base_url
+    if resolved == "online":
+        cfg = resolve_online_config(base_url=online_base_url_value, api_keys=online_api_keys)
+        with _key_pool_guard:
+            _online_base_url = cfg["base_url"]
+        configure_h3_key_pool(cfg["api_keys"])
+        configure_h3_endpoints([cfg["base_url"]])
+        return {
+            "h3_mode": resolved,
+            "base_url": cfg["base_url"],
+            "key_count": len(cfg["api_keys"]),
+            "h3_concurrency": runtime_opts.h3_concurrency(mode=resolved),
+            "h3_batch_slots": runtime_opts.h3_batch_slots(mode=resolved),
+        }
+    reset_h3_key_pool()
+    if h3_endpoints is not None:
+        configure_h3_endpoints(h3_endpoints)
+    else:
+        # Re-read local env (H3_LOCAL_ENDPOINTS / H3_ENDPOINTS / H3_BASE_URL).
+        reset_h3_endpoint_pool()
+        configure_h3_endpoints(None)
+    if fail_fast:
+        pass  # local tolerates missing key until first submit (existing keychain behavior)
+    return {
+        "h3_mode": resolved,
+        "endpoints": endpoint_pool().urls,
+        "h3_concurrency": runtime_opts.h3_concurrency(mode=resolved),
+        "h3_batch_slots": runtime_opts.h3_batch_slots(mode=resolved),
+    }
+
+
+def transport_max_retries() -> int:
+    raw = os.environ.get("H3_TRANSPORT_MAX_RETRIES", "").strip()
+    if raw.isdigit():
+        return max(0, int(raw))
+    return DEFAULT_TRANSPORT_MAX_RETRIES
+
+
+def _retry_after_seconds(exc: urllib.error.HTTPError, fallback: float) -> float:
+    header = ""
+    try:
+        header = exc.headers.get("Retry-After") if exc.headers else ""
+    except Exception:
+        header = ""
+    if header:
+        try:
+            return max(0.1, float(header.strip()))
+        except ValueError:
+            pass
+    # Exponential base with small deterministic jitter from attempt number.
+    return max(0.1, float(fallback))
+
+
+def _transport_backoff_delay(attempt: int, *, retry_after: float | None = None) -> float:
+    """Backoff seconds for transport retries.
+
+    Keeps the historic local cadence (1, 2, 4, …) so existing callers/tests stay stable;
+    honors Retry-After when the server sends it (online rate limits).
+    """
+    if retry_after is not None:
+        return max(0.1, float(retry_after))
+    table = (1.0, 2.0, 4.0, 8.0, 16.0)
+    if 0 <= attempt < len(table):
+        return table[attempt]
+    return 30.0
+
+
+def empty_usage_dict(*, h3_mode: str | None = None) -> dict:
+    try:
+        from . import runtime_opts
+    except ImportError:
+        import runtime_opts  # type: ignore
+    stats = H3UsageStats(h3_mode=h3_mode or runtime_opts.h3_mode())
+    return stats.as_dict()
+
+
+def persist_usage_to_task(state: dict, *, extra: dict | None = None) -> dict:
+    """Merge process usage delta fields into task.json-safe h3_usage (no secrets)."""
+    blob = usage_stats().as_dict()
+    if extra:
+        for key, value in extra.items():
+            if key in {"api_submit_count", "transport_retry_count", "business_qc_retry_count"}:
+                blob[key] = int(blob.get(key) or 0) + int(value or 0)
+            elif key == "total_generated_video_sec":
+                blob[key] = round(float(blob.get(key) or 0) + float(value or 0), 3)
+            elif key == "key_index" and value is not None:
+                blob["key_index"] = int(value)
+            elif key == "h3_mode" and value:
+                blob["h3_mode"] = str(value)
+    # Never allow accidental secret fields.
+    for banned in ("api_key", "api_keys", "H3_ONLINE_API_KEYS", "H3_ONLINE_API_KEY", "H3_API_KEY"):
+        blob.pop(banned, None)
+    state["h3_usage"] = blob
+    return blob
+
+
+def write_film_usage_report(film: Path, stats: dict | None = None) -> dict:
+    film = Path(film)
+    data = dict(stats or usage_stats().as_dict())
+    for banned in ("api_key", "api_keys", "H3_ONLINE_API_KEYS", "H3_ONLINE_API_KEY", "H3_API_KEY"):
+        data.pop(banned, None)
+    path = film / USAGE_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    path.write_text(redact_secrets(text), encoding="utf-8")
+    return data
+
+
+def collect_film_usage(film: Path) -> dict:
+    """Roll up usage from qa/H3-USAGE.json and per-shot task.json h3_usage."""
+    try:
+        from . import runtime_opts
+    except ImportError:
+        import runtime_opts  # type: ignore
+    rollup = H3UsageStats(h3_mode=runtime_opts.h3_mode())
+    report = film / USAGE_NAME
+    if report.is_file():
+        try:
+            rollup.merge(json.loads(report.read_text(encoding="utf-8")))
+        except (OSError, ValueError, TypeError):
+            pass
+    tasks = film / "tasks"
+    if tasks.is_dir():
+        for path in sorted(tasks.glob("*.task.json")):
+            try:
+                state = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                continue
+            usage = state.get("h3_usage") if isinstance(state, dict) else None
+            if isinstance(usage, dict):
+                rollup.merge(usage)
+    return rollup.as_dict()
+
+
+def online_preflight_inputs(*, still_path: Path | None, prompt: str | None,
+                            max_chars: int = ONLINE_PROMPT_MAX_CHARS) -> None:
+    """Fail before spending: still readable + prompt non-empty / not oversized."""
+    if still_path is None:
+        raise AttemptFailed("online preflight: still image path missing", "gate_error")
+    path = Path(still_path)
+    if not path.is_file():
+        raise AttemptFailed(f"online preflight: still image missing: {path}", "gate_error")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise AttemptFailed(f"online preflight: still image unreadable: {exc}", "gate_error") from exc
+    if not data:
+        raise AttemptFailed(f"online preflight: still image empty: {path}", "gate_error")
+    text = (prompt or "").strip()
+    if not text:
+        raise AttemptFailed("online preflight: prompt is empty", "prompt_lint")
+    if len(text) > max_chars:
+        raise AttemptFailed(
+            f"online preflight: prompt oversized ({len(text)} > {max_chars} chars)",
+            "prompt_lint",
+        )
+
+
+def should_skip_online_submit(state: dict, *, prompt_sha256: str | None = None,
+                              seed: int | None = None, duration: float | None = None,
+                              h3_size: dict | None = None) -> bool:
+    """Idempotent resume: valid accepted clip with matching params skips a new online submit."""
+    if state.get("acceptance") != "PASS" or state.get("state") not in {"DOWNLOADED", "NEEDS_ACCEPTANCE"}:
+        return False
+    if not state.get("task_id") or not state.get("sha256"):
+        return False
+    if prompt_sha256 is not None and state.get("prompt_sha256") not in {None, prompt_sha256}:
+        if state.get("prompt_sha256") != prompt_sha256:
+            return False
+    if seed is not None and state.get("seed") not in {None, seed}:
+        if state.get("seed") != seed:
+            return False
+    if duration is not None and state.get("duration_requested") not in {None, duration}:
+        if state.get("duration_requested") != duration:
+            return False
+    if h3_size is not None:
+        saved = {"width": state.get("width"), "height": state.get("height")}
+        if state.get("h3_size"):
+            saved = state["h3_size"] if isinstance(state["h3_size"], dict) else saved
+        if saved.get("width") and saved.get("height"):
+            if saved.get("width") != h3_size.get("width") or saved.get("height") != h3_size.get("height"):
+                return False
+    return True
+
 
 MAX_ATTEMPTS = 3  # tightened from 4: ordinary shots / subclips get 3 content takes
 VIDEO_HARD_CAP = MAX_ATTEMPTS + 1
@@ -291,7 +756,8 @@ def video_attempts_used(film: Path, shot: str, items: list[dict], active: dict |
     return max(logged, len(content_attempt_ids(items, active)))
 
 
-def _lookup_recent_task(key: str, state: dict, *, base: str | None = None) -> str | None:
+def _lookup_recent_task(key: str, state: dict, *, base: str | None = None,
+                        key_index: int | None = None) -> str | None:
     """Ask once for the task created by this submission. Never posts a replacement."""
     if state.get("task_lookup_attempted"):
         return None
@@ -300,11 +766,17 @@ def _lookup_recent_task(key: str, state: dict, *, base: str | None = None) -> st
     if not isinstance(request_id, str) or not request_id:
         return None
     try:
+        lookup_kwargs = {
+            "timeout": 30,
+            "base": base or state.get("h3_endpoint"),
+        }
+        idx = key_index if key_index is not None else state.get("key_index")
+        if idx is not None:
+            lookup_kwargs["key_index"] = idx
         raw = json.loads(req(
             key,
             "/v1/videos?request_id=" + urllib.parse.quote(request_id),
-            timeout=30,
-            base=base or state.get("h3_endpoint"),
+            **lookup_kwargs,
         ))
     except (OSError, ValueError, TypeError, AttributeError, urllib.error.URLError):
         return None
@@ -351,7 +823,8 @@ def base_url() -> str:
 
 
 def log(shot: str, *a) -> None:
-    print(time.strftime("%H:%M:%S"), shot, *a, flush=True)
+    parts = [redact_secrets(str(x)) for x in a]
+    print(time.strftime("%H:%M:%S"), shot, *parts, flush=True)
     try:
         from . import progress as _progress
     except ImportError:
@@ -360,12 +833,28 @@ def log(shot: str, *a) -> None:
         except ImportError:
             return
     try:
-        _progress.note_h3_log(shot, *a)
+        _progress.note_h3_log(shot, *parts)
     except Exception:
         pass
 
 
 def api_key() -> str:
+    """Local-mode API key (H3_API_KEY env or macOS keychain). Online mode uses key_pool()."""
+    try:
+        from . import runtime_opts
+    except ImportError:
+        import runtime_opts  # type: ignore
+    if runtime_opts.h3_mode() == "online":
+        pool = key_pool()
+        if pool is None:
+            configure_h3_mode("online")
+            pool = key_pool()
+        if pool is None:
+            raise ValueError("online H3 mode requires H3_ONLINE_API_KEYS (or H3_ONLINE_API_KEY)")
+        # Prefer an already-acquired pattern via acquire_online_credentials().
+        idx, key = pool.acquire()
+        pool.release(idx)
+        return key
     env_key = os.environ.get("H3_API_KEY", "").strip()
     if env_key:
         return env_key
@@ -384,35 +873,123 @@ def api_key() -> str:
     ).strip()
 
 
+def acquire_online_credentials() -> tuple[int, str, str]:
+    """Return (key_index, api_key, base_url) for online mode. Caller must release_online_credentials."""
+    pool = key_pool()
+    base = online_base_url()
+    if pool is None or not base:
+        configure_h3_mode("online")
+        pool = key_pool()
+        base = online_base_url()
+    if pool is None or not base:
+        raise ValueError("online H3 mode requires H3_ONLINE_BASE_URL and H3_ONLINE_API_KEYS")
+    idx, key = pool.acquire()
+    return idx, key, base
+
+
+def release_online_credentials(key_index: int | None) -> None:
+    pool = key_pool()
+    if pool is not None:
+        pool.release(key_index)
+
+
 def req(key: str, path: str, method: str = "GET", body=None, timeout: int = 120,
-        *, base: str | None = None):
+        *, base: str | None = None, key_index: int | None = None,
+        max_transport_retries: int | None = None, count_submit: bool = False):
+    """HTTP helper with transport/rate-limit retries that do NOT consume MAX_ATTEMPTS.
+
+    Retries HTTP 429 / 502 / 503 / 504 and network timeouts with exponential backoff +
+    jitter (honors Retry-After). Online multi-key: 429 cools down that key_index.
+    """
     headers = {"X-API-Key": key}
     data = None
     if body is not None:
         headers["Content-Type"] = "application/json"
+        # Never serialize secrets into accidental debug dumps of body elsewhere.
         data = json.dumps(body, ensure_ascii=False).encode()
     root = (base or base_url()).rstrip("/")
-    r = urllib.request.Request(root + path, headers=headers, data=data, method=method)
     connection_failures = (TimeoutError, ConnectionError)
-    for retry_delay in (1, 2, 4, None):
+    limit = transport_max_retries() if max_transport_retries is None else max(0, int(max_transport_retries))
+    transport_retries = 0
+    last_exc: BaseException | None = None
+    if count_submit:
+        usage_stats().record_submit()
+    for attempt in range(limit + 1):
+        request = urllib.request.Request(root + path, headers=headers, data=data, method=method)
         try:
-            with urllib.request.urlopen(r, timeout=timeout) as res:
+            with urllib.request.urlopen(request, timeout=timeout) as res:
+                if transport_retries:
+                    usage_stats().record_transport_retry(transport_retries)
+                if key_index is not None:
+                    # Redacted only — callers may persist key_index on the task.
+                    pass
                 return res.read()
         except urllib.error.HTTPError as exc:
-            if retry_delay is None or not (exc.code == 429 or 500 <= exc.code < 600):
+            last_exc = exc
+            retryable = exc.code in {429, 502, 503, 504} or (500 <= exc.code < 600)
+            if not retryable:
+                # Leave the body intact for callers / tests (e.g. HTTP 400).
+                if transport_retries:
+                    usage_stats().record_transport_retry(transport_retries)
                 raise
-            exc.close()
+            try:
+                err_body = exc.read()
+            except Exception:
+                err_body = b""
+            if not isinstance(err_body, (bytes, bytearray)):
+                err_body = b""
+            err_text = err_body.decode("utf-8", "replace")
+            setattr(exc, "_replica_body", err_text)
+            try:
+                exc.fp = io.BytesIO(err_body)
+            except Exception:
+                pass
+            # Local capacity pressure is handled by the submit loop (30s waits) — do not
+            # burn transport retries or hide QUEUE_FULL from the outer handler.
+            if exc.code == 429 and "QUEUE_FULL" in err_text:
+                if transport_retries:
+                    usage_stats().record_transport_retry(transport_retries)
+                raise
+            retry_after = _retry_after_seconds(exc, fallback=_transport_backoff_delay(attempt))
+            if exc.code == 429:
+                pool = key_pool()
+                if pool is not None and key_index is not None:
+                    pool.mark_rate_limited(key_index, ttl_sec=min(60.0, float(retry_after)))
+            if attempt >= limit:
+                if transport_retries:
+                    usage_stats().record_transport_retry(transport_retries)
+                raise
+            transport_retries += 1
+            # Cooldown above makes the next acquire prefer other healthy keys.
+            time.sleep(_transport_backoff_delay(attempt, retry_after=retry_after))
+            continue
         except urllib.error.URLError as exc:
-            if retry_delay is None or not isinstance(exc.reason, connection_failures):
+            last_exc = exc
+            if not isinstance(exc.reason, connection_failures):
+                if transport_retries:
+                    usage_stats().record_transport_retry(transport_retries)
                 raise
             if base:
                 endpoint_pool().mark_unhealthy(base)
-        except connection_failures:
+            if attempt >= limit:
+                if transport_retries:
+                    usage_stats().record_transport_retry(transport_retries)
+                raise
+            transport_retries += 1
+            time.sleep(_transport_backoff_delay(attempt))
+        except connection_failures as exc:
+            last_exc = exc
             if base:
                 endpoint_pool().mark_unhealthy(base)
-            if retry_delay is None:
+            if attempt >= limit:
+                if transport_retries:
+                    usage_stats().record_transport_retry(transport_retries)
                 raise
-        time.sleep(retry_delay)
+            transport_retries += 1
+            time.sleep(_transport_backoff_delay(attempt))
+    if last_exc:
+        raise last_exc
+    raise RuntimeError("H3 request failed without an exception")
 
 
 def inject_audio_tag(prompt: str, *, role: str | None = None) -> str:
@@ -2580,6 +3157,26 @@ def _submit_and_download(film: Path, row: dict, taskf: Path, video: Path, state:
     shot = row["id"]
     if not state.get("task_id") and (other := active_task_guard(film / "tasks", taskf, max_active=max_active)):
         raise PollPending(f"Active task exists: {other.name}")
+    try:
+        from . import runtime_opts
+    except ImportError:
+        import runtime_opts  # type: ignore
+    mode = runtime_opts.h3_mode()
+    state["h3_mode"] = mode
+    key_index: int | None = None
+    if mode == "online":
+        key_index, key, h3_base = acquire_online_credentials()
+        state["h3_endpoint"] = h3_base
+        state["key_index"] = key_index  # redacted index only — never the secret
+        persist_usage_to_task(state, extra={"key_index": key_index, "h3_mode": mode})
+        _save_task(taskf, state)
+        try:
+            return _submit_and_download_on_base(
+                film, row, taskf, video, state, payload, key, h3_base,
+                normalize=normalize, key_index=key_index,
+            )
+        finally:
+            release_online_credentials(key_index)
     key = api_key()
     pool = endpoint_pool()
     existing = state.get("h3_endpoint")
@@ -2588,11 +3185,12 @@ def _submit_and_download(film: Path, row: dict, taskf: Path, video: Path, state:
     else:
         h3_base = pool.acquire()
         state["h3_endpoint"] = h3_base
+        persist_usage_to_task(state, extra={"h3_mode": mode})
         _save_task(taskf, state)
     try:
         return _submit_and_download_on_base(
             film, row, taskf, video, state, payload, key, h3_base,
-            normalize=normalize,
+            normalize=normalize, key_index=None,
         )
     finally:
         pool.release(h3_base)
@@ -2600,10 +3198,11 @@ def _submit_and_download(film: Path, row: dict, taskf: Path, video: Path, state:
 
 def _submit_and_download_on_base(film: Path, row: dict, taskf: Path, video: Path, state: dict,
                                  payload: dict | None, key: str, h3_base: str, *,
-                                 normalize: bool = True) -> dict:
+                                 normalize: bool = True, key_index: int | None = None) -> dict:
     shot = row["id"]
     if payload is None and not state.get("task_id") and state.get("state") in {"SUBMITTING", "UNCERTAIN_SUBMIT"}:
-        found = _lookup_recent_task(key, state, base=h3_base)
+        found = _lookup_recent_task(key, state, base=h3_base,
+                                    **({"key_index": key_index} if key_index is not None else {}))
         _save_task(taskf, state)
         if not found:
             raise SubmitMissingTaskId(f"{shot}: submission has no task_id")
@@ -2612,6 +3211,8 @@ def _submit_and_download_on_base(film: Path, row: dict, taskf: Path, video: Path
     if not state.get("task_id"):
         state.setdefault("request_id", uuid4().hex)
         state["h3_endpoint"] = h3_base
+        if key_index is not None:
+            state["key_index"] = key_index
         _save_task(taskf, state)
         # QUEUE_FULL is capacity pressure, not a bad payload — wait and retry without
         # burning a shot attempt (REJECTED 429 previously exhausted the ladder).
@@ -2621,14 +3222,24 @@ def _submit_and_download_on_base(film: Path, row: dict, taskf: Path, video: Path
         tid = None
         while True:
             try:
-                response = json.loads(req(key, "/v1/videos", "POST", payload, timeout=180, base=h3_base))
+                req_kwargs = {"timeout": 180, "base": h3_base, "count_submit": True}
+                if key_index is not None:
+                    req_kwargs["key_index"] = key_index
+                response = json.loads(req(key, "/v1/videos", "POST", payload, **req_kwargs))
                 obj = response.get("data") or response
                 tid = obj.get("taskId") or obj.get("task_id") or obj.get("id")
                 if tid is None or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", str(tid)):
                     raise ValueError("Submission response missing a valid task ID")
                 break
             except urllib.error.HTTPError as exc:
-                err = exc.read(2000).decode("utf-8", "replace")
+                # Body may already be drained by req()'s transport loop; prefer stashed text.
+                err = getattr(exc, "_replica_body", None)
+                if not isinstance(err, str):
+                    try:
+                        err = exc.read(2000).decode("utf-8", "replace")
+                    except Exception:
+                        err = str(exc)
+                err = redact_secrets(err)
                 if exc.code == 429 and "QUEUE_FULL" in err:
                     if queue_wait_started is None:
                         queue_wait_started = time.time()
@@ -2642,15 +3253,23 @@ def _submit_and_download_on_base(film: Path, row: dict, taskf: Path, video: Path
                     _save_task(taskf, state)
                     time.sleep(30)
                     continue
+                # Transport retries inside req() already exhausted 429/5xx — remaining
+                # 4xx are business rejects; 5xx after transport budget stay uncertain.
                 state.update(state="REJECTED" if 400 <= exc.code < 500 else "UNCERTAIN_SUBMIT",
                              error=f"HTTP {exc.code}: {err[:500]}")
+                persist_usage_to_task(state)
                 _save_task(taskf, state)
                 if state["state"] == "REJECTED":
                     raise AttemptFailed(state["error"]) from exc
                 raise
             except Exception as exc:
-                state.update(state="UNCERTAIN_SUBMIT", error=f"{type(exc).__name__}: {exc}")
-                found = _lookup_recent_task(key, state, base=h3_base)
+                state.update(state="UNCERTAIN_SUBMIT",
+                             error=redact_secrets(f"{type(exc).__name__}: {exc}"))
+                found = _lookup_recent_task(
+                    key, state, base=h3_base,
+                    **({"key_index": key_index} if key_index is not None else {}),
+                )
+                persist_usage_to_task(state)
                 _save_task(taskf, state)
                 if not found:
                     raise SubmitMissingTaskId(f"{shot}: submission has no task_id") from exc
@@ -2658,8 +3277,12 @@ def _submit_and_download_on_base(film: Path, row: dict, taskf: Path, video: Path
                 tid = found
                 break
         state.update(state="SUBMITTED", task_id=str(state.get("task_id") or tid), h3_endpoint=h3_base)
+        if key_index is not None:
+            state["key_index"] = key_index
+        persist_usage_to_task(state)
         _save_task(taskf, state)
-        log(shot, "SUBMITTED", state["task_id"], state["generation_mode"]["mode"], h3_base)
+        log(shot, "SUBMITTED", state["task_id"], state["generation_mode"]["mode"], h3_base,
+            f"key_index={key_index}" if key_index is not None else "")
 
     if not isinstance(state.get("poll_started_epoch"), (int, float)):
         state["poll_started_epoch"] = time.time()
@@ -2668,6 +3291,11 @@ def _submit_and_download_on_base(film: Path, row: dict, taskf: Path, video: Path
     timeout = poll_timeout_sec()
     status = state["state"]
     endpoint = "/v1/videos/" + state["task_id"]
+    poll_kwargs = {"timeout": 40, "base": h3_base}
+    file_kwargs = {"timeout": 300, "base": h3_base}
+    if key_index is not None:
+        poll_kwargs["key_index"] = key_index
+        file_kwargs["key_index"] = key_index
     while True:
         if time.time() - started >= timeout:
             message = f"{shot}: task {state['task_id']} exceeded the {timeout:g}s poll wall clock"
@@ -2675,11 +3303,11 @@ def _submit_and_download_on_base(film: Path, row: dict, taskf: Path, video: Path
             _save_task(taskf, state)
             raise PollTimeout(message)
         try:
-            raw = json.loads(req(key, endpoint, timeout=40, base=h3_base))
+            raw = json.loads(req(key, endpoint, **poll_kwargs))
             obj = raw.get("data") or raw
             next_status = str(obj.get("status", "")).upper()
         except (OSError, ValueError, TypeError, AttributeError) as exc:
-            log(shot, "POLL_ERROR", type(exc).__name__, str(exc)[:120])
+            log(shot, "POLL_ERROR", type(exc).__name__, redact_secrets(str(exc)[:120]))
             time.sleep(15)
             continue
         if next_status != status:
@@ -2699,14 +3327,17 @@ def _submit_and_download_on_base(film: Path, row: dict, taskf: Path, video: Path
             if not recovered:
                 raise AttemptFailed(f"Remote failure: {json.dumps(obj, ensure_ascii=False)[:700]}")
         if status in SUCCESS_STATES or recovered:
-            content = recovered or req(key, endpoint + "/file", timeout=300, base=h3_base)
+            content = recovered or req(key, endpoint + "/file", **file_kwargs)
             part = video.with_suffix(".part")
             part.write_bytes(content)
             trim = _normalize_beat_download(film, row, part, state["task_id"]) if normalize else {}
             part.replace(video)
             if recovered:
                 state["recovered_from_comfy"] = True
+            duration = float(state.get("duration_requested") or row.get("sec") or 0)
+            usage_stats().record_generated_sec(duration)
             state.update(state="NEEDS_ACCEPTANCE", file=str(video), download_sha256=file_sha256(video), **trim)
+            persist_usage_to_task(state)
             _save_task(taskf, state)
             if recovered:
                 log(shot, f"recovered {state['task_id']} from ComfyUI")
@@ -2740,6 +3371,15 @@ def _run(
     video = film / "shots" / f"{shot}.mp4"
     video.parent.mkdir(parents=True, exist_ok=True)
     state = read_strict_json(taskf) if taskf.is_file() else {}
+    try:
+        from . import runtime_opts as _ro
+    except ImportError:
+        import runtime_opts as _ro  # type: ignore
+    if (not reroll and _ro.h3_mode() == "online" and video.is_file()
+            and should_skip_online_submit(state, seed=seed, duration=duration)
+            and not accepted_shot_errors(film, row)):
+        log(shot, "ONLINE_SKIP", "accepted clip matches params")
+        return 0
     if (not state.get("task_id") or reroll) and (other := active_task_guard(taskf.parent, taskf)):
         raise PollPending(f"Active task exists: {other.name}")
     prior = load_candidates(film)["shots"].get(shot, {}).get("items", [])
@@ -2816,6 +3456,18 @@ def _run(
         payload, submitted_meta = _payload_from_inputs(film, row, inputs, duration, seed)
         if submitted_meta != meta:
             raise ValueError(f"{shot}: generation inputs changed during payload construction")
+        try:
+            from . import runtime_opts as _runtime_opts
+        except ImportError:
+            import runtime_opts as _runtime_opts  # type: ignore
+        if _runtime_opts.h3_mode() == "online":
+            stills = list(inputs[1] or [])
+            if not stills:
+                raise AttemptFailed("online preflight: still image path missing", "gate_error")
+            online_preflight_inputs(still_path=stills[0], prompt=prompt)
+        # Business QC retry: prior failed takes already archived into `prior`.
+        if prior:
+            usage_stats().record_business_qc_retry(1)
         state = {**meta, "state": "SUBMITTING", "shot": shot, "duration_requested": duration, "seed": seed,
                  "generation": generation, "task_id": None, "submitted_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
         if "beat_input_binding" in meta and "speech_i2v" not in meta:
@@ -4035,6 +4687,7 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
     except ImportError:
         import runtime_opts  # type: ignore
     workers = runtime_opts.h3_concurrency(concurrency)
+    usage_stats().h3_mode = runtime_opts.h3_mode()
     # Parallel fan-out: S01 (bootstrap) serial, then S02–SN under one film lock.
     if (not _owned_lock and workers > 1 and (shots is None or len(shots) > 1)):
         rows = _plan_rows(film, shots)
@@ -4080,6 +4733,11 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                         merged["skipped"] = list(dict.fromkeys([*merged["skipped"], *(result.get("skipped") or [])]))
                         merged["reused"].update(result.get("reused") or {})
                 merged["complete"] = all(not accepted_shot_errors(film, row) for row in rows)
+                if not _owned_lock:
+                    try:
+                        merged["h3_usage"] = write_film_usage_report(film)
+                    except Exception:
+                        pass
                 return merged
     selected, skipped, reused = [], [], {}
     path = film / FAILURES_NAME
@@ -4518,7 +5176,13 @@ def generate(film: Path, *, shots: list[str] | None = None, base_seed: int = 83,
                         break
             _clear_shot_failure(path, report, sid)
         complete = all(not accepted_shot_errors(film, row) for row in rows)
-    return {"ok": True, "shots": selected, "skipped": skipped, "reused": reused, "complete": complete}
+    result = {"ok": True, "shots": selected, "skipped": skipped, "reused": reused, "complete": complete}
+    if not _owned_lock:
+        try:
+            result["h3_usage"] = write_film_usage_report(film)
+        except Exception:
+            pass
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
