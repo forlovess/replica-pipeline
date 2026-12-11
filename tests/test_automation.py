@@ -445,12 +445,12 @@ class AutorunTests(unittest.TestCase):
     def test_subsecond_source_duration_preserves_the_vo_budget(self):
         row = automation.cut_plan([{"t0": 0, "t1": 3.471, "kind": "product_demo"}])["shots"][0]
         self.assertEqual(row["sec"], 3.471)
-        # Tail headroom (0.4s) shrinks sayable budget to ~3.07s; keep copy under it.
+        # Sayable budget leaves ~12%+ tail cushion; keep copy under it.
         row["spoken"] = "浅粉白格就很适合日常背。"
         self.assertEqual(automation.vo_requirements([row], {}), [])
         timing = automation.vo_speech_timing(row, row["spoken"])
         self.assertLessEqual(timing["estimated_sec"], timing["budget_sec"] + 1e-9)
-        self.assertAlmostEqual(timing["headroom_sec"], 0.4)
+        self.assertGreaterEqual(timing["headroom_sec"], 0.3)
 
     def test_vo_banned_term_uses_the_spoken_reading_in_context(self):
         row = {"id": "S01", "t0": 0, "t1": 6, "sec": 6}

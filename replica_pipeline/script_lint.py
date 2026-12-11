@@ -34,24 +34,36 @@ PACE_RATES_ZH = {
     "fast": 5.6,
 }
 
-# Natural tail breath reserved so H3 finishes the last syllable before the cut.
-# Short showcase shots (<=2s) keep a slightly larger cushion.
-SPEECH_TAIL_HEADROOM_SEC = 0.40
+# Natural tail breath so H3 finishes the last syllable before the cut.
+# Prefer a mild speakable derate (~12–15%) over a fixed 0.4s pad on sub-2s
+# showcase cuts (a hard 0.5s pad leaves almost no room for a real clause).
+SPEECH_TAIL_HEADROOM_SEC = 0.35
 SHORT_SHOT_SEC = 2.0
-SHORT_SHOT_HEADROOM_SEC = 0.50
-# Mild planning derate (~12%) so density targets sit under the hard ceiling.
-SPEECH_PLANNING_DERATE = 0.88
+SHORT_SHOT_HEADROOM_SEC = 0.40
+SPEECH_PLANNING_DERATE = 0.88          # ~12% for normal cuts
+SHORT_SHOT_PLANNING_DERATE = 0.85      # ~15% for <=2s showcase cuts
 
 
 def speech_sayable_budget(shot_sec: float) -> float:
-    """Effective speakable seconds after reserving a natural tail headroom.
+    """Effective speakable seconds after reserving a natural tail cushion.
 
-    Caps VO density so Stage 5 H3 is not planned flush to the slice end
-    (which truncates the final syllable on short showcase cuts).
+    Brief allows either (shot − 0.35/0.4s) or a ~10–15% planning derate. A hard
+    absolute pad on 1.2–1.5s showcase cuts leaves almost no room for a clause,
+    so we use the derate as the primary budget and only apply the absolute pad
+    when it is the *looser* of the two (typical on longer cuts).
     """
     sec = max(0.0, float(shot_sec))
-    headroom = SHORT_SHOT_HEADROOM_SEC if sec <= SHORT_SHOT_SEC + 1e-9 else SPEECH_TAIL_HEADROOM_SEC
-    return max(0.15, round(sec - headroom, 3))
+    derate = SHORT_SHOT_PLANNING_DERATE if sec <= SHORT_SHOT_SEC + 1e-9 else SPEECH_PLANNING_DERATE
+    by_derate = sec * derate
+    abs_pad = SHORT_SHOT_HEADROOM_SEC if sec <= SHORT_SHOT_SEC + 1e-9 else SPEECH_TAIL_HEADROOM_SEC
+    by_pad = sec - abs_pad
+    if sec <= SHORT_SHOT_SEC + 1e-9:
+        # Short showcase: derate only — a fixed 0.4s pad crushes 1.2–1.5s clauses.
+        budget = by_derate
+    else:
+        # Longer cuts: take the stricter of ~12% derate vs absolute 0.35s pad.
+        budget = min(by_derate, by_pad)
+    return max(0.2, round(budget, 3))
 
 
 def speech_headroom_sec(shot_sec: float) -> float:
@@ -373,14 +385,12 @@ def validate_vo_coverage(film: Path, *, draft: tuple[dict, str] | None = None) -
 
 
 def vo_speech_timing(row: dict, spoken: str) -> dict:
-    """Estimate VO timing against the sayable budget (shot sec minus tail headroom)."""
+    """Estimate VO timing against the sayable budget (shot sec with tail cushion)."""
     normal = estimate_zh_speech(spoken)["estimated_sec"]
     raw_budget = row["sec"] if "beat" in row else min(row["sec"], row["t1"] - row["t0"])
     budget = speech_sayable_budget(raw_budget)
-    # Planning derate: treat the sayable window as slightly tighter so drafts
-    # leave breathing room even when estimate sits near the headroom edge.
-    planning_budget = round(budget * SPEECH_PLANNING_DERATE, 3)
-    pace = "fast" if normal > planning_budget else "normal"
+    # Prefer fast pace once normal estimate crosses ~92% of the sayable window.
+    pace = "fast" if normal > budget * 0.92 else "normal"
     estimate = estimate_zh_speech(spoken, pace=pace)["estimated_sec"]
     if estimate > budget or normal > raw_budget * 1.25:
         raise ValueError(
@@ -394,7 +404,7 @@ def vo_speech_timing(row: dict, spoken: str) -> dict:
         "budget_sec": budget,
         "raw_budget_sec": round(float(raw_budget), 3),
         "headroom_sec": speech_headroom_sec(raw_budget),
-        "planning_budget_sec": planning_budget,
+        "planning_budget_sec": budget,
     }
 
 
@@ -739,7 +749,7 @@ def lint_prompt(
                     f"at {pace}) > sayable {sayable:g}s "
                     f"({shot_sec:g}s shot − {headroom:g}s tail) — risk of clipped final syllable"
                 )
-            elif est > sayable * SPEECH_PLANNING_DERATE:
+            elif est > sayable * 0.92:
                 warnings.append(
                     f"{shot_id}: tight timing (~{est:.1f}s vs {sayable:g}s sayable); "
                     f"shorten copy or leave silent showcase on <= {SHORT_SHOT_SEC:g}s cuts"

@@ -11,9 +11,9 @@ sys.path.insert(0, str(ROOT))
 
 from replica_pipeline import assemble_tools  # noqa: E402
 from replica_pipeline.script_lint import (  # noqa: E402
-    SHORT_SHOT_HEADROOM_SEC,
+    SHORT_SHOT_PLANNING_DERATE,
     SHORT_SHOT_SEC,
-    SPEECH_TAIL_HEADROOM_SEC,
+    SPEECH_PLANNING_DERATE,
     estimate_zh_speech,
     lint_prompt,
     speech_headroom_sec,
@@ -87,26 +87,28 @@ class PlannedSpokenCaptionTests(unittest.TestCase):
 
 class ShortShotVoHeadroomTests(unittest.TestCase):
     def test_sayable_budget_reserves_tail_headroom(self) -> None:
-        self.assertAlmostEqual(speech_sayable_budget(6.0), 6.0 - SPEECH_TAIL_HEADROOM_SEC)
-        self.assertAlmostEqual(speech_headroom_sec(6.0), SPEECH_TAIL_HEADROOM_SEC)
-        # Short showcase cuts get the larger cushion.
+        # Longer cuts: stricter of 12% derate vs 0.35s pad → 12% derate wins.
+        self.assertAlmostEqual(speech_sayable_budget(6.0), round(6.0 * SPEECH_PLANNING_DERATE, 3))
+        self.assertGreaterEqual(speech_headroom_sec(6.0), 0.35)
+        # Short showcase cuts use the 15% derate (not a crushing fixed pad).
         self.assertLessEqual(1.5, SHORT_SHOT_SEC)
-        self.assertAlmostEqual(speech_sayable_budget(1.5), 1.5 - SHORT_SHOT_HEADROOM_SEC)
-        self.assertAlmostEqual(speech_headroom_sec(1.5), SHORT_SHOT_HEADROOM_SEC)
+        self.assertAlmostEqual(speech_sayable_budget(1.5), round(1.5 * SHORT_SHOT_PLANNING_DERATE, 3))
+        self.assertGreater(speech_headroom_sec(1.5), 0.2)
+        self.assertAlmostEqual(speech_sayable_budget(4.0), round(4.0 * SPEECH_PLANNING_DERATE, 3))
 
     def test_short_shot_vo_density_rejects_overcrowded_line(self) -> None:
         row = {"id": "S03", "sec": 1.5, "t0": 0.0, "t1": 1.5}
-        # ~8 han chars at normal 4.4/s ≈ 1.82s > sayable 1.0s.
+        # ~8 han chars at normal 4.4/s ≈ 1.82s > sayable 1.275s.
         crowded = "先看这个前面拉链"
         with self.assertRaises(ValueError) as ctx:
             vo_speech_timing(row, crowded)
         self.assertIn("sayable", str(ctx.exception))
-        # A refined short clause must fit inside 1.5 − 0.5 = 1.0s sayable.
+        # A refined short clause must fit inside 1.5 × 0.85 sayable.
         short = "看拉链"
         timing = vo_speech_timing(row, short)
         self.assertLessEqual(timing["estimated_sec"], timing["budget_sec"] + 1e-9)
-        self.assertAlmostEqual(timing["headroom_sec"], SHORT_SHOT_HEADROOM_SEC)
         self.assertAlmostEqual(timing["budget_sec"], speech_sayable_budget(1.5))
+        self.assertGreaterEqual(timing["headroom_sec"], 0.2)
 
     def test_lint_prompt_errors_when_short_shot_overflows_headroom(self) -> None:
         prompt = (
@@ -125,7 +127,7 @@ class ShortShotVoHeadroomTests(unittest.TestCase):
         self.assertLessEqual(est, speech_sayable_budget(4.0) + 1e-9)
         timing = vo_speech_timing(row, spoken)
         self.assertEqual(timing["pace"], "normal")
-        self.assertAlmostEqual(timing["headroom_sec"], SPEECH_TAIL_HEADROOM_SEC)
+        self.assertGreaterEqual(timing["headroom_sec"], 0.3)
 
 
 if __name__ == "__main__":
