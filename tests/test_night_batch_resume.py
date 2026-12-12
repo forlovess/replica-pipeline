@@ -123,6 +123,72 @@ class NightBatchResumeTests(unittest.TestCase):
             self.assertEqual(report["passed"], 1)
             self.assertTrue(calls)  # FAIL was retried
 
+    def test_resume_accepts_rich_film_dict_manifest(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            film = _touch_film(root, "03-kuromi-purple-b")
+            export = root / "exports" / "cached.mp4"
+            export.parent.mkdir(parents=True)
+            export.write_bytes(b"fake")
+            pass_film = _touch_film(root, "01-pass")
+            _write_json(pass_film / "qa/assemble-export.json", {"export": str(export)})
+            # Hand-written stress-batch style manifest (films as dicts).
+            _write_json(root / "BATCH_MANIFEST.json", {
+                "batch": "night-batch-04",
+                "films": [
+                    {
+                        "id": "01-pass",
+                        "film": str(pass_film),
+                        "kit": str(root / "01-pass-kit"),
+                        "sku": "x",
+                    },
+                    {
+                        "id": "03-kuromi-purple-b",
+                        "film": str(film),
+                        "kit": str(root / "03-kit"),
+                        "sku": "kuromi-purple",
+                    },
+                ],
+                "options": {"assemble": True, "overlap_stages": True},
+            })
+            _write_json(root / "BATCH_REPORT.json", {
+                "total": 2,
+                "passed": 1,
+                "failed": 1,
+                "films": [
+                    {"film": str(pass_film), "status": "PASS", "export": str(export)},
+                    {"film": str(film), "status": "FAIL", "reason": "boom", "failure_stage": "5_h3"},
+                ],
+            })
+            state = pipeline.blank_state(film.name)
+            for stage in pipeline.STAGE_ORDER[:4]:
+                state["stages"][stage]["status"] = "pass"
+            pipeline.save(film, state)
+
+            calls: list[str] = []
+
+            def fake_autorun(film_path, **kwargs):
+                calls.append(Path(film_path).name)
+                return {"verdict": "PASS", "export": str(Path(film_path) / "out.mp4")}
+
+            with mock.patch.object(artifact_io, "validate_video_file", return_value=None), \
+                    mock.patch.object(night_batch.automation, "autorun", side_effect=fake_autorun):
+                report = night_batch.batch_autorun(
+                    [],
+                    resume=root,
+                    retry_failed=True,
+                    assemble=True,
+                    overlap_stages=True,
+                    report_dir=root,
+                )
+
+            self.assertTrue(calls)
+            self.assertEqual(set(calls), {"03-kuromi-purple-b"})
+            self.assertNotIn("01-pass", calls)
+            by_name = {Path(r["film"]).name: r for r in report["films"]}
+            self.assertTrue(str(by_name["01-pass"]["status"]).startswith("SKIPPED"))
+            self.assertEqual(by_name["03-kuromi-purple-b"]["status"], "PASS")
+
 
 class AtomicWriteTests(unittest.TestCase):
     def test_mid_write_exception_leaves_no_corrupt_target(self):

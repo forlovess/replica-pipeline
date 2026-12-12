@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -165,6 +166,18 @@ def write_batch_manifest(out_dir: Path, films: list[Path], *, options: dict[str,
     }
     artifact_io.atomic_write_json(out_dir / BATCH_MANIFEST, payload)
     return payload
+
+
+def film_path_from_manifest_entry(entry: Any) -> Path:
+    """Accept plain path strings or rich film dicts written by stress-batch scripts."""
+    if isinstance(entry, dict):
+        film = entry.get("film") or entry.get("path") or entry.get("dir")
+        if not film:
+            raise ValueError(f"night_batch --resume: film entry missing path: {entry!r}")
+        return Path(str(film)).expanduser().resolve()
+    if isinstance(entry, (str, os.PathLike)):
+        return Path(entry).expanduser().resolve()
+    raise ValueError(f"night_batch --resume: unsupported film entry type: {type(entry).__name__}")
 
 
 def load_batch_manifest(batch_dir: Path) -> dict[str, Any]:
@@ -529,7 +542,7 @@ def batch_autorun(
         artifact_io.cleanup_leftover_tmps(resume_dir)
         manifest = load_batch_manifest(resume_dir)
         prior_rows = load_prior_batch_rows(resume_dir)
-        queue = [Path(p).expanduser().resolve() for p in manifest["films"]]
+        queue = [film_path_from_manifest_entry(p) for p in manifest["films"]]
         # Prefer options captured at original batch start when CLI left them default-ish.
         saved = manifest.get("options") if isinstance(manifest.get("options"), dict) else {}
         if closeness is None and saved.get("closeness") is not None:
