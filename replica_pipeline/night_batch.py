@@ -101,7 +101,13 @@ def _write_reports(out_dir: Path, rows: list[dict[str, Any]], *, started: float)
     out_dir.mkdir(parents=True, exist_ok=True)
     h3_usage = _rollup_h3_usage(rows)
     skipped = sum(1 for row in rows if str(row.get("status", "")).startswith("SKIPPED"))
-    passed = sum(1 for row in rows if row.get("status") == "PASS")
+    cached_pass = sum(
+        1 for row in rows
+        if str(row.get("status", "")).startswith("SKIPPED") and "PASS" in str(row.get("status", ""))
+    )
+    fresh_pass = sum(1 for row in rows if row.get("status") == "PASS")
+    # Headline "passed" is batch-green count: fresh PASS + cached PASS (resume skip).
+    passed = fresh_pass + cached_pass
     failed = sum(1 for row in rows if row.get("status") == "FAIL")
     summary = {
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(started)),
@@ -111,6 +117,8 @@ def _write_reports(out_dir: Path, rows: list[dict[str, Any]], *, started: float)
         "passed": passed,
         "failed": failed,
         "skipped": skipped,
+        "fresh_pass": fresh_pass,
+        "cached_pass": cached_pass,
         "h3_mode": h3_usage.get("h3_mode"),
         "h3_usage": h3_usage,
         "films": rows,
@@ -122,7 +130,7 @@ def _write_reports(out_dir: Path, rows: list[dict[str, Any]], *, started: float)
         f"# Batch report",
         "",
         f"- total: {summary['total']}",
-        f"- passed: {summary['passed']}",
+        f"- passed: {summary['passed']} ({summary['fresh_pass']} fresh + {summary['cached_pass']} cached)",
         f"- failed: {summary['failed']}",
         f"- skipped: {summary['skipped']}",
         f"- elapsed_sec: {summary['elapsed_sec']}",
