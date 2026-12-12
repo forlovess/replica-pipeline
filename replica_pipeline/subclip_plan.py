@@ -56,6 +56,13 @@ _JOB_DUAL_STRAP_WEAR = (
 _JOB_DUAL_STRAP_ADJUST = (
     "Use one hand to adjust a rear dual-strap buckle or slider until a clear change is visible, "
     "keeping both original straps attached at their factory points.")
+# Category-safe showcase actions. Subclip jobs must stay plain English (no CJK).
+_JOB_LIFT_PRESENT = (
+    "Lift and present the product steadily so its outline stays visible.")
+_JOB_SLOW_TURN = (
+    "Slowly turn the product to show another surface or detail, then settle into a brief front hold.")
+_JOB_POINT_SELLING = (
+    "Lightly point at the front surface selling point with a fingertip.")
 
 _INTERACTION_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(
@@ -79,7 +86,11 @@ _INTERACTION_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
         r"\b(?:color|look|style|front|angle|turn|tilt|display|show)\b", re.I),
      _JOB_TILT_TURN),
 )
-_DEFAULT_INTERACTIONS = (_JOB_TOUCH_DETAIL, _JOB_SINGLE_SHOULDER, _JOB_OPEN_COMPARTMENT)
+_GENERIC_INTERACTIONS = (_JOB_LIFT_PRESENT, _JOB_SLOW_TURN, _JOB_POINT_SELLING)
+_DEFAULT_INTERACTIONS = _GENERIC_INTERACTIONS
+_APPAREL_INTERACTIONS = (
+    _JOB_SINGLE_SHOULDER, _JOB_ADJUST_CONTROL, _JOB_TOUCH_DETAIL, _JOB_TILT_TURN,
+)
 _DUAL_BACKPACK_INTERACTIONS = (
     _JOB_DUAL_HANDLE_LIFT, _JOB_DUAL_STRAP_WEAR, _JOB_DUAL_STRAP_ADJUST, _JOB_TOUCH_DETAIL, _JOB_TILT_TURN,
 )
@@ -94,6 +105,23 @@ _DUAL_BACKPACK_CUE = re.compile(
     r"双肩包|双肩背|两根肩带|两条肩带|\b(?:backpacks?|rucksacks?|knapsacks?|both\s+straps?)\b", re.I)
 _SINGLE_SHOULDER_PRODUCT = re.compile(
     r"斜挎|单肩包|单肩斜挎|腋下包|\b(?:cross[- ]?body|shoulder\s+bags?|sling\s+bags?|messenger\s+bags?)\b", re.I)
+# Garment words only. A lone 穿 or the word 日常 must not classify a product as apparel.
+_APPAREL_PRODUCT = re.compile(
+    r"连衣裙|半身裙|上衣|外套|衣服|羽绒服|卫衣|衬衫|T恤|针织衫|风衣|大衣|长裤|短裤|"
+    r"\b(?:dresses?|garments?|apparel|jackets?|shirts?|blouses?|coats?|sweaters?|hoodies?|"
+    r"clothing|skirts?|trousers|jeans|t-shirts?)\b",
+    re.I,
+)
+_GENERIC_FORBIDDEN_ACTION = re.compile(
+    r"\b(?:straps?|shoulders?|cavit(?:y|ies)|compartments?|zippers?|buckles?|"
+    r"interiors?|wear(?:ing)?|worn)\b|"
+    r"肩带|内腔|腔体|隔层|拉链",
+    re.I,
+)
+_DUAL_STRAP_JOB = re.compile(
+    r"\bboth (?:original )?(?:shoulder )?straps\b|\bdual-strap\b|\btwo shoulder straps\b|\bsecond strap\b",
+    re.I,
+)
 _SINGLE_SHOULDER_ACTION = re.compile(
     r"\b(?:slip one strap|one strap|single[- ]shoulder|one[- ]shoulder|sling(?:s|ing|ed)?|"
     r"cross[- ]?body|over one shoulder)\b|单肩|斜挎", re.I)
@@ -169,11 +197,28 @@ def product_structure_profile(*, film: Path | None = None, row: dict | None = No
             "kind": "dual_backpack",
             "allows_single_shoulder_action": False,
             "allows_dual_wear": True,
+            "allows_open_cavity": True,
+            "allows_strap_adjust": True,
         }
+    if _APPAREL_PRODUCT.search(text):
+        # Wear and fit-adjust are allowed. Open-cavity is not a default action.
+        return {
+            "kind": "apparel",
+            "allows_single_shoulder_action": True,
+            "allows_dual_wear": False,
+            "allows_open_cavity": True,
+            "allows_strap_adjust": True,
+        }
+    return _generic_structure()
+
+
+def _generic_structure() -> dict:
     return {
         "kind": "generic",
-        "allows_single_shoulder_action": True,
-        "allows_dual_wear": True,
+        "allows_single_shoulder_action": False,
+        "allows_dual_wear": False,
+        "allows_open_cavity": False,
+        "allows_strap_adjust": False,
     }
 
 
@@ -181,20 +226,29 @@ def job_conflicts_structure(job: str, structure: dict | None = None) -> bool:
     """True when a derived action would alter strap count/hardware or invent a conflicting carry mode."""
     if not isinstance(job, str) or not job.strip():
         return False
-    structure = structure or {"kind": "generic", "allows_single_shoulder_action": True}
+    structure = structure or _generic_structure()
     if _STRUCTURE_MUTATION.search(job):
         return True
-    if not structure.get("allows_single_shoulder_action", True) and _SINGLE_SHOULDER_ACTION.search(job):
+    kind = structure.get("kind") or "generic"
+    if kind == "generic" and _GENERIC_FORBIDDEN_ACTION.search(job):
+        return True
+    if not structure.get("allows_single_shoulder_action", False) and _SINGLE_SHOULDER_ACTION.search(job):
+        return True
+    allows_dual = structure.get("allows_dual_wear", kind == "dual_backpack")
+    if not allows_dual and _DUAL_STRAP_JOB.search(job):
         return True
     return False
 
 
 def _structure_safe_defaults(structure: dict) -> tuple[str, ...]:
-    if structure.get("kind") == "dual_backpack":
+    kind = structure.get("kind")
+    if kind == "dual_backpack":
         return _DUAL_BACKPACK_INTERACTIONS
-    if structure.get("kind") == "single_shoulder":
+    if kind == "single_shoulder":
         return (_JOB_SINGLE_SHOULDER, _JOB_TOUCH_DETAIL, _JOB_OPEN_COMPARTMENT, _JOB_TILT_TURN)
-    return _DEFAULT_INTERACTIONS
+    if kind == "apparel":
+        return _APPAREL_INTERACTIONS
+    return _GENERIC_INTERACTIONS
 
 
 def _map_job_for_structure(job: str, structure: dict) -> str:
@@ -206,7 +260,49 @@ def _map_job_for_structure(job: str, structure: dict) -> str:
         if job == _JOB_ADJUST_CONTROL:
             return _JOB_DUAL_STRAP_ADJUST
     defaults = _structure_safe_defaults(structure)
+    for item in defaults:
+        if not job_conflicts_structure(item, structure):
+            return item
     return defaults[0]
+
+
+def allowed_action_prompt(structure: dict) -> str:
+    """Stage 5 subclip action list for this product structure. Plain English only."""
+    kind = (structure or {}).get("kind")
+    if kind == "dual_backpack":
+        return (
+            "Part 2 and later MUST each introduce a distinct hand or upper-body interaction derived from that "
+            "part's spoken meaning (dual-strap wear, top-handle lift, dual-strap adjust, touch/point a front detail, "
+            "open/reveal a compartment, or tilt/turn for a new face). "
+            "Do not let later parts inherit Part 1's vague hold/display/static pose or a talking-head standstill. "
+            "Respect the product's physical structure: never invent straps, relocate hardware, change strap count, "
+            "or force a one-shoulder/sling carry; prefer dual-strap wear, top-handle lift, dual-strap adjust, "
+            "or front detail touch. "
+        )
+    if kind == "single_shoulder":
+        return (
+            "Part 2 and later MUST each introduce a distinct hand or upper-body interaction derived from that "
+            "part's spoken meaning (one-strap wear/carry, touch/point a surface detail, open/reveal a compartment, "
+            "adjust a strap, or tilt/turn for a new face). "
+            "Do not let later parts inherit Part 1's vague hold/display/static pose or a talking-head standstill. "
+            "Never invent a second strap. "
+        )
+    if kind == "apparel":
+        return (
+            "Part 2 and later MUST each introduce a distinct hand or upper-body interaction derived from that "
+            "part's spoken meaning (wear or settle the garment, adjust a fit control, touch/point a surface detail, "
+            "or tilt/turn for a new face). "
+            "Do not let later parts inherit Part 1's vague hold/display/static pose or a talking-head standstill. "
+            "Do not force an open storage cavity. "
+        )
+    return (
+        "Part 2 and later MUST each introduce a distinct hand or upper-body interaction derived from that "
+        "part's spoken meaning, chosen only from: lift and present the product so its outline stays visible; "
+        "slowly turn the product to show another surface or detail, then settle into a brief front hold; "
+        "lightly point at the front surface selling point with a fingertip. "
+        "Do not let later parts inherit Part 1's vague hold/display/static pose or a talking-head standstill. "
+        "Never invent straps or open a storage cavity. "
+    )
 
 
 def valid_visual_response(response: object, *, require_gap: bool = False) -> bool:

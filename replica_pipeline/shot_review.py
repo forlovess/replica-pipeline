@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 
 try:
     from . import beats, review_policy
-    from .config import MAX_SHOT_SEC, MIN_SHOT_SEC
+    from .config import MAX_SHOT_SEC
     from .reference_clip import object_schema, shot_interval, shot_row, source_info
     from .script_lint import SHOT_RE, read_strict_json, validate_action_adaptations
     from .still_qa import build_review_sheet, extract_review_frame
@@ -25,7 +25,7 @@ try:
 except ImportError:
     import beats
     import review_policy
-    from config import MAX_SHOT_SEC, MIN_SHOT_SEC
+    from config import MAX_SHOT_SEC
     from reference_clip import object_schema, shot_interval, shot_row, source_info
     from script_lint import SHOT_RE, read_strict_json, validate_action_adaptations
     from still_qa import build_review_sheet, extract_review_frame
@@ -179,8 +179,10 @@ def beat_decision(response: dict, inputs: dict, *, policy: dict | None = None, l
         computed.append(review_policy.issue("beat_duration", f"Decoded duration {inputs['actual_sec']:.3f}s "
                                             f"exceeds the {beats.tolerance(inputs['closeness']):.0%} beat tolerance.",
                                             "Generate at the bound beat duration."))
+    beat = inputs.get("beat") if isinstance(inputs.get("beat"), dict) else {}
     computed.extend(_product_checks(response, count, inputs["size"], policy=policy, legacy=legacy,
-                                    legacy_carry=review_policy.uses_legacy_scale(inputs)))
+                                    legacy_carry=review_policy.uses_legacy_scale(inputs),
+                                    presenter_visible=beat.get("presenter_visible")))
     decision = review_policy.evaluate(response["issues"], computed, policy=policy, advisory_reported=advisory)
     decision = review_policy.scope_hook_decision(decision, visual_hook=hook, strict_hook=inputs["strict_hook"])
     return _review_result(decision, [{"product_visible": seen} for seen in visible])
@@ -195,9 +197,10 @@ def _review_result(result: dict, frames: list[dict]) -> dict:
 def frame_times(row: dict, source_duration: float) -> list[dict]:
     start, end = shot_interval(row, source_duration)
     sec = row["sec"]
-    if type(sec) not in (int, float) or not MIN_SHOT_SEC <= sec <= MAX_SHOT_SEC:
-        raise ValueError(f"{row['id']}: review requires sec in [{MIN_SHOT_SEC}, {MAX_SHOT_SEC}]")
-    count = max(6, math.ceil(sec))
+    # Non-script shots under 2s are reviewed on their real duration. Beat reviews use _beat_inputs.
+    if type(sec) not in (int, float) or not math.isfinite(sec) or sec <= 0 or sec > MAX_SHOT_SEC:
+        raise ValueError(f"{row['id']}: review requires 0 < sec <= {MAX_SHOT_SEC}")
+    count = max(2, max(6, math.ceil(sec)))
     margin = min(0.1, sec / 4)
     times = [margin + i * (sec - 2 * margin) / (count - 1) for i in range(count)]
     return [{"generated": at, "source": start + at / sec * (end - start)} for at in times]
@@ -274,7 +277,7 @@ def shot_decision(pair: dict, product: dict, windows: list[dict], size: dict, *,
 
 
 def _product_checks(product: dict, count: int, size: dict, *, policy: dict | None = None, legacy: bool = False,
-                    legacy_carry: bool = False) -> list[dict]:
+                    legacy_carry: bool = False, presenter_visible: bool | None = None) -> list[dict]:
     computed = []
     if not isinstance(product, dict):
         raise ValueError("missing structured product review fields")
@@ -288,8 +291,17 @@ def _product_checks(product: dict, count: int, size: dict, *, policy: dict | Non
             computed.append(review_policy.issue("identity", f"frame {i}: identity_ok = false", "Match the target product."))
         computed.extend({**item, "evidence": f"frame {i}: {item['evidence']}"}
                         for item in review_policy.scale_issues(scale, size, policy=policy, legacy=legacy, legacy_carry=legacy_carry))
-    computed.extend(review_policy.flag_issues(product, dict(zip(PRODUCT_FLAGS, ("person", "captions", "identity")))))
+    computed.extend(review_policy.flag_issues(product, {
+        "person_consistent": person_consistency_check(presenter_visible),
+        "no_baked_captions": "captions",
+        "no_hallucinated_tags": "identity",
+    }))
     return computed
+
+
+def person_consistency_check(presenter_visible: object) -> str:
+    """Blocking ``person`` when a face is required; minor ``person_unseen`` when it is not."""
+    return "person_unseen" if presenter_visible is False else "person"
 
 
 def _review_inputs(film: Path, row: dict, *, video: Path | None = None,
@@ -428,8 +440,12 @@ def _review_beat(film: Path, row: dict, video: Path, provider: str, *, record: b
         f"{PRODUCT_IDENTITY_RULE} {review_policy.SCALE_PROMPT} {OUTFIT_RULE} "
         f"Apply the kit's worn fit where applicable: {json.dumps(size.get('worn_rule'), ensure_ascii=False)}. "
         f"Presenter casting: {json.dumps(person.get('traits', {}), ensure_ascii=False)}. "
-        "Use the generated still and target presenter canon to judge continuity. No presenter is expected in "
-        "a product-only beat. Report any baked captions, watermarks and hallucinated attached tags. "
+        f"Presenter visible: {inputs['beat'].get('presenter_visible')}. "
+        "Use the generated still and target presenter canon to judge continuity. "
+        "When the presenter is not visible, absence of a face or presenter is correct: "
+        "set person_consistent true for that product-only part. "
+        "No presenter is expected in a product-only beat. "
+        "Report any baked captions, watermarks and hallucinated attached tags. "
         + review_policy.STILL_ISSUES
     )
     invalid = []

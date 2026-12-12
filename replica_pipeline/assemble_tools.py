@@ -30,7 +30,7 @@ try:
     from .asr_verify import _acoustic_near_pair, _transcribe, align_tokens, timed_tokens
     from .gate import require as pipeline_require
     from .recovery import failure_signature, load_ledger, plan_identity, record_use, save_ledger
-    from .script_lint import DIALOGUE_RE, SHOT_RE, audio_windows, compile_shot_text, plan_visual_durations, project_dual_text, read_strict_json, speech_chars
+    from .script_lint import DIALOGUE_RE, SHOT_RE, audio_windows, compile_shot_text, count_speech_units, plan_visual_durations, project_dual_text, read_strict_json, speech_chars
     from .shot_review import validate_visual_lock_data
     from .video_qa import (
         audio_db_bins,
@@ -44,7 +44,7 @@ except ImportError:
     from asr_verify import _acoustic_near_pair, _transcribe, align_tokens, timed_tokens
     from gate import require as pipeline_require
     from recovery import failure_signature, load_ledger, plan_identity, record_use, save_ledger
-    from script_lint import DIALOGUE_RE, SHOT_RE, audio_windows, compile_shot_text, plan_visual_durations, project_dual_text, read_strict_json, speech_chars
+    from script_lint import DIALOGUE_RE, SHOT_RE, audio_windows, compile_shot_text, count_speech_units, plan_visual_durations, project_dual_text, read_strict_json, speech_chars
     from shot_review import validate_visual_lock_data
     from video_qa import (
         audio_db_bins,
@@ -590,20 +590,21 @@ def proportional_align_phrases(
     shot: str = "",
     window: tuple[float, float] | None = None,
 ) -> list[dict[str, Any]]:
-    """Distribute planned phrase captions across a speech window by character weight."""
-    items: list[tuple[str, int]] = []
+    """Distribute planned phrase captions across a speech window by pronunciation-unit weight."""
+    items: list[tuple[str, float]] = []
     for item in phrases:
         if isinstance(item, dict):
             text = script_caption_text(item)
-            count = len(speech_chars(item.get("spoken") or text))
-            if count:
+            count = count_speech_units(item.get("spoken") or text)
+            if count > 0:
                 items.append((text, count))
             continue
         if isinstance(item, tuple):
-            text, count = item[0], int(item[1])
+            text = item[0]
+            count = count_speech_units(str(text))
         else:
             text = str(item)
-            count = len("".join(ch for ch in text if ch not in PUNCTUATION))
+            count = count_speech_units(text)
         if count > 0:
             items.append((script_caption_text(text), count))
     if not items:

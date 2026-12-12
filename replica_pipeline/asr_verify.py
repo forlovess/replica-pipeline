@@ -117,6 +117,14 @@ CJK = r"[\u3007\u3400-\u9fff\uf900-\ufaff\U00020000-\U0002ee5f\U0002f800-\U0002f
 TOKEN_RE = re.compile(rf"{NUMBER}|{CJK}|[a-z]+(?:'[a-z]+)?")
 GLYPH_RE = re.compile(rf"{CJK}|[a-z]|\d")
 CRITICAL = re.compile(r"#.*|不|没|未|别|无|非|no|not|never|without|[a-z]+n't")
+# Same spoken value written as digits+unit or as the Mandarin reading.
+_ZH_NUMERAL = r"[零〇一二两三四五六七八九十百千万亿]+(?:点[零〇一二两三四五六七八九]+)?"
+_MEASURE_ML_RE = re.compile(r"(?<![A-Za-z])ml(?![A-Za-z])", re.IGNORECASE)
+_SPF_PLUS_RE = re.compile(
+    rf"(?<![A-Za-z])(spf\s*(?:\d+(?:\.\d+)?|{_ZH_NUMERAL}))\s*\+",
+    re.IGNORECASE,
+)
+_TYPE_C_RE = re.compile(r"(?<![A-Za-z])type[\s-]*c(?![A-Za-z])", re.IGNORECASE)
 TRADITIONAL_SPEECH_FOLD = str.maketrans({
     "個": "个", "們": "们", "來": "来", "內": "内", "兩": "两", "關": "关", "別": "别", "剛": "刚",
     "動": "动", "區": "区", "單": "单", "賣": "卖", "買": "买", "問": "问", "圖": "图", "圓": "圆",
@@ -535,12 +543,24 @@ def _harmless_filler_phrase(tokens: list[str]) -> bool:
     return phrase in HARMLESS_FILLER_PHRASES and not any(_is_critical(token) for token in tokens)
 
 
+def _fold_pronunciation_tokens(text: str) -> str:
+    """Map product tokens onto one spoken form so alignment sees the same meaning.
+
+    50ml and 五十毫升 share the number token plus 毫升. SPF50+ and SPF五十加 share
+    SPF, the number, and 加. Type-C, type c, and TypeC share type + c.
+    """
+    text = _TYPE_C_RE.sub("type c", text)
+    text = _SPF_PLUS_RE.sub(lambda match: match.group(1) + "加", text)
+    return _MEASURE_ML_RE.sub("毫升", text)
+
+
 def compare_meaning(expected: str, recognized: str, *, min_coverage: float = 0.80, max_cer: float = 0.35,
                     strict_additions: bool = False, speech_errors: list[dict] | None = None) -> dict:
     spoken, heard = expected, recognized
     if strict_additions:
         # 哪儿 is one syllable. ASR may write its same interrogative reading as 哪.
         spoken, heard = (re.sub(r"哪\s*[儿兒]", "哪", text) for text in (expected, recognized))
+    spoken, heard = _fold_pronunciation_tokens(spoken), _fold_pronunciation_tokens(heard)
     left, right = _tokens(spoken), _tokens(heard)
     matches = align_tokens(left, right, same=_near_same_token)
     coverage = len(matches) / len(left) if left else float(not right)

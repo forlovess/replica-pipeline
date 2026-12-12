@@ -10,9 +10,11 @@ import fcntl
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 from pathlib import Path
+import threading
 import time
 import re
 import shutil
@@ -32,7 +34,8 @@ try:
     from .h3_submit import generate, generation_attempt_counts, shot_prompt
     from .hypit_bridge import prepare_source
     from .image_edit import CODEX_IMAGE_PROVIDER, CodexImageError, edit_image
-    from .person_lock import REQUIRED_TRAITS, apply_person_review, build_person_lock
+    from .person_lock import (REQUIRED_TRAITS, TRAIT_NOT_VISIBLE, all_shots_presenter_hidden, apply_person_review,
+                              build_person_lock, is_hands_only_lock, payload_marks_hands_only)
     from .product_kit import KIT_RECEIPT, install_product_kit, load_product_kit
     from .reference_clip import (CONTINUITY_RULE, CUT_REVIEW_SCHEMA, PLAN_NAME, cut_review_inputs, load_source_regions,
                                  object_schema, replacement_action_at, select_generation_mode, shot_interval, shot_row,
@@ -64,7 +67,8 @@ except ImportError:
     from h3_submit import generate, generation_attempt_counts, shot_prompt
     from hypit_bridge import prepare_source
     from image_edit import CODEX_IMAGE_PROVIDER, CodexImageError, edit_image
-    from person_lock import REQUIRED_TRAITS, apply_person_review, build_person_lock
+    from person_lock import (REQUIRED_TRAITS, TRAIT_NOT_VISIBLE, all_shots_presenter_hidden, apply_person_review,
+                             build_person_lock, is_hands_only_lock, payload_marks_hands_only)
     from product_kit import KIT_RECEIPT, install_product_kit, load_product_kit
     from reference_clip import (CONTINUITY_RULE, CUT_REVIEW_SCHEMA, PLAN_NAME, cut_review_inputs, load_source_regions,
                                 object_schema, replacement_action_at, select_generation_mode, shot_interval, shot_row,
@@ -130,7 +134,7 @@ PLACEMENT_INSIDE = re.compile(
     r"|\benter(?:s|ed|ing)?\s+(?:the|its)\b"
     r"|\b(?:places?|puts?|inserts?|tucks?)\s+(?P<object>[^,.;!?]{1,45})\s+(?:inside|into)\b"
     r"|(?:已|成功|确实|完整)(?:经|地)?(?:放入|放进|装入|塞入|进入|在包内)"
-    r"|(?:放[进入]|装[进入]|塞[进入]|进了)(?:了)?(?:包|主仓|袋|隔层)", re.I)
+    r"|(?:放[进入]|装[进入]|塞[进入]|进了)(?:了)?(?:包(?!装)|主仓|袋(?!装)|隔层)", re.I)
 PLACEMENT_LEFT_OUTSIDE = re.compile(
     r"\b(?:stay\w*|remain\w*|left|still|rest\w*|sits?|lies)\b[^.!?。！？]{0,100}"
     r"(?:on the table|tabletop)|\b(?:is|was)\s+on the (?:table|tabletop)\b"
@@ -608,7 +612,7 @@ def preflight_check(film: Path, *, product_kit: Path | None = None, kit: dict | 
         script = _script_replication(film, product_kit)
     if not script:
         return
-    if _presenter_ready(person):
+    if _presenter_ready(person) or is_hands_only_lock(person):
         return
     presenter = (kit or {}).get("presenter") if isinstance(kit, dict) else None
     if not _presenter_ready(presenter) and product_kit is not None:
@@ -616,7 +620,9 @@ def preflight_check(film: Path, *, product_kit: Path | None = None, kit: dict | 
             presenter = load_product_kit(product_kit).get("presenter")
         except ERRORS:
             presenter = None
-    if _presenter_ready(presenter):
+    if _presenter_ready(presenter) or payload_marks_hands_only(presenter) or payload_marks_hands_only(kit):
+        return
+    if film_hands_only(film, kit=kit if isinstance(kit, dict) else None, product_kit=product_kit):
         return
     raise StageFailure(
         "Script film is missing presenter traits and place in the product kit and qa/PERSON-LOCK.json",
@@ -663,8 +669,56 @@ def _run_lock_pid_path(path: Path) -> Path:
     return Path(str(path) + ".pid")
 
 
-def clear_stale_run_lock(path: Path) -> bool:
-    """Remove abandoned autorun lock PID marker when the holder is dead. Returns True if cleared."""
+DEFAULT_RUN_LOCK_HEARTBEAT_STALE_SEC = 45 * 60
+
+
+def _run_lock_heartbeat_path(path: Path) -> Path:
+    return Path(str(path) + ".heartbeat_at")
+
+
+def run_lock_heartbeat_stale_sec() -> float:
+    raw = os.environ.get("REPLICA_RUN_LOCK_HEARTBEAT_STALE_SEC", "").strip()
+    if not raw:
+        return float(DEFAULT_RUN_LOCK_HEARTBEAT_STALE_SEC)
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("REPLICA_RUN_LOCK_HEARTBEAT_STALE_SEC must be a positive finite number")
+    return value
+
+
+def _refresh_run_lock_heartbeat(path: Path, now: float | None = None) -> float:
+    """Write heartbeat_at as a unix timestamp. Age is ``time.time()`` subtraction, not clock hour."""
+    stamp = time.time() if now is None else float(now)
+    dest = _run_lock_heartbeat_path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    temporary = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
+    temporary.write_text(f"{stamp:.6f}\n")
+    os.replace(temporary, dest)
+    return stamp
+
+
+def _read_run_lock_heartbeat(path: Path) -> float | None:
+    heartbeat_path = _run_lock_heartbeat_path(path)
+    if not heartbeat_path.is_file():
+        return None
+    try:
+        return float(heartbeat_path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _drop_run_lock_markers(path: Path) -> None:
+    _run_lock_pid_path(path).unlink(missing_ok=True)
+    _run_lock_heartbeat_path(path).unlink(missing_ok=True)
+
+
+def clear_stale_run_lock(path: Path, *, now: float | None = None) -> bool:
+    """Remove an abandoned autorun lock. Returns True if the caller may take over.
+
+    A dead PID is cleared immediately. A live PID with a fresh heartbeat_at is kept.
+    A live PID whose heartbeat_at is older than the threshold is stale: the age is
+    ``now - heartbeat_at`` in unix seconds, so midnight does not reset it.
+    """
     path = Path(path)
     pid_path = _run_lock_pid_path(path)
     if not pid_path.is_file():
@@ -672,11 +726,23 @@ def clear_stale_run_lock(path: Path) -> bool:
     try:
         recorded = int(pid_path.read_text().strip())
     except (OSError, ValueError):
-        pid_path.unlink(missing_ok=True)
+        _drop_run_lock_markers(path)
         return True
+    current = time.time() if now is None else float(now)
     if _pid_alive(recorded):
-        return False
-    pid_path.unlink(missing_ok=True)
+        heartbeat = _read_run_lock_heartbeat(path)
+        if heartbeat is None:
+            return False
+        stale_after = run_lock_heartbeat_stale_sec()
+        age = current - heartbeat
+        if age <= stale_after:
+            return False
+        logging.getLogger(__name__).warning(
+            "run lock %s heartbeat_at %.0f is %.0fs old (threshold %.0fs) while pid %s is still alive; "
+            "treating the lock as stale",
+            path, heartbeat, age, stale_after, recorded,
+        )
+    _drop_run_lock_markers(path)
     return True
 
 
@@ -714,15 +780,31 @@ def run_lock(path: Path):
                 # No live pid recorded but flock still busy — refuse rather than corrupt.
                 raise ValueError(f"Run already active: {path.parent}") from exc
         pid_path.write_text(f"{os.getpid()}\n")
+        _refresh_run_lock_heartbeat(path)
+        stop_heartbeat = threading.Event()
+
+        def _pulse() -> None:
+            while not stop_heartbeat.wait(60):
+                try:
+                    if not pid_path.is_file() or pid_path.read_text().strip() != str(os.getpid()):
+                        return
+                    _refresh_run_lock_heartbeat(path)
+                except OSError:
+                    return
+
+        beater = threading.Thread(target=_pulse, name="replica-run-lock-heartbeat", daemon=True)
+        beater.start()
         try:
             yield
         finally:
+            stop_heartbeat.set()
+            beater.join(timeout=1)
             if pid_path.is_file():
                 try:
                     if pid_path.read_text().strip() == str(os.getpid()):
-                        pid_path.unlink(missing_ok=True)
+                        _drop_run_lock_markers(path)
                 except OSError:
-                    pid_path.unlink(missing_ok=True)
+                    _drop_run_lock_markers(path)
     finally:
         try:
             fcntl.flock(lock, fcntl.LOCK_UN)
@@ -809,7 +891,7 @@ def resolve_still_canon_shot_id(person: dict, rows: list[dict]) -> str:
 
 
 def ask(film: Path, shot: str, kind: str, images: list[Path], prompt: str, schema: dict, provider: str,
-        inputs: dict | None = None) -> tuple[dict, dict]:
+        inputs: dict | None = None, *, max_tokens: int | None = None) -> tuple[dict, dict]:
     binding = {"prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                "image_sha256": [file_sha256(p) for p in images], **(inputs or {})}
     try:
@@ -819,7 +901,8 @@ def ask(film: Path, shot: str, kind: str, images: list[Path], prompt: str, schem
             if isinstance(rows, (list, tuple)) and rows:
                 row_count = len(rows)
                 break
-        response, used = invoke_vlm(images, prompt, schema, provider=provider, kind=kind, row_count=row_count)
+        response, used = invoke_vlm(images, prompt, schema, provider=provider, kind=kind,
+                                    row_count=row_count, max_tokens=max_tokens)
         raw = save_raw(film, shot, uuid4().hex, kind, response, used, binding)
     except ERRORS as exc:
         raise StageFailure(f"{kind}: {exc}", "tool_error") from exc
@@ -827,6 +910,155 @@ def ask(film: Path, shot: str, kind: str, images: list[Path], prompt: str, schem
         raise StageFailure(f"{kind}: invalid structured response", "tool_error",
                            evidence={"provider": used, "raw": raw})
     return response, {"provider": used, "raw": raw}
+
+
+VO_GROUP_MIN = 8
+VO_GROUP_MAX = 10
+VO_GROUP_ATTEMPTS = 3
+
+
+def vo_group_max_tokens(group_size: int) -> int:
+    """Structured-output budget for one VO group. Grows with the group and stays at least a few thousand."""
+    size = max(1, int(group_size))
+    return 3000 + 450 * size
+
+
+def vo_shot_groups(rows: list) -> list[list]:
+    """Split a long VO payload into VLM calls of at most 10 shots.
+
+    Films with 10 or fewer shots stay one call. When the count can be partitioned
+    into groups of 8–10, every group is in that band. 22 shots cannot (three groups
+    of 8 would be 24), so they become 8, 7, and 7: three calls, none larger than 10.
+    """
+    items = list(rows)
+    count = len(items)
+    if count <= VO_GROUP_MAX:
+        return [items] if count else []
+    parts = math.ceil(count / VO_GROUP_MAX)
+    base, extra = divmod(count, parts)
+    sizes = [base + 1] * extra + [base] * (parts - extra)
+    if parts <= count // VO_GROUP_MIN and min(sizes) < VO_GROUP_MIN:
+        raise RuntimeError("VO group size fell below the 8-shot floor")
+    groups = []
+    start = 0
+    for size in sizes:
+        groups.append(items[start:start + size])
+        start += size
+    return groups
+
+
+def _require_group_shots(response: dict, group: list) -> None:
+    wanted = [row.get("id") for row in group if isinstance(row, dict) and row.get("id")]
+    if not wanted:
+        return
+    supplied = response.get("shots") if isinstance(response, dict) else None
+    if not isinstance(supplied, list):
+        raise StageFailure("vo group returned no shots", "tool_error")
+    by_id = {}
+    for item in supplied:
+        if isinstance(item, dict) and item.get("id") in wanted and item["id"] not in by_id:
+            by_id[item["id"]] = item
+    missing = [sid for sid in wanted if sid not in by_id]
+    if missing:
+        raise StageFailure("vo group missing shots: " + ", ".join(str(sid) for sid in missing), "tool_error")
+
+
+def _merge_vo_group_payloads(parts: list[dict], schema: dict, groups: list[list]) -> dict:
+    props = schema.get("properties") or {}
+    if "shots" in props:
+        shots = []
+        exhausted = False
+        reasons = []
+        for part, group in zip(parts, groups):
+            _require_group_shots(part, group)
+            wanted = [row.get("id") for row in group if isinstance(row, dict) and row.get("id")]
+            by_id = {item["id"]: item for item in part["shots"] if isinstance(item, dict) and item.get("id") in wanted}
+            shots.extend(by_id[sid] for sid in wanted)
+            exhausted = exhausted or bool(part.get("facts_exhausted"))
+            reason = part.get("density_reason")
+            if isinstance(reason, str) and reason:
+                reasons.append(reason)
+        return {"shots": shots, "facts_exhausted": exhausted, "density_reason": " ".join(reasons)}
+    merged: dict = {}
+    for key, spec in props.items():
+        kind = spec.get("type") if isinstance(spec, dict) else None
+        if kind == "boolean":
+            merged[key] = all(bool(part.get(key)) for part in parts)
+        elif kind == "array":
+            items = []
+            for part in parts:
+                value = part.get(key)
+                if isinstance(value, list):
+                    items.extend(value)
+            merged[key] = items
+        elif kind == "string":
+            texts = [part.get(key) for part in parts if isinstance(part.get(key), str) and part.get(key)]
+            merged[key] = " ".join(texts)
+        else:
+            merged[key] = parts[-1].get(key)
+    return merged
+
+
+def _narrow_vo_adapt_prompt(prompt: str, group: list, *, source_rows: list, binding: dict) -> tuple[str, dict]:
+    needle = f"Timed source shots: {json.dumps(source_rows, ensure_ascii=False)}."
+    if needle not in prompt:
+        raise StageFailure("vo-adapt: could not isolate a shot group in the prompt", "tool_error")
+    replacement = f"Timed source shots: {json.dumps(group, ensure_ascii=False)}."
+    return prompt.replace(needle, replacement, 1), {**binding, "source_rows": group}
+
+
+def _narrow_vo_review_prompt(prompt: str, group: list, *, review_data: dict, source_rows: list,
+                             remake: list, binding: dict) -> tuple[str, dict]:
+    ids = [row.get("id") for row in group if isinstance(row, dict)]
+    id_set = set(ids)
+    source_by_id = {row.get("id"): row for row in source_rows if isinstance(row, dict)}
+    group_data = {
+        **review_data,
+        "source": [source_by_id[sid] for sid in ids if sid in source_by_id],
+        "remake": [row for row in group if isinstance(row, dict) and row.get("id") in id_set],
+    }
+    needle = json.dumps(review_data, ensure_ascii=False)
+    if needle not in prompt:
+        raise StageFailure("vo-review: could not isolate a shot group in the prompt", "tool_error")
+    rows = binding.get("rows") if isinstance(binding.get("rows"), list) else []
+    row_by_id = {row.get("id"): row for row in rows if isinstance(row, dict)}
+    group_rows = [row_by_id[sid] for sid in ids if sid in row_by_id]
+    return prompt.replace(needle, json.dumps(group_data, ensure_ascii=False), 1), {**binding, "rows": group_rows}
+
+
+def ask_vo_grouped(film: Path, shot: str, kind: str, images: list[Path], prompt: str, schema: dict,
+                   provider: str, inputs: dict | None, rows: list, narrow) -> tuple[dict, dict]:
+    """One VLM call for up to 10 shots. Longer films call once per group and retry only the failed group."""
+    groups = vo_shot_groups(rows)
+    if len(groups) <= 1:
+        return ask(film, shot, kind, images, prompt, schema, provider, inputs,
+                   max_tokens=vo_group_max_tokens(len(rows)))
+    parts = []
+    used = None
+    for group in groups:
+        last_error: StageFailure | None = None
+        response = evidence = None
+        for attempt in range(VO_GROUP_ATTEMPTS):
+            try:
+                group_prompt, group_inputs = narrow(prompt, group)
+                response, evidence = ask(
+                    film, shot, kind, images, group_prompt, schema, provider, group_inputs,
+                    max_tokens=vo_group_max_tokens(len(group)),
+                )
+                if "shots" in (schema.get("properties") or {}):
+                    _require_group_shots(response, group)
+                break
+            except StageFailure as exc:
+                last_error = exc
+                if "tool_error" not in exc.categories or attempt + 1 == VO_GROUP_ATTEMPTS:
+                    raise
+        else:
+            raise last_error or StageFailure(f"{kind}: grouped VO call failed", "tool_error")
+        parts.append(response)
+        used = evidence["provider"]
+    merged = _merge_vo_group_payloads(parts, schema, groups)
+    raw = save_raw(film, shot, uuid4().hex, kind, merged, used, inputs or {})
+    return merged, {"provider": used, "raw": raw}
 
 
 def _analyze_presenter(film: Path, provider: str) -> tuple[dict, dict]:
@@ -1103,9 +1335,17 @@ def _vo_draft(plan: dict, response: dict, inputs: list[str], rules: dict, source
                 row.update(allow_generic_hook=True, allow_generic_hook_reason=item["hook_reason"])
         timings[sid] = {"sec": row["sec"], "source_chars": source_count, "remake_chars": remake_count}
     text = "\n".join(script) + "\n"
-    remake_chars = len(speech_chars(compile_remake_text(text)))
-    density = {"source_chars": source_chars, "remake_chars": remake_chars,
-               "ratio": remake_chars / source_chars if source_chars else 0,
+    remake_units = estimate_zh_speech(compile_remake_text(text))["units"]
+    input_units = sum(estimate_zh_speech(line)["units"] for line in inputs)
+    input_chars = sum(len(speech_chars(line)) for line in inputs)
+    if inputs and input_chars and source_chars and input_chars != source_chars:
+        source_units = input_units * (float(source_chars) / input_chars)
+    else:
+        source_units = input_units if inputs else float(source_chars or 0)
+    remake_chars = int(remake_units) if remake_units == int(remake_units) else remake_units
+    source_units = int(source_units) if source_units == int(source_units) else source_units
+    density = {"source_chars": source_units, "remake_chars": remake_chars,
+               "ratio": remake_chars / source_units if source_units else 0,
                "facts_exhausted": response["facts_exhausted"], "looped_claims": False,
                "reason": response["density_reason"], "per_shot": timings}
     errors = pipeline.vo_density_errors(density)
@@ -2172,7 +2412,7 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
             write_json(run_path, {"attempts": history})
             response = reviewed = None
             try:
-                response, evidence = ask(
+                response, evidence = ask_vo_grouped(
                     film, "FILM", "vo-adapt", [opener],
                     "Rewrite timed Chinese commerce ASR for the target product. Preserve each source conversational beat "
                     "in order, including openers, pauses, questions and the close. "
@@ -2203,7 +2443,7 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                     "Return one row per input ID. For empty ASR use empty spoken, role and clause_mapping. "
                     "Use HOST for the main speaker, GUEST or another uppercase role for a distinct speaker. "
                     "S01 hook is the exact spoken opening prefix, including any leading words or fillers, "
-                    "and must fit within three seconds (at most 13 speech units / Chinese characters at 4.4 units/sec). "
+                    f"and must fit within three seconds (at most {round(3 * estimate_zh_speech('啊')['rate'], 1):g} pronunciation units at {estimate_zh_speech('啊')['rate']:g} units/sec). "
                     "For a silent opening use a visible cue. Justify a generic "
                     "opening in hook_reason only when required to match source structure. "
                     "If retry feedback includes locked_shot_ids, copy shots in locked_shot_ids verbatim, field for field, "
@@ -2234,7 +2474,9 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                     + (" Copy these protected response rows field for field. They take precedence over previous_draft "
                        "and the repair instructions. Only shots listed in the H3 instructions above are eligible for "
                        "edits. " + json.dumps(protected, ensure_ascii=False) if protected else ""),
-                    VO_SCHEMA, provider, binding,
+                    VO_SCHEMA, provider, binding, source_rows,
+                    lambda prompt, group: _narrow_vo_adapt_prompt(
+                        prompt, group, source_rows=source_rows, binding=binding),
                 )
                 record["adaptation"] = evidence
                 retry_locked = set(feedback_data.get("locked_shot_ids", ()))
@@ -2303,7 +2545,7 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                     review_data["pronunciation_revision"] = {
                         key: live_rows[replacement_shot][key] for key in ("id", "spoken", "job")
                     }
-                reviewed, review_evidence = ask(
+                reviewed, review_evidence = ask_vo_grouped(
                     film, "FILM", "vo-review", [],
                     "Judge the spoken remake against the source, allowed claims and shot timing. Use clause_mapping "
                     "to locate corresponding beats. Accept every declared substitution that replaces a banned, "
@@ -2336,6 +2578,10 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                        if replacement_shot else "")
                     + json.dumps(review_data, ensure_ascii=False),
                     SCRIPT_VO_REVIEW_SCHEMA if script else VO_REVIEW_SCHEMA, provider, review_binding,
+                    remake,
+                    lambda prompt, group: _narrow_vo_review_prompt(
+                        prompt, group, review_data=review_data, source_rows=source_rows, remake=remake,
+                        binding=review_binding),
                 )
                 decision = review_policy.vo_review(reviewed, computed=vo_requirements(plan["shots"], rules, inputs),
                                                    locked_shot_ids=locked_shot_ids)
@@ -3080,6 +3326,8 @@ def _split_subclip_shot(film: Path, state: dict, row: dict, *, provider: str) ->
     binding = subclip_plan.shot_binding(film, row)
     k = subclip_plan.part_count(row)
     still = subclip_plan.opening(film, row)
+    action_list = subclip_plan.allowed_action_prompt(
+        subclip_plan.product_structure_profile(film=film, row=row))
     prompt = (
         f"Split this one continuous shot into exactly {k} sequential H3 sub-clips. "
         "Partition the spoken line verbatim, in exact order, at natural clause or sentence boundaries. "
@@ -3090,13 +3338,7 @@ def _split_subclip_shot(film: Path, state: dict, row: dict, *, provider: str) ->
         "Keep the required visual outcomes in their original order. Use under 40 words per job in "
         "1–2 short plain sentences in English. Focus on the core observable action and its visible end state. "
         "Omit fingertip-level choreography and exact numeric timestamps from the job. "
-        "Part 2 and later MUST each introduce a distinct hand or upper-body interaction derived from that "
-        "part's spoken meaning (wear/carry, touch/point a surface detail, open/reveal a compartment, "
-        "adjust a fit control, or tilt/turn for a new face). Do not let later parts inherit Part 1's vague "
-        "hold/display/static pose or a talking-head standstill. "
-        "Respect the product's physical structure: never invent straps, relocate hardware, change strap count, "
-        "or force a carry mode the product does not support (for a pure dual-shoulder backpack, forbid "
-        "one-shoulder/sling actions; prefer dual-strap wear, top-handle lift, dual-strap adjust, or front detail touch). "
+        f"{action_list}"
         "Keep dual-backpack parts front-facing or three-quarter; do not rotate into a rear-only buckle close-up "
         "that loses the decorated front and invents a different carry silhouette. "
         "Keep the presenter, product, camera framing and setting continuous throughout. "
@@ -3845,6 +4087,79 @@ def _prepare_visible_outcome_repair(film: Path, state: dict, failure: dict, *, p
     return True
 
 
+def _plan_shots(film: Path) -> list:
+    path = film / PLAN_NAME
+    if not path.is_file():
+        return []
+    try:
+        shots = read_strict_json(path).get("shots")
+    except ERRORS:
+        return []
+    return shots if isinstance(shots, list) else []
+
+
+def _presenter_shot_rows(film: Path) -> list:
+    shots = _plan_shots(film)
+    if shots:
+        return shots
+    sheet = film / beats.SHEET
+    if not sheet.is_file():
+        return []
+    try:
+        data = read_strict_json(sheet)
+    except ERRORS:
+        return []
+    rows = data.get("beats") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return [{"id": f"S{index:02d}", "beat": beat} for index, beat in enumerate(rows, 1) if isinstance(beat, dict)]
+
+
+def _explicit_no_presenter(film: Path, kit: dict | None = None, product_kit: Path | None = None) -> bool:
+    if payload_marks_hands_only(kit) or (isinstance(kit, dict) and payload_marks_hands_only(kit.get("presenter"))):
+        return True
+    for path in ((film / KIT_RECEIPT), film / "qa/PERSON-LOCK.json"):
+        if not path.is_file():
+            continue
+        try:
+            doc = read_strict_json(path)
+        except ERRORS:
+            continue
+        if payload_marks_hands_only(doc) or (isinstance(doc, dict) and payload_marks_hands_only(doc.get("presenter"))):
+            return True
+    if product_kit is not None and Path(product_kit).is_file():
+        try:
+            spec = read_strict_json(Path(product_kit))
+        except ERRORS:
+            spec = None
+        if payload_marks_hands_only(spec) or (isinstance(spec, dict) and payload_marks_hands_only(spec.get("presenter"))):
+            return True
+    return False
+
+
+def film_hands_only(film: Path, rows: list | None = None, *, kit: dict | None = None,
+                    product_kit: Path | None = None) -> bool:
+    """Hands-only when every script-film beat hides the presenter, or a payload says so.
+
+    A single shot with presenter_visible false does not qualify when any other shot shows a face.
+    """
+    if _explicit_no_presenter(film, kit, product_kit):
+        return True
+    if not beats.script_film(film):
+        return False
+    if rows is None:
+        rows = _presenter_shot_rows(film)
+    return all_shots_presenter_hidden(rows)
+
+
+def anchor_requires_serial_stills(person_lock: dict, canon_sid: str) -> bool:
+    """Face films finish the anchor before fan-out. Hands-only films do not fall back to serial."""
+    if is_hands_only_lock(person_lock):
+        return False
+    anchor_shot = (person_lock.get("shots") or {}).get(canon_sid) or {}
+    return not anchor_shot or str(anchor_shot.get("status") or "").upper() not in {"PASS", "OK"}
+
+
 def _presenter_setup(value: object) -> tuple[dict, str] | None:
     if not isinstance(value, dict):
         return None
@@ -3871,6 +4186,8 @@ def target_casting(film: Path) -> tuple[dict, str]:
         setup = _presenter_setup(read_strict_json(lock))
         if setup is not None:
             return setup
+    if film_hands_only(film):
+        return {key: TRAIT_NOT_VISIBLE for key in REQUIRED_TRAITS}, TRAIT_NOT_VISIBLE
     raise StageFailure("Missing presenter traits and place in PRODUCT-KIT.json or PERSON-LOCK.json", "beat_plan")
 
 
@@ -4379,7 +4696,11 @@ def still_lock_inputs(film: Path, row: dict, *, legacy: bool = False,
         inputs["visual_review_schema"] = (review_policy.LEGACY_SCALE_SCHEMA_VERSION if legacy_scale
                                           else review_policy.VISUAL_REVIEW_SCHEMA_VERSION)
     if "beat" in row:
-        inputs.update(beats.review_context(row), target_person={k: person.get(k) for k in ("traits", "place", "canon_still")})
+        target_person = {k: person.get(k) for k in ("traits", "place", "canon_still")}
+        if is_hands_only_lock(person):
+            target_person["presenter_mode"] = person.get("presenter_mode") or "hands_only"
+            target_person["presenter_required"] = False
+        inputs.update(beats.review_context(row), target_person=target_person)
     return inputs, source, refs, size, person
 
 
@@ -4476,13 +4797,27 @@ def _init_person(film: Path, provider: str, *, resume: bool = False) -> None:
         kit_setup = _kit_presenter(film)
         if kit_setup is None and lock_path.is_file() and _presenter_setup(read_strict_json(lock_path)) is not None:
             return
-        casting, place = kit_setup or target_casting(film)
-        rows = read_strict_json(film / PLAN_NAME)["shots"]
-        sid = next((row["id"] for row in rows if row["beat"]["presenter_visible"]), rows[0]["id"])
-        lock = build_person_lock(canon_still=f"first-frames/h3/{sid}-first.jpg", traits=casting, shots={}, place=place)
-        lock["authority"] = "Target casting brief and generated target canon establish presenter continuity."
-        (film / "qa/presenter-place.md").write_text("# 本方出镜人和场景\n\n" + "\n".join(
-            f"- {key} · {value}" for key, value in {**casting, "place": place}.items()) + "\n")
+        rows = _plan_shots(film)
+        if film_hands_only(film, rows):
+            casting, place = kit_setup if kit_setup is not None else target_casting(film)
+            sid = next((row["id"] for row in rows if isinstance(row, dict) and row.get("id")), "S01")
+            lock = build_person_lock(
+                canon_still=f"first-frames/h3/{sid}-first.jpg", traits=casting, shots={}, place=place,
+                hands_only=True,
+            )
+            lock["authority"] = "Hands-only film: no presenter face is required. Do not invent a face."
+            (film / "qa/presenter-place.md").write_text("# 本方出镜人和场景\n\n" + "\n".join(
+                f"- {key} · {value}" for key, value in {**lock["traits"], "place": place}.items())
+                + "\n- presenter_mode · hands_only\n")
+        else:
+            casting, place = kit_setup or target_casting(film)
+            if not rows:
+                rows = read_strict_json(film / PLAN_NAME)["shots"]
+            sid = next((row["id"] for row in rows if row["beat"]["presenter_visible"]), rows[0]["id"])
+            lock = build_person_lock(canon_still=f"first-frames/h3/{sid}-first.jpg", traits=casting, shots={}, place=place)
+            lock["authority"] = "Target casting brief and generated target canon establish presenter continuity."
+            (film / "qa/presenter-place.md").write_text("# 本方出镜人和场景\n\n" + "\n".join(
+                f"- {key} · {value}" for key, value in {**casting, "place": place}.items()) + "\n")
     elif path.is_file():
         presenter = read_strict_json(path)
         evidence = None
@@ -5278,8 +5613,7 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
             person_lock_path = film / "qa/PERSON-LOCK.json"
             if other_rows and person_lock_path.is_file():
                 person_lock = read_strict_json(person_lock_path)
-                anchor_shot = (person_lock.get("shots") or {}).get(canon_sid) or {}
-                if not anchor_shot or str(anchor_shot.get("status") or "").upper() not in {"PASS", "OK"}:
+                if anchor_requires_serial_stills(person_lock, canon_sid):
                     # Force serial completion of remaining work if anchor lock is not ready.
                     print(
                         f"[replica-pipeline] stills: PERSON-LOCK/{canon_sid} not ready; "

@@ -153,6 +153,20 @@ _KIT_SPEC_TRANSLATIONS = (
     (r"迷你款", "mini size"),
     (r"迷你包", "mini bag"),
     (r"近正方形", "near-square"),
+    (r"旅行装容量", "travel-size capacity"),
+    (r"瓶身容量", "bottle capacity"),
+    (r"正装容量", "full-size capacity"),
+    (r"小样容量", "sample-size capacity"),
+    (r"旅行装", "travel size"),
+    (r"毫升", "milliliter volume"),
+    (r"修身版型", "slim garment fit"),
+    (r"宽松版型", "relaxed garment fit"),
+    (r"衣长", "garment length"),
+    (r"袖长", "sleeve length"),
+    (r"屏幕尺寸", "screen size"),
+    (r"机身厚度", "device body thickness"),
+    (r"掌心大小", "palm-sized body"),
+    (r"版型", "garment fit"),
     (r"手持", "handheld"),
     (r"开袋", "open-bag"),
     (r"实物", "physical product"),
@@ -160,8 +174,16 @@ _KIT_SPEC_TRANSLATIONS = (
 )
 
 
+def _bracket_unmatched_cjk(match: re.Match[str]) -> str:
+    return f" [{match.group(0)}] "
+
+
 def _english_kit_spec(text: str) -> str:
-    """Turn a SIZE-LOCK phrase into English silent direction; drop leftover CJK and cm claims."""
+    """Turn a SIZE-LOCK phrase into English silent direction.
+
+    Known phrases translate. Unmatched CJK size clauses stay in brackets so the
+    constraint is kept instead of dropping the whole note.
+    """
     cleaned = _strip_size_dimensions(text.strip())
     if not cleaned:
         return ""
@@ -170,15 +192,17 @@ def _english_kit_spec(text: str) -> str:
         return cleaned
     for pattern, english in _KIT_SPEC_TRANSLATIONS:
         cleaned = re.sub(pattern, english, cleaned)
-    cleaned = re.sub(r"[\u3400-\u9fff]+", " ", cleaned)
+    cleaned = re.sub(r"[\u3400-\u9fff]+", _bracket_unmatched_cjk, cleaned)
     cleaned = re.sub(r"[，。、；：【】（）\(\)]+", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .|,;")
     cleaned = re.sub(r"(?:\s*[|/,;]\s*)+", ", ", cleaned).strip(" .|,;")
-    if not cleaned or re.search(r"[\u3400-\u9fff]", cleaned):
+    if not cleaned:
         return ""
-    if not re.search(r"[A-Za-z]", cleaned):
+    if not re.search(r"[A-Za-z]", cleaned) and "[" not in cleaned:
         return ""
-    return cleaned[0].upper() + cleaned[1:]
+    if cleaned[0].isascii() and cleaned[0].isalpha():
+        return cleaned[0].upper() + cleaned[1:]
+    return cleaned
 
 
 def kit_carry_direction(row: dict, size: dict) -> str:

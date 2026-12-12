@@ -672,7 +672,7 @@ class SubclipMotionPlanTests(unittest.TestCase):
             {"sec": 3.1, "spoken": "提着看。",
              "job": "Tilt or turn the product with both hands so a new face catches the light, then settle into a brief front hold."},
             {"sec": 3.216667, "spoken": "日常怎么搭？",
-             "job": "Slip one strap or the near wear point onto the body and lightly settle it so the worn/carry pose reads clearly."},
+             "job": "Lift and present the product steadily so its outline stays visible."},
         ]
         self.assertEqual(subclip_plan.validate_parts(row, good), good)
         with self.assertRaisesRegex(ValueError, r"\[2\.5, 4\.0\]"):
@@ -695,7 +695,8 @@ class SubclipMotionPlanTests(unittest.TestCase):
         self.assertNotEqual(enriched[1]["job"], parts[1]["job"])
         self.assertNotEqual(enriched[2]["job"], parts[2]["job"])
         self.assertNotEqual(enriched[1]["job"], enriched[2]["job"])
-        self.assertIn("strap", enriched[1]["job"].casefold())
+        self.assertNotRegex(enriched[1]["job"], r"(?i)strap|shoulder|cavity|compartment")
+        self.assertRegex(enriched[1]["job"], r"(?i)lift|present|outline|turn|point")
         self.assertRegex(enriched[2]["job"], r"touch|point|detail")
         with self.assertRaisesRegex(ValueError, "distinct interaction"):
             subclip_plan.validate_parts(
@@ -710,10 +711,13 @@ class SubclipMotionPlanTests(unittest.TestCase):
         detail = subclip_plan.interaction_job_for_spoken("正面细节和装饰更俏皮。", part_index=2)
         open_job = subclip_plan.interaction_job_for_spoken("拉开里面分区更好找。", part_index=2)
         adjust = subclip_plan.interaction_job_for_spoken("肩带长短可调节。", part_index=2)
-        self.assertIn("strap", wear.casefold())
+        self.assertNotRegex(wear, r"(?i)strap|shoulder|cavity|compartment")
+        self.assertRegex(wear, r"(?i)lift|present|outline|turn|point")
         self.assertRegex(detail, r"touch|point")
-        self.assertRegex(open_job, r"Open|compartment|interior")
-        self.assertRegex(adjust, r"adjust|fit|buckle|strap")
+        self.assertNotRegex(open_job, r"(?i)compartment|interior|cavity|strap")
+        self.assertRegex(open_job, r"(?i)lift|present|outline|turn|point")
+        self.assertNotRegex(adjust, r"(?i)strap|buckle|shoulder|cavity")
+        self.assertRegex(adjust, r"(?i)lift|present|outline|turn|point")
 
     def test_dual_backpack_forbids_single_shoulder_jobs(self):
         from replica_pipeline import subclip_plan

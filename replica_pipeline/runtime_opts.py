@@ -34,6 +34,9 @@ HARD_VISUAL_CATEGORIES = frozenset({
     "structure_hallucination", "low_motion_loop", "impossible_contact",
     "identity", "person", "product_not_visible", "captions", "size_out_of_tolerance",
 })
+# size_out_of_tolerance stays hard for real scale breaks (bags, worn goods).
+# Small products and finger-occluded measurements emit not_measurable instead,
+# so they never enter this set and are not best-effort-hard failures.
 # At H3_BEST_EFFORT exhaustion only: mild hold/loop / composition amplitude may soft-pass
 # when product structure and person identity stay intact (no true hard 穿帮).
 BEST_EFFORT_SOFTENABLE_HARD = frozenset({
@@ -186,8 +189,7 @@ def simplify_action_job(job: str) -> str:
     text = (job or "").strip()
     if not text:
         return (
-            "Hold the product steady in clear view; show the dual backpack structure "
-            "(top handle, two shoulder straps, hardware) without inventing new straps."
+            "Hold the product steady in clear view and keep its appearance and structure unchanged."
         )
     # Prefer a short hold/show directive when the prior job was a multi-step sequence.
     return (
@@ -205,10 +207,17 @@ DARK_CAVITY_LIGHTING_TIP = (
     "of the storage cavity (do not invent new straps or hardware)."
 )
 
+# Explicit open-mouth / interior-cavity wording only. Broad "dark" or "unreadable"
+# cues (看不清, 阴影, interior, storage space, too dark) must not fire this path.
 _DARK_CAVITY_CUES = (
-    "cavity", "nearly black", "compartment floor", "inner walls", "interior",
-    "storage space", "empty storage", "too dark", "pitch black", "black void",
-    "偏暗", "内腔", "腔体", "看不清", "阴影", "内部空间", "收纳",
+    "cavity", "compartment floor", "inner walls", "open mouth",
+    "内腔", "腔体", "开口内部",
+)
+GENERIC_SUBJECT_LIGHTING_TIP = (
+    "Brighten the subject so its outline and front surface read clearly under even indoor light."
+)
+_GENERIC_DARK_CUES = (
+    "看不清", "阴影", "偏暗", "too dark", "unreadable", "hard to read", "hard to see",
 )
 
 
@@ -237,6 +246,24 @@ def dark_cavity_visual_failure(categories, issues=None, evidence: str | None = N
 def with_dark_cavity_lighting_tip(message: str) -> str:
     text = (message or "").strip()
     tip = DARK_CAVITY_LIGHTING_TIP
+    if tip in text:
+        return text
+    if not text:
+        return tip
+    return f"{text} Retry fix: {tip}"
+
+
+def generic_dark_read(text: str | None) -> bool:
+    """Dark or unreadable subject without an explicit open-cavity cue."""
+    blob = str(text or "").lower()
+    if not blob.strip():
+        return False
+    return any(cue in blob for cue in _GENERIC_DARK_CUES)
+
+
+def with_generic_subject_lighting_tip(message: str) -> str:
+    text = (message or "").strip()
+    tip = GENERIC_SUBJECT_LIGHTING_TIP
     if tip in text:
         return text
     if not text:

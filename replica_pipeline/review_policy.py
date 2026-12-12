@@ -84,7 +84,8 @@ SHOT_SIZE_PROMPT = (
 STILL_ISSUES = (
     "Report issues with check, severity, visible evidence and a concrete fix. "
     "Use identity for wrong pattern, colour, appliqué, fixed trims, shape or pocket layout; person for different "
-    "face, hair or build when visible; captions for added text, watermarks or logos over the image; "
+    "face, hair or build when visible; captions for added subtitles, watermarks, price stickers, or hangtags. "
+    "Original product print (SPF, ml, Type-C, or other marks printed on the bottle, pack, or device) is not captions. "
     "impossible_contact, product_not_visible (when required by the source), or added_presenter (in a product-only shot). "
     "Use movable_part, lace_finish, outfit_logo, angle, framing, outfit, or place for those minor observations. "
     "Keep those minor observations out of the identity and person flags. "
@@ -146,6 +147,8 @@ def evaluate(reported: object, computed: list[dict] = (), *, policy: dict | None
             severity = "blocking"
         if not deterministic and check in advisory_reported:
             severity = "minor"
+        if check == "captions" and printed_packaging_caption(str(raw.get("evidence") or "")):
+            severity = "minor"
         target = blocking if severity == "blocking" else minor
         item = {**raw, "severity": severity}
         if (item not in target and
@@ -179,7 +182,81 @@ def flag_issues(response: dict, flags: dict) -> list[dict]:
 
 
 def size_context(size: dict) -> dict:
-    return {key: size.get(key) for key in ("physical_cm", "worn_rule")}
+    ctx = {key: size.get(key) for key in ("physical_cm", "worn_rule")}
+    for key in ("phrase", "product_category", "category", "product_name"):
+        value = size.get(key)
+        if isinstance(value, str) and value.strip():
+            ctx[key] = value.strip()
+    return ctx
+
+
+_WEARABLE_PRODUCT = re.compile(
+    r"bag|backpack|handbag|tote|purse|wearable|apparel|clothing|jacket|dress|shirt|garment"
+    r"|包|背包|双肩|手提包|穿戴|上衣|外套|裙",
+    re.I,
+)
+_DESK_BEAUTY_PRODUCT = re.compile(
+    r"beauty|bottle|serum|cosmetic|skincare|lotion|perfume|desk|tabletop"
+    r"|美妆|护肤|精华|香水|桌面|瓶",
+    re.I,
+)
+_FINGER_OCCLUSION = re.compile(r"finger", re.I)
+_PRINT_PACKAGING = re.compile(
+    r"\bSPF\b|\b\d+(?:\.\d+)?\s*ml\b|\bType-C\b|\bUSB-C\b|"
+    r"printed on (?:the )?(?:bottle|pack(?:aging)?|package|device)|"
+    r"on the bottle|on the pack(?:aging)?|瓶身|包装印刷",
+    re.I,
+)
+_REAL_CAPTION = re.compile(
+    r"subtitle|watermark|overlay|caption|烧录|字幕|价格|price sticker|hangtag|sticker",
+    re.I,
+)
+
+
+def printed_packaging_caption(evidence: str) -> bool:
+    """True when caption evidence is only original product print, not a subtitle overlay."""
+    text = evidence or ""
+    if _REAL_CAPTION.search(text):
+        return False
+    return _PRINT_PACKAGING.search(text) is not None
+
+
+def _product_blob(size: dict) -> str:
+    return " ".join(str(size.get(key) or "") for key in (
+        "worn_rule", "phrase", "product_category", "category", "product_name", "user_spec_text",
+    ))
+
+
+def _worn_waist_applies(scale: dict, size: dict, policy: dict) -> bool:
+    """Above-waist / bag-bottom checks apply only to a worn bag or wearable."""
+    if scale.get("mode") != "worn":
+        return False
+    rule = (size.get("worn_rule") or "").casefold()
+    if not any(str(pattern).casefold() in rule for pattern in policy.get("above_waist_rules") or ()):
+        return False
+    blob = _product_blob(size)
+    if _DESK_BEAUTY_PRODUCT.search(blob) and not _WEARABLE_PRODUCT.search(blob):
+        return False
+    return True
+
+
+def _small_product_limit_cm(policy: dict) -> float:
+    cues = policy.get("anthropometric_cm") or {}
+    hand = cues.get("hand_width", 8)
+    fraction = policy.get("small_product_hand_fraction", 0.25)
+    try:
+        return float(hand) * float(fraction)
+    except (TypeError, ValueError):
+        return 2.0
+
+
+def _finger_occluded(item: dict, scale: dict) -> bool:
+    if item.get("finger_occluded") is True or item.get("occluded_by_fingers") is True:
+        return True
+    if scale.get("finger_occluded") is True or scale.get("occluded_by_fingers") is True:
+        return True
+    text = " ".join(str(item.get(key) or "") for key in ("occlusion", "note", "evidence"))
+    return _FINGER_OCCLUSION.search(text) is not None
 
 
 def size_issues(scale: dict, size: dict, *, policy: dict | None = None) -> list[dict]:
@@ -211,14 +288,23 @@ def size_issues(scale: dict, size: dict, *, policy: dict | None = None) -> list[
         if expected * (1 - tolerance) <= ratio <= expected * (1 + tolerance):
             continue
         within_block_tolerance = expected * (1 - block_tolerance) <= ratio <= expected * (1 + block_tolerance)
+        evidence = f"{dimension}/{cue}: observed {ratio:g}, expected {expected:.3f} ±{tolerance:.0%}"
+        # A product under ~1/4 of hand width, or a finger-occluded measurement, is not a hard scale break.
+        if (not within_block_tolerance and (
+                physical <= _small_product_limit_cm(policy) or _finger_occluded(item, scale))):
+            issues.append(issue(
+                "not_measurable",
+                evidence + "; small product or finger-occluded measurement",
+                "Do not hard-fail scale. Review a frame where the product extent is clear of the fingers.",
+            ))
+            continue
         check = "size_off" if within_block_tolerance else "size_out_of_tolerance"
-        issues.append(issue(check, f"{dimension}/{cue}: observed {ratio:g}, expected {expected:.3f} ±{tolerance:.0%}",
+        issues.append(issue(check, evidence,
                             f"Adjust the product {dimension} to about {expected / ratio:.0%} of its current value "
                             "to match the physical size in SIZE-LOCK."))
     if not measured:
         issues.append(issue("not_measurable", "No usable scale cue and known physical dimension.", "Review a frame with a clear scale cue."))
-    rule = (size.get("worn_rule") or "").casefold()
-    if scale["mode"] == "worn" and any(pattern in rule for pattern in policy["above_waist_rules"]):
+    if _worn_waist_applies(scale, size, policy):
         if scale["bottom_above_waist"] is False:
             issues.append(issue("worn_rule", "The worn bag bottom is at or below the waist.", "Raise the bag bottom above the waist."))
         elif scale["bottom_above_waist"] is None:
@@ -267,12 +353,33 @@ def shot_size_issues(response: dict, beat: dict, *, legacy_flag: str | None = No
                   "using camera distance or crop while keeping real product scale.", severity)]
 
 
+def _still_hands_only(context: dict) -> bool:
+    """Demote same_person only when the still's person lock is explicitly hands-only."""
+    target = context.get("target_person")
+    if not isinstance(target, dict):
+        return False
+    try:
+        from .person_lock import is_hands_only_lock
+    except ImportError:
+        from person_lock import is_hands_only_lock
+    return is_hands_only_lock(target)
+
+
 def still_review(response: dict, context: dict, *, policy: dict | None = None, legacy: bool = False) -> dict:
     policy = load_policy() if policy is None else policy
     locks = context["review_kind"] == "still-locks"
     if locks:
         flags = LOCK_FLAGS if "beat" in context else {**LOCK_FLAGS, "framing_match": "framing"}
+        if _still_hands_only(context):
+            if type(response.get("same_person")) is not bool:
+                raise ValueError("Missing boolean review flag same_person")
+            flags = {key: value for key, value in flags.items() if key != "same_person"}
         computed = flag_issues(response, flags)
+        if _still_hands_only(context) and response.get("same_person") is False:
+            computed.append(issue(
+                "person_unseen", "same_person=false",
+                "No presenter face is required for a hands-only film.",
+            ))
     else:
         try:
             from .reference_clip import valid_box

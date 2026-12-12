@@ -789,6 +789,10 @@ def reclaim_inflight_job(state: dict, *, current_hash: str | None = None) -> str
 MAX_ATTEMPTS = 3  # tightened from 4: ordinary shots / subclips get 3 content takes
 VIDEO_HARD_CAP = MAX_ATTEMPTS + 1
 DEFAULT_POLL_TIMEOUT_SEC = 45 * 60
+# Today's short-shot generation cap. Longer requested durations add poll budget.
+# MAX_SHOT_SEC is left unchanged; this baseline is only the timeout curve.
+POLL_SHORT_SHOT_SEC = 15
+POLL_EXTRA_SEC_PER_PLANNED_SEC = 60
 BEAT_PROMPT_VERSION = 8
 BEAT_RETRY_VERSION = 9
 BEAT_OPENING_VERSION = 10
@@ -852,14 +856,32 @@ class SubmitMissingTaskId(AttemptFailed):
         super().__init__(message, "submit_missing_task_id")
 
 
-def poll_timeout_sec() -> float:
+def poll_timeout_sec(duration_sec: float | None = None) -> float:
+    """Per-task poll budget.
+
+    ``H3_POLL_TIMEOUT_SEC`` overrides the curve. When it is unset, a shot at the
+    15s baseline keeps the 45 minute default. Each planned second beyond that
+    adds one minute. Callers must time one task with ``poll_elapsed_sec``
+    (unix timestamps). Do not share one film-level clock across shots.
+    """
     raw = os.environ.get("H3_POLL_TIMEOUT_SEC", "").strip()
-    if not raw:
-        return float(DEFAULT_POLL_TIMEOUT_SEC)
-    value = float(raw)
-    if not math.isfinite(value) or value < 0:
-        raise ValueError("H3_POLL_TIMEOUT_SEC must be a non-negative finite number")
-    return value
+    if raw:
+        value = float(raw)
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("H3_POLL_TIMEOUT_SEC must be a non-negative finite number")
+        return value
+    timeout = float(DEFAULT_POLL_TIMEOUT_SEC)
+    if type(duration_sec) in (int, float) and math.isfinite(duration_sec):
+        extra = float(duration_sec) - POLL_SHORT_SHOT_SEC
+        if extra > 0:
+            timeout += extra * POLL_EXTRA_SEC_PER_PLANNED_SEC
+    return timeout
+
+
+def poll_elapsed_sec(started_epoch: float, now: float | None = None) -> float:
+    """Seconds since this task's poll start. Unix timestamps do not reset at midnight."""
+    current = time.time() if now is None else float(now)
+    return current - float(started_epoch)
 
 
 def content_attempt_ids(items: list[dict], active: dict | None = None) -> set[str]:
@@ -2337,19 +2359,27 @@ def _visual_retry_prompt(film: Path, row: dict, items: list[dict], base_seed: in
                 import runtime_opts  # type: ignore
             cats = set(item.get("failure_categories") or task.get("failure_categories") or [])
             prior_corrections = list(old_meta.get("retry_corrections") or [])
+            is_bag = subclip_plan.product_structure_profile(film=film, row=row).get("kind") in {
+                "dual_backpack", "single_shoulder"}
             # After the first soft micro-action miss, degrade to a stable single-step showcase.
             if runtime_opts.only_soft_action_failures(cats) and not prior_corrections:
-                if runtime_opts.dark_cavity_visual_failure(cats, task.get("visual_issues"), error):
+                if is_bag and runtime_opts.dark_cavity_visual_failure(cats, task.get("visual_issues"), error):
                     error = runtime_opts.with_dark_cavity_lighting_tip(error)
                     log(row["id"], "DARK_CAVITY_RETRY", runtime_opts.DARK_CAVITY_LIGHTING_TIP[:120])
+                elif not is_bag and runtime_opts.generic_dark_read(error):
+                    error = runtime_opts.with_generic_subject_lighting_tip(error)
+                    log(row["id"], "GENERIC_LIGHTING_RETRY", runtime_opts.GENERIC_SUBJECT_LIGHTING_TIP[:120])
                 else:
                     simplified = runtime_opts.simplify_action_job(row.get("job") or error)
                     error = (
                         f"Simplify to one stable showcase action (no multi-step milestones): {simplified}"
                     )
                     log(row["id"], "ACTION_DEGRADE", error[:120])
-            elif runtime_opts.dark_cavity_evidence(error):
+            elif is_bag and runtime_opts.dark_cavity_evidence(error):
                 error = runtime_opts.with_dark_cavity_lighting_tip(error)
+            elif (not is_bag and runtime_opts.generic_dark_read(error)
+                    and runtime_opts.GENERIC_SUBJECT_LIGHTING_TIP not in error):
+                error = runtime_opts.with_generic_subject_lighting_tip(error)
             revised, renewed = _with_corrections(old_prompt, old_meta, [error])
             renewed["retry_corrections"] = [*prior_corrections, error]
             if "beat" in row:
@@ -2934,17 +2964,23 @@ def _check_downloaded_shot(
         cats = reviewed.get("failure_categories") or ["gate_error"]
         issue_text = "; ".join(str(x) for x in (reviewed.get("issues") or []))
         blocking = reviewed.get("blocking_issues") or []
-        # Dark open-cavity reads: force one lighting retry before soft-accept / best-effort.
+        # Bag open-cavity reads retry with a cavity lighting tip. Other products that are
+        # merely dark or unreadable get a generic brighten hint, once.
+        is_bag = subclip_plan.product_structure_profile(film=film, row=row).get("kind") in {
+            "dual_backpack", "single_shoulder"}
         prior_cavity = bool(
             state.get("dark_cavity_lighting_retried")
             or any(
                 runtime_opts.DARK_CAVITY_LIGHTING_TIP in str(item)
+                or runtime_opts.GENERIC_SUBJECT_LIGHTING_TIP in str(item)
                 for item in (state.get("retry_corrections") or [])
             )
         )
-        if (runtime_opts.dark_cavity_visual_failure(cats, reviewed.get("issues"), issue_text)
+        hard_visual = bool(set(cats) & runtime_opts.HARD_VISUAL_CATEGORIES)
+        if (is_bag
+                and runtime_opts.dark_cavity_visual_failure(cats, reviewed.get("issues"), issue_text)
                 and not prior_cavity
-                and not (set(cats) & runtime_opts.HARD_VISUAL_CATEGORIES)):
+                and not hard_visual):
             tip = runtime_opts.DARK_CAVITY_LIGHTING_TIP
             state["dark_cavity_lighting_retried"] = True
             state["visual_issues"] = list(reviewed.get("issues") or [])
@@ -2954,6 +2990,20 @@ def _check_downloaded_shot(
             errors += [message]
             checks += list(cats)
             log(shot, "DARK_CAVITY_RETRY", tip[:120])
+        elif (not is_bag
+                and runtime_opts.only_soft_action_failures(cats)
+                and runtime_opts.generic_dark_read(issue_text)
+                and not prior_cavity
+                and not hard_visual):
+            tip = runtime_opts.GENERIC_SUBJECT_LIGHTING_TIP
+            state["dark_cavity_lighting_retried"] = True
+            state["visual_issues"] = list(reviewed.get("issues") or [])
+            message = runtime_opts.with_generic_subject_lighting_tip(
+                "VLM video review failed: " + (issue_text or "subject is hard to read")
+            )
+            errors += [message]
+            checks += list(cats)
+            log(shot, "GENERIC_LIGHTING_RETRY", tip[:120])
         # Soft micro-action milestones: keep take when hard structure/loop gates are clean.
         elif runtime_opts.only_soft_action_failures(cats) and not (
                 set(cats) & runtime_opts.HARD_VISUAL_CATEGORIES):
@@ -2982,8 +3032,10 @@ def _check_downloaded_shot(
         else:
             state["visual_issues"] = reviewed["issues"]
             message = "VLM video review failed: " + ", ".join(reviewed["issues"])
-            if runtime_opts.dark_cavity_evidence(issue_text):
+            if is_bag and runtime_opts.dark_cavity_evidence(issue_text):
                 message = runtime_opts.with_dark_cavity_lighting_tip(message)
+            elif not is_bag and runtime_opts.generic_dark_read(issue_text):
+                message = runtime_opts.with_generic_subject_lighting_tip(message)
             errors += [message]
             checks += cats
     if errors:
@@ -3515,7 +3567,13 @@ def _submit_and_download_on_base(film: Path, row: dict, taskf: Path, video: Path
         state["poll_started_epoch"] = time.time()
         _save_task(taskf, state)
     started = float(state["poll_started_epoch"])
-    timeout = poll_timeout_sec()
+    requested = state.get("duration_requested")
+    if type(requested) not in (int, float):
+        requested = row.get("sec")
+    if type(requested) not in (int, float):
+        requested = None
+    # This task's own poll_started_epoch. Not a film-level wall clock.
+    timeout = poll_timeout_sec(None if requested is None else float(requested))
     status = state["state"]
     endpoint = "/v1/videos/" + state["task_id"]
     poll_kwargs = {"timeout": 40, "base": h3_base}
@@ -3524,7 +3582,7 @@ def _submit_and_download_on_base(film: Path, row: dict, taskf: Path, video: Path
         poll_kwargs["key_index"] = key_index
         file_kwargs["key_index"] = key_index
     while True:
-        if time.time() - started >= timeout:
+        if poll_elapsed_sec(started) >= timeout:
             message = f"{shot}: task {state['task_id']} exceeded the {timeout:g}s poll wall clock"
             state.update(state="ERROR", error=message, failure_categories=["infra_poll_timeout"])
             _save_task(taskf, state)
@@ -4127,6 +4185,9 @@ def _subclip_visual_failures(row: dict, response: object, *, require_gap: bool =
             normalized[key] = False
     if not row["beat"]["product_visible"] and type(normalized["product_visible"]) is bool:
         expected["product_visible"] = normalized["product_visible"]
+    beat = row.get("beat") if isinstance(row.get("beat"), dict) else {}
+    if beat.get("presenter_visible") is False and type(normalized.get("person_consistent")) is bool:
+        expected["person_consistent"] = normalized["person_consistent"]
     return [name for name, value in expected.items() if normalized[name] is not value]
 
 
@@ -4153,6 +4214,8 @@ def _review_subclip(film: Path, row: dict, part: dict, take: Path, images: list[
         "Require job_achieved and no baked captions, watermarks or newly invented attached tags absent from "
         "OPENING ANCHOR and PRODUCT REF. Treat sewn-in details visible in either reference as existing details. "
         "Reject any newly added price tags, stickers or hangtags. "
+        "Original product print (SPF, volume such as ml, or port marks such as Type-C on the bottle or device) "
+        "is not a caption. Captions means added subtitles, watermarks, price stickers, or hangtags. "
         "Check for impossible contact such as intersection with hands or props, or unsupported objects "
         "floating, levitating, or sliding on their own without visible hand grip or physical support. "
         "Set low_motion_loop true when this non-freeze part lasts over about 3 seconds and the subject stands "
@@ -4169,6 +4232,8 @@ def _review_subclip(film: Path, row: dict, part: dict, take: Path, images: list[
         "For size_evidence, name the numbered GEN frame showing the mismatch and the anthropometric cue "
         "used to judge it. Use an empty string when size_out_of_tolerance is false. "
         "Set person_consistent true for a product-only part when no person is expected. "
+        "Absence of a face or presenter is correct on a product-only or hands-only part; "
+        "do not set person_consistent false just because no face is in frame. "
         f"{PRODUCT_IDENTITY_RULE} {OUTFIT_RULE}"
     )
     prompt += (

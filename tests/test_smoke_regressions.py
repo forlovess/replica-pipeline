@@ -478,7 +478,7 @@ class SmokeRegressionTests(unittest.TestCase):
             self.assertEqual(review_feedback["blocking_issues"], [{**blocking, "severity": "blocking"}])
             self.assertEqual(review_feedback.get("previous_draft"), longer["shots"])
             self.assertNotIn(minor["evidence"], review_prompt)
-            self.assertIn("must fit within three seconds (at most 13 speech units / Chinese characters at 4.4 units/sec)",
+            self.assertIn("must fit within three seconds (at most 13.2 pronunciation units at 4.4 units/sec)",
                           review_prompt)
             self.assertEqual(evidence["attempts"][1]["minor_issues"][0]["check"], "cadence")
 
@@ -1359,13 +1359,21 @@ class SmokeRegressionTests(unittest.TestCase):
             bad_mapping = json.loads(json.dumps(draft))
             bad_mapping["shots"][15]["clause_mapping"][0]["remake_clause"] = "不匹配"
             responses = [*([draft, failed] * automation.VO_ATTEMPTS), bad_mapping, draft, recovered]
+            # Forty shots are split into groups of at most 10. Each logical adapt or
+            # review response is returned once per group; the merge rebuilds the film.
+            group_count = len(automation.vo_shot_groups(draft["shots"]))
+            grouped_responses = [response for response in responses for _ in range(group_count)]
             with patch.object(automation.beats, "film_plan_base", return_value=base), \
                     patch.object(automation, "extract_review_frame", return_value=source), \
                     patch.object(automation, "invoke_vlm", side_effect=[
-                        (response, "codex:test") for response in responses]) as invoke:
+                        (response, "codex:test") for response in grouped_responses]) as invoke:
                 automation.vo_adapt(film)
                 pipeline._generated_evidence(film, "2_vo_adapt")
-            for call in [*invoke.call_args_list[2:2 * automation.VO_ATTEMPTS:2], *invoke.call_args_list[-3:-1]]:
+            adapt_calls = [call for call in invoke.call_args_list
+                           if call.args[1].startswith("Rewrite timed Chinese")]
+            self.assertEqual(group_count, 4)
+            self.assertGreater(len(adapt_calls), group_count)
+            for call in adapt_calls[group_count:]:
                 retry = call.args[1].split("Fix these issues from the previous attempt: ", 1)[1]
                 feedback, _ = json.JSONDecoder().raw_decode(retry)
                 self.assertEqual(feedback["editable_shot_ids"], ["S16", "S39"])

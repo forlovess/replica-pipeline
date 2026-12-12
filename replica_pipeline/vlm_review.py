@@ -39,7 +39,9 @@ STILL_FLAGS = ("identity_match", "person_match", "no_extra_tags", "no_captions")
 PRODUCT_IDENTITY_RULE = (
     "Product identity means matching the target product's shape, colours, materials, pattern, fixed details and "
     "component layout. Check the documented components wherever visible. Accept normal positions of movable or "
-    "flexible parts, such as a zipper pull, a loose strap end or a flexible ornament. Minor lace finish is not an identity change."
+    "flexible parts, such as a zipper pull, a loose strap end or a flexible ornament. Minor lace finish is not an identity change. "
+    "Original product print (SPF, volume such as ml, or port marks such as Type-C on the bottle or device) is not captions. "
+    "Captions means added subtitles, watermarks, price stickers, or hangtags."
 )
 OUTFIT_RULE = (
     "Judge presenter identity by face, hair and build when visible. Outfit differences are separate findings. "
@@ -67,7 +69,12 @@ def _resolve_provider(provider: str) -> str:
 
 
 def _call_codex_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *,
-                    timeout: int = VLM_BASE_TIMEOUT_SEC) -> tuple[dict[str, Any], str]:
+                    timeout: int = VLM_BASE_TIMEOUT_SEC,
+                    max_tokens: int | None = None) -> tuple[dict[str, Any], str]:
+    # `codex exec` has no output-token limit flag. Do not invent one: an unknown
+    # flag would fail the call. Long VO JSON is kept under the truncation limit
+    # by splitting the film into groups of at most 10 shots before this call.
+    del max_tokens
     cli = shutil.which("codex")
     if not cli:
         raise RuntimeError("codex CLI not found on PATH for VLM review")
@@ -99,7 +106,8 @@ def _call_codex_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *,
 
 
 def _call_openai_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *,
-                     timeout: int = VLM_BASE_TIMEOUT_SEC) -> tuple[dict[str, Any], str]:
+                     timeout: int = VLM_BASE_TIMEOUT_SEC,
+                     max_tokens: int | None = None) -> tuple[dict[str, Any], str]:
     url = os.environ.get("REPLICA_VLM_URL", "").strip()
     key = os.environ.get("REPLICA_VLM_KEY", "").strip()
     model = os.environ.get("REPLICA_VLM_MODEL", "gpt-4o").strip()
@@ -121,6 +129,10 @@ def _call_openai_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *,
         },
         "temperature": 0,
     }
+    if max_tokens is not None:
+        if type(max_tokens) is not int or max_tokens <= 0:
+            raise ValueError("max_tokens must be a positive integer")
+        body["max_tokens"] = max_tokens
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode(),
@@ -129,7 +141,10 @@ def _call_openai_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *,
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         parsed = json.loads(resp.read().decode())
-    raw_txt = parsed["choices"][0]["message"]["content"]
+    choice = parsed["choices"][0]
+    raw_txt = choice["message"]["content"]
+    if choice.get("finish_reason") == "length":
+        raise json.JSONDecodeError("VLM response truncated", raw_txt or "", 0)
     if raw_txt is None:
         raise json.JSONDecodeError("VLM review returned no structured content", "", 0)
     return json.loads(raw_txt), f"openai:{model}"
@@ -152,19 +167,20 @@ def _vlm_timeout(kind: str | None, row_count: int) -> int:
 
 
 def invoke_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *, provider: str = "auto",
-               kind: str | None = None, row_count: int = 0) -> tuple[dict[str, Any], str]:
+               kind: str | None = None, row_count: int = 0,
+               max_tokens: int | None = None) -> tuple[dict[str, Any], str]:
     chosen = _resolve_provider(provider)
     timeout = _vlm_timeout(kind, row_count)
     if chosen == "codex":
         attempts = 1 if kind == "placement-repair" else 3
         for attempt in range(attempts):
             try:
-                return _call_codex_vlm(images, prompt, schema, timeout=timeout)
+                return _call_codex_vlm(images, prompt, schema, timeout=timeout, max_tokens=max_tokens)
             except (RuntimeError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
                 if attempt + 1 == attempts:
                     raise
     if chosen == "openai":
-        return _call_openai_vlm(images, prompt, schema, timeout=timeout)
+        return _call_openai_vlm(images, prompt, schema, timeout=timeout, max_tokens=max_tokens)
     raise ValueError(f"Unsupported VLM provider: {chosen!r}")
 
 

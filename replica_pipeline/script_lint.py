@@ -54,18 +54,25 @@ def speech_sayable_budget(shot_sec: float) -> float:
     so we use the derate as the primary budget and only apply the absolute pad
     when it is the *looser* of the two (typical on longer cuts).
     """
-    sec = max(0.0, float(shot_sec))
+    try:
+        sec = float(shot_sec)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(sec) or sec <= 0:
+        return 0.0
     derate = SHORT_SHOT_PLANNING_DERATE if sec <= SHORT_SHOT_SEC + 1e-9 else SPEECH_PLANNING_DERATE
     by_derate = sec * derate
-    abs_pad = SHORT_SHOT_HEADROOM_SEC if sec <= SHORT_SHOT_SEC + 1e-9 else SPEECH_TAIL_HEADROOM_SEC
-    by_pad = sec - abs_pad
     if sec <= SHORT_SHOT_SEC + 1e-9:
         # Short showcase: derate only — a fixed 0.4s pad crushes 1.2–1.5s clauses.
         budget = by_derate
     else:
         # Longer cuts: take the stricter of ~12% derate vs absolute 0.35s pad.
-        budget = min(by_derate, by_pad)
-    return max(0.2, round(budget, 3))
+        budget = min(by_derate, sec - SPEECH_TAIL_HEADROOM_SEC)
+    # min(derated seconds, shot duration). The 0.2s floor must not outrun the shot.
+    budget = min(max(0.0, budget), sec)
+    if sec >= 0.2 and budget < 0.2:
+        budget = 0.2
+    return min(sec, round(budget, 3))
 
 
 def speech_headroom_sec(shot_sec: float) -> float:
@@ -544,10 +551,95 @@ def compile_script_contract(film: Path, *, write: bool = True, check_prompts: bo
     return result
 
 
+# Pronunciation length of product tokens, not a letter-by-letter dump.
+# ml/mL → 毫升, Hz → 赫兹, SPF is spoken S-P-F, Type-C is "type" + C,
+# USB-C is spoken U-S-B-C.
+_PRONUNCIATION_UNITS = {
+    "ml": 2,
+    "hz": 2,
+    "spf": 3,
+    "typec": 2,
+    "usbc": 4,
+}
+_SPEECH_PIECE_RE = re.compile(
+    r"(?<![A-Za-z])type[\s-]*c(?![A-Za-z])"
+    r"|(?<![A-Za-z])usb[\s-]*c(?![A-Za-z])"
+    r"|(?<![A-Za-z])spf(?![A-Za-z])"
+    r"|(?<![A-Za-z])ml(?![A-Za-z])"
+    r"|(?<![A-Za-z])hz(?![A-Za-z])"
+    rf"|{DIGIT_RUN_RE.pattern}|\+|{LATIN_WORD_RE.pattern}|{HAN_RE.pattern}",
+    re.IGNORECASE,
+)
+_CN_DIG = "零一二三四五六七八九"
+_CN_SEC = ("", "十", "百", "千")
+_CN_BIG = ("", "万", "亿", "兆")
+_VALUE_TAIL_RE = re.compile(r"[\d.零〇一二两三四五六七八九十百千万亿]$")
+
+
+def _zh_section(n: int, *, omit_leading_yi: bool) -> str:
+    """Mandarin reading of 1..9999. Leading 一 before 十 is kept except at the start of the number."""
+    if n <= 0:
+        return ""
+    out: list[str] = []
+    zero = False
+    for i in range(3, -1, -1):
+        digit = (n // (10 ** i)) % 10
+        if digit == 0:
+            if out:
+                zero = True
+            continue
+        if zero:
+            out.append("零")
+            zero = False
+        if not (omit_leading_yi and digit == 1 and i == 1 and not out):
+            out.append(_CN_DIG[digit])
+        if i:
+            out.append(_CN_SEC[i])
+    return "".join(out)
+
+
+def _zh_int_reading(n: int) -> str:
+    if n == 0:
+        return "零"
+    groups: list[int] = []
+    while n:
+        groups.append(n % 10000)
+        n //= 10000
+    parts: list[str] = []
+    for idx in range(len(groups) - 1, -1, -1):
+        group = groups[idx]
+        if group == 0:
+            continue
+        piece = _zh_section(group, omit_leading_yi=not parts)
+        if parts and (group < 1000 or any(groups[k] == 0 for k in range(idx + 1, len(groups)))):
+            piece = "零" + piece
+        parts.append(piece + (_CN_BIG[idx] if idx < len(_CN_BIG) else ""))
+    return "".join(parts)
+
+
+def _zh_number_reading_len(num: str) -> int:
+    """Syllables in the Mandarin cardinal reading, not the count of written digits."""
+    if "." in num:
+        whole, frac = num.split(".", 1)
+        return _zh_int_reading_len(int(whole or "0")) + 1 + len(frac)
+    return _zh_int_reading_len(int(num))
+
+
+def _zh_int_reading_len(n: int) -> int:
+    if n < 0:
+        return 1 + _zh_int_reading_len(-n)
+    if n >= 10 ** 16:
+        return len(str(n))
+    return len(_zh_int_reading(n))
+
+
 def _estimate_english_syllables(word: str) -> int:
     w = re.sub(r"[^a-z]", "", word.lower())
     if not w:
         return 0
+    compact = re.sub(r"[\s-]+", "", word.lower())
+    if compact in {"ml", "hz", "spf", "usbc"}:
+        return _PRONUNCIATION_UNITS[compact]
     if len(w) <= 3:
         return len(w)  # abbreviations like USB/cm tend to be spelled or concise
     groups = re.findall(r"[aeiouy]+", w)
@@ -558,14 +650,33 @@ def _estimate_english_syllables(word: str) -> int:
 
 
 def count_speech_units(text: str) -> float:
-    """Count approximate spoken syllable units in Chinese + embedded English/numbers."""
+    """Count approximate spoken syllable units in Chinese + embedded English/numbers.
+
+    Digits use the Mandarin reading length (50 → 五十 = 2, 500 → 五百 = 2).
+    ml/mL, Hz, SPF, Type-C and USB-C use pronunciation units. A trailing + on a
+    value counts as 加.
+    """
     spoken = project_dual_text(text, side="spoken")
+    spoken = unicodedata.normalize("NFKC", spoken)
     spoken = re.sub(r"@[A-Za-z0-9_!/{}/-]+", " ", spoken)
     spoken = spoken.replace("||", " ")
-    han = len(HAN_RE.findall(spoken))
-    en = sum(_estimate_english_syllables(w) for w in LATIN_WORD_RE.findall(spoken))
-    digits = sum(max(1, len(d.replace(".", ""))) for d in DIGIT_RUN_RE.findall(spoken))
-    return float(han + en + digits)
+    total = 0
+    for match in _SPEECH_PIECE_RE.finditer(spoken):
+        piece = match.group(0)
+        key = re.sub(r"[\s-]+", "", piece).casefold()
+        if key in _PRONUNCIATION_UNITS:
+            total += _PRONUNCIATION_UNITS[key]
+        elif piece == "+":
+            before = spoken[:match.start()].rstrip()
+            if before and _VALUE_TAIL_RE.search(before):
+                total += 1
+        elif piece[0].isdigit():
+            total += _zh_number_reading_len(piece)
+        elif piece.isascii() and piece.isalpha():
+            total += _estimate_english_syllables(piece)
+        else:
+            total += 1
+    return float(total)
 
 
 def estimate_zh_speech(

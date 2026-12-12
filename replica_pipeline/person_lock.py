@@ -20,6 +20,44 @@ from pathlib import Path
 from typing import Any
 
 REQUIRED_TRAITS = ("gender", "apparent_age", "hair", "outfit")
+TRAIT_NOT_VISIBLE = "not visible"
+HANDS_ONLY_MODE = "hands_only"
+_HANDS_ONLY_MODES = frozenset({
+    "hands_only", "tabletop_hands", "no_presenter", "product_only",
+})
+
+
+def _mode_token(value: object) -> str:
+    return str(value or "").strip().casefold().replace("-", "_").replace(" ", "_")
+
+
+def is_hands_only_lock(data: object) -> bool:
+    """True when a lock or kit payload explicitly marks no presenter / hands-only."""
+    if not isinstance(data, dict):
+        return False
+    if _mode_token(data.get("presenter_mode")) in _HANDS_ONLY_MODES:
+        return True
+    if data.get("presenter_required") is False or data.get("hands_only") is True or data.get("no_presenter") is True:
+        return True
+    presenter = data.get("presenter")
+    if isinstance(presenter, dict) and presenter is not data:
+        return is_hands_only_lock(presenter)
+    return False
+
+
+def payload_marks_hands_only(payload: object) -> bool:
+    return is_hands_only_lock(payload)
+
+
+def all_shots_presenter_hidden(rows: object) -> bool:
+    """Every shot beat has presenter_visible False. Empty or mixed rows are not hands-only."""
+    if not isinstance(rows, list) or not rows:
+        return False
+    for row in rows:
+        beat = row.get("beat") if isinstance(row, dict) else None
+        if not isinstance(beat, dict) or beat.get("presenter_visible") is not False:
+            return False
+    return True
 
 
 def _file_sha256(path: Path) -> str:
@@ -38,14 +76,24 @@ def build_person_lock(
     place: str | None = None,
     presenter_place_md: str = "qa/presenter-place.md",
     note: str = "",
+    hands_only: bool = False,
 ) -> dict[str, Any]:
-    missing = [k for k in REQUIRED_TRAITS if not (traits.get(k) or "").strip()]
-    if missing:
-        raise ValueError(f"PERSON-LOCK traits missing: {missing}")
+    supplied = traits if isinstance(traits, dict) else {}
+    if hands_only:
+        cleaned = {}
+        for key in REQUIRED_TRAITS:
+            raw = supplied.get(key)
+            text = raw.strip() if isinstance(raw, str) else ""
+            cleaned[key] = text or TRAIT_NOT_VISIBLE
+    else:
+        missing = [k for k in REQUIRED_TRAITS if not (supplied.get(k) or "").strip()]
+        if missing:
+            raise ValueError(f"PERSON-LOCK traits missing: {missing}")
+        cleaned = {k: supplied[k].strip() for k in REQUIRED_TRAITS}
     data: dict[str, Any] = {
         "canon_still": canon_still,
         "presenter_place_md": presenter_place_md,
-        "traits": {k: traits[k].strip() for k in REQUIRED_TRAITS},
+        "traits": cleaned,
         "shots": shots,
         "rule": (
             "Stay consistent with the remake person locked in canon_still (usually S01). "
@@ -64,6 +112,13 @@ def build_person_lock(
     }
     if place:
         data["place"] = place.strip()
+    if hands_only:
+        data["presenter_mode"] = HANDS_ONLY_MODE
+        data["presenter_required"] = False
+        data["rule"] = (
+            "Hands-only / product-only film: no presenter face is required. "
+            "Do not invent a face, gender, age, hair, or outfit."
+        )
     if note:
         data["note"] = note
     return data
@@ -93,10 +148,12 @@ def validate_person_lock_data(data: dict, film: Path, shots: list) -> list[str]:
     if not (film / pp).is_file():
         errs.append(f"PERSON-LOCK.json: missing {pp}")
 
+    hands_only = is_hands_only_lock(data)
     traits = data.get("traits") or {}
-    for k in REQUIRED_TRAITS:
-        if not str(traits.get(k) or "").strip():
-            errs.append(f"PERSON-LOCK.json: traits.{k} required")
+    if not hands_only:
+        for k in REQUIRED_TRAITS:
+            if not str(traits.get(k) or "").strip():
+                errs.append(f"PERSON-LOCK.json: traits.{k} required")
 
     shot_map = data.get("shots") or {}
     for s in shots:
@@ -112,7 +169,7 @@ def validate_person_lock_data(data: dict, film: Path, shots: list) -> list[str]:
         if str(st).upper() != "PASS":
             errs.append(f"PERSON-LOCK.json: {sid} person not PASS")
             continue
-        flags = () if "policy_sha256" in entry.get("evidence", {}) else ("same_person", "same_outfit", "same_place")
+        flags = () if hands_only or "policy_sha256" in entry.get("evidence", {}) else ("same_person", "same_outfit", "same_place")
         for flag in flags:
             if entry.get(flag) is not True:
                 errs.append(f"PERSON-LOCK.json: {sid} {flag} must be true")
@@ -140,7 +197,9 @@ def apply_person_review(
 ) -> dict[str, Any]:
     """Write structured presenter-continuity review for one shot."""
     final_status = status.upper()
-    if final_status == "PASS" and not (same_person and same_outfit and same_place):
+    # Hands-only films can record PASS without a face. Face locks stay strict.
+    if (final_status == "PASS" and not is_hands_only_lock(data)
+            and not (same_person and same_outfit and same_place)):
         raise ValueError("Cannot mark PASS when same_person/same_outfit/same_place is false")
 
     shots = dict(data.get("shots") or {})
