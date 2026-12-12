@@ -87,7 +87,7 @@ class PlannedSpokenCaptionTests(unittest.TestCase):
 
 class ShortShotVoHeadroomTests(unittest.TestCase):
     def test_sayable_budget_reserves_tail_headroom(self) -> None:
-        # Longer cuts: stricter of 12% derate vs 0.35s pad → 12% derate wins.
+        # Longer cuts: stricter of 15% derate vs 0.35s pad → 15% derate wins.
         self.assertAlmostEqual(speech_sayable_budget(6.0), round(6.0 * SPEECH_PLANNING_DERATE, 3))
         self.assertGreaterEqual(speech_headroom_sec(6.0), 0.35)
         # Short showcase cuts use the 15% derate (not a crushing fixed pad).

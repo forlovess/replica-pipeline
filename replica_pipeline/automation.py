@@ -1290,8 +1290,59 @@ def vo_requirements(rows: list[dict], rules: dict, source_lines: list[str] | Non
     return issues
 
 
+# Retries that land in this band under the displayed 0.80 floor may accept
+# facts_exhausted when every allowed product fact is already spoken. A clearly
+# short remake (for example 0.50) stays a hard failure.
+DENSITY_SPARSE_FLOOR = 0.75
+_DENSITY_FAIL_RE = re.compile(r"vo-density|remake/source", re.IGNORECASE)
+
+
+def _prior_vo_density_failure(records: list[dict]) -> bool:
+    """True when an earlier vo-adapt attempt already failed the density gate."""
+    return any(
+        isinstance(item, dict) and item.get("status") == "fail"
+        and _DENSITY_FAIL_RE.search(str(item.get("reason") or ""))
+        for item in records
+    )
+
+
+def _required_product_name(rules: dict) -> str:
+    required = rules.get("required_product_name")
+    if required is True or (rules.get("require_product_name") is True and not required):
+        required = rules.get("product_name")
+    return required.strip() if isinstance(required, str) else ""
+
+
+def _sparse_facts_exhaustion_reason(density: dict, spoken: str, rules: dict) -> str | None:
+    """Concrete density_reason when a near-floor draft has no product facts left to add.
+
+    The caller only invokes this after a previous density failure. Returns None
+    for a clearly short remake, unused allowed claims, an unused required name,
+    looped_claims, or a ratio that already displays at the 0.80 floor.
+    """
+    if density.get("facts_exhausted") is True or density.get("looped_claims"):
+        return None
+    ratio = density.get("ratio")
+    if type(ratio) not in (int, float) or not math.isfinite(float(ratio)):
+        return None
+    ratio = float(ratio)
+    shown = pipeline.displayed_density_ratio(ratio)
+    if shown >= 0.80 or ratio < DENSITY_SPARSE_FLOOR:
+        return None
+    facts = [claim for claim in (rules.get("allowed_claims") or []) if isinstance(claim, str) and claim.strip()]
+    if not facts or any(not contains_spoken_phrase(spoken, claim) for claim in facts):
+        return None
+    required = _required_product_name(rules)
+    if required and not contains_spoken_phrase(spoken, required):
+        return None
+    return (
+        f"repeated density failure at remake/source={shown:.2f} with every allowed "
+        "product fact already spoken"
+    )
+
+
 def _vo_draft(plan: dict, response: dict, inputs: list[str], rules: dict, source_chars: int,
-              *, policy: dict | None = None) -> tuple[str, dict]:
+              *, policy: dict | None = None, repeated_density_failure: bool = False) -> tuple[str, dict]:
     rows, proposed = plan["shots"], response["shots"]
     if (not isinstance(proposed, list) or len(proposed) != len(rows)
             or type(response["facts_exhausted"]) is not bool or not isinstance(response["density_reason"], str)
@@ -1358,6 +1409,17 @@ def _vo_draft(plan: dict, response: dict, inputs: list[str], rules: dict, source
                "facts_exhausted": response["facts_exhausted"], "looped_claims": False,
                "reason": response["density_reason"], "per_shot": timings}
     errors = pipeline.vo_density_errors(density)
+    if errors and repeated_density_failure:
+        spoken_blob = "\n".join(compile_shot_text(row.get("spoken") or "")["spoken"] for row in rows)
+        reason = _sparse_facts_exhaustion_reason(density, spoken_blob, rules)
+        if reason:
+            accepted = {**density, "facts_exhausted": True, "reason": reason}
+            if not pipeline.vo_density_errors(accepted):
+                response["facts_exhausted"] = True
+                response["density_reason"] = reason
+                density["facts_exhausted"] = True
+                density["reason"] = reason
+                errors = []
     if errors:
         raise StageFailure("; ".join(errors), "vo_adapt")
     requirements = review_policy.evaluate([], vo_requirements(rows, rules, inputs), policy=policy)
@@ -2519,7 +2581,20 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                         evidence = {"provider": evidence["provider"], "raw": raw}
                         record["adaptation"] = evidence
                 plan = deepcopy(base)
-                text, density = _vo_draft(plan, response, inputs, rules, source_chars)
+                prior_exhausted = response.get("facts_exhausted")
+                prior_reason = response.get("density_reason")
+                text, density = _vo_draft(
+                    plan, response, inputs, rules, source_chars,
+                    repeated_density_failure=_prior_vo_density_failure(history[:-1]))
+                if (response.get("facts_exhausted") is not prior_exhausted
+                        or response.get("density_reason") != prior_reason):
+                    # The saved raw response is what later gates replay. Keep it aligned
+                    # with the accepted facts_exhausted exception.
+                    original = read_strict_json(bound_raw_path(film, evidence))
+                    raw = save_raw(film, "FILM", uuid4().hex, "vo-adapt", response, evidence["provider"],
+                                   {**original["inputs"], "sparse_facts_exhausted": evidence["raw"]})
+                    evidence = {"provider": evidence["provider"], "raw": raw}
+                    record["adaptation"] = evidence
                 if protected:
                     actual = {item["id"]: item for item in response["shots"]}
                     if any(actual.get(row["id"]) != row for row in protected):

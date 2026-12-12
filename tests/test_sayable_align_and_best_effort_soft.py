@@ -21,7 +21,8 @@ class SayableAlignTests(unittest.TestCase):
         # Reproduce night-batch-04 03 S05 subclip: fast just over sayable by <0.30s.
         shot_sec = 3.9
         sayable = script_lint.speech_sayable_budget(shot_sec)
-        self.assertAlmostEqual(sayable, 3.432, places=3)
+        # 15% planning reserve: 3.9 × 0.85 = 3.315 (was 3.432 at the 0.88 derate).
+        self.assertAlmostEqual(sayable, 3.315, places=3)
         # Build spoken so fast estimate sits in (sayable, sayable + slack].
         spoken = "一二三四五六七八九十一二三四五六七八九十"  # 20 units → 20/5.6 ≈ 3.57
         est_fast = script_lint.estimate_zh_speech(spoken, pace="fast")["estimated_sec"]

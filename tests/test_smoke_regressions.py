@@ -1550,11 +1550,12 @@ class SmokeRegressionTests(unittest.TestCase):
     def test_livestream_vo_mapping_preserves_beats_and_declares_substitutions(self):
         with TemporaryDirectory() as directory:
             film = Path(directory)
-            # Duration must clear derated sayable budget for the remake (~13s fast).
+            # Duration must clear the 15% sayable budget. The remake is trimmed so its
+            # fast estimate still fits a 15s shot (MAX_SHOT_SEC) after the tighter reserve.
             source, _ = self.set_up_shot(film, duration=15.0)
             src = ["是你收到货如果不是正品跟我讲", "解有任何不一样就", "今天啊因为表哥我说了啊",
                    "一个都一个来月没怎么直播了对不对啊", "今天呢咱们就从小从大账号里边就是来回馈的", "没了就没了啊"]
-            remake = ["收到这个包呀先看看走线细不细", "有细节想看的就仔细瞧一瞧", "今天啊就说说这只包啊",
+            remake = ["收到这个包先看看走线细不细", "有细节想看的就仔细瞧一瞧", "今天就说说这只包啊",
                       "浅粉白格配白花边对不对呀", "今天呢咱们就聊聊日常出门怎么背", "这个样子你喜不喜欢啊"]
             reasons = ["banned_term", "unverifiable_claim", "context_not_applicable",
                        "context_not_applicable", "context_not_applicable", "unverifiable_claim"]
@@ -1564,7 +1565,7 @@ class SmokeRegressionTests(unittest.TestCase):
             write_json(film / "qa/source-asr.json", {"text": " ".join(src)})
             write_json(film / "qa/BRIEF-RULES.json", rules)
             regions = {"segments": [{"t0": 0, "t1": 15.0, "kind": "product_demo"}]}
-            row = {"id": "S01", "spoken": "，".join(remake) + "。", "hook": "收到这个包呀", "hook_reason": "",
+            row = {"id": "S01", "spoken": "，".join(remake) + "。", "hook": "收到这个包", "hook_reason": "",
                    "role": "HOST"}
             good = {"shots": [{**row, "clause_mapping": mapping}], "facts_exhausted": False, "density_reason": ""}
             invalid = {**mapping[0], "status": "kept", "reason": ""}
@@ -1638,8 +1639,8 @@ class SmokeRegressionTests(unittest.TestCase):
     def test_iteration_three_vo_review_judges_spoken_meaning_using_measured_timing(self):
         with TemporaryDirectory() as directory:
             film = Path(directory)
-            # Derated sayable budget needs ~10s for this 8.75s-fast remake (was 9.2 pre-derate).
-            source, _ = self.set_up_shot(film, duration=10.0)
+            # 15% sayable reserve needs ~10.5s for this 8.75s-fast remake (10.0s fit the old 12% derate).
+            source, _ = self.set_up_shot(film, duration=10.5)
             clauses = [
                 ("用 翻 来 翻 去", "找东西不用翻来翻去", ""),
                 ("自 带 手 提 饼", "包上有美乐蒂贴布", "unverifiable_claim"),
@@ -1652,7 +1653,7 @@ class SmokeRegressionTests(unittest.TestCase):
             write_json(film / "qa/source-asr.json", {"text": " ".join(src for src, _, _ in clauses)})
             write_json(film / "qa/BRIEF-RULES.json", {"allowed_claims": [dst for _, dst, _ in clauses],
                                                     "banned_terms": ["加宽"]})
-            regions = {"segments": [{"t0": 0, "t1": 10.0, "kind": "product_demo"}]}
+            regions = {"segments": [{"t0": 0, "t1": 10.5, "kind": "product_demo"}]}
             row = {"id": "S01", "spoken": "，".join(dst for _, dst, _ in clauses) + "。", "role": "HOST",
                    "hook": clauses[0][1], "hook_reason": "",
                    "clause_mapping": [{"source_clause": src, "remake_clause": dst,

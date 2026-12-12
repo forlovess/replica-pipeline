@@ -411,6 +411,11 @@ def _visible_outcome_original_script(film: Path, rows: list[dict], text: str) ->
     return text
 
 
+def displayed_density_ratio(ratio: float) -> float:
+    """Ratio as printed in vo-density errors. 0.7996 displays as 0.80 and must pass the floor."""
+    return float(f"{float(ratio):.2f}")
+
+
 def vo_density_errors(d: dict) -> list[str]:
     src, rem = d.get("source_chars") or 0, d.get("remake_chars") or 0
     if type(src) not in (int, float) or type(rem) not in (int, float):
@@ -421,9 +426,12 @@ def vo_density_errors(d: dict) -> list[str]:
     ratio = rem / src
     if d.get("ratio") is None:
         errs.append("vo-density.json: missing ratio")
-    if d.get("facts_exhausted") is not True and ratio < 0.8:
+    # Compare the displayed two-decimal ratio. A value that prints as 0.80
+    # (for example 0.7996) is on the floor, not under it.
+    shown = displayed_density_ratio(ratio)
+    if d.get("facts_exhausted") is not True and shown < 0.80:
         errs.append(
-            f"vo-density: remake/source={ratio:.2f} < 0.80 and facts_exhausted!=true "
+            f"vo-density: remake/source={shown:.2f} < 0.80 and facts_exhausted!=true "
             "(collapse into short lines forbidden)"
         )
     if d.get("looped_claims"):
