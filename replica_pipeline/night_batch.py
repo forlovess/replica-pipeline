@@ -286,11 +286,14 @@ def classify_film_resume(
                 "export": export,
                 "resume_after": None,
             }
+        # Retry FAIL from the next unfinished stage (keep intact Stage 1–4 when possible).
+        passed = last_fully_passed_stage(film)
+        resume_after = min(passed, 4)
         return {
             "action": "retry",
             "status": "pending",
             "reason": "retry-failed",
-            "resume_after": 0,
+            "resume_after": resume_after,
         }
 
     # Mid-run / pending / unknown: resume from next unfinished stage.
