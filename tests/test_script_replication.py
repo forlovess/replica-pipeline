@@ -235,7 +235,7 @@ class ScriptReplicationTests(unittest.TestCase):
                      "Describe worn actions as worn and hand-held actions as hand-held",
                      "unambiguous Chinese wording for TTS/ASR", "这只", "这款", "这个",
                      "Use visual_conflicts", "worn_rule", 'set both spoken and role to ""',
-                     "multiple sentence or clause pauses", "leave comfortable tail headroom", "the final 0.5 seconds"):
+                     "multiple sentence or clause pauses", "leave comfortable tail headroom", "the final 0.8 seconds"):
             with self.subTest(adapt_rule=rule):
                 self.assertIn(rule, adapt)
         for rule in ("spoken contradicts", "action_category and copy_visual_sync",

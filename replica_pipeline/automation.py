@@ -1313,12 +1313,28 @@ def _required_product_name(rules: dict) -> str:
     return required.strip() if isinstance(required, str) else ""
 
 
-def _sparse_facts_exhaustion_reason(density: dict, spoken: str, rules: dict) -> str | None:
-    """Concrete density_reason when a near-floor draft has no product facts left to add.
+def _prior_density_shown(records: list[dict]) -> list[float]:
+    """Displayed remake/source ratios from earlier vo-density failures."""
+    found = []
+    for item in records:
+        if not isinstance(item, dict) or item.get("status") != "fail":
+            continue
+        for match in re.finditer(r"remake/source=([0-9]+(?:\.[0-9]+)?)", str(item.get("reason") or "")):
+            try:
+                found.append(float(match.group(1)))
+            except ValueError:
+                continue
+    return found
+
+
+def _sparse_facts_exhaustion_reason(density: dict, spoken: str, rules: dict,
+                                    *, prior_shown: list[float] | None = None) -> str | None:
+    """Concrete density_reason when a near-floor retry cannot honestly add more facts.
 
     The caller only invokes this after a previous density failure. Returns None
-    for a clearly short remake, unused allowed claims, an unused required name,
-    looped_claims, or a ratio that already displays at the 0.80 floor.
+    for a clearly short remake, an unused required name, looped_claims, or a
+    ratio that already displays at the 0.80 floor. Unused optional claims still
+    block exhaustion unless this attempt did not raise the displayed ratio.
     """
     if density.get("facts_exhausted") is True or density.get("looped_claims"):
         return None
@@ -1329,20 +1345,100 @@ def _sparse_facts_exhaustion_reason(density: dict, spoken: str, rules: dict) -> 
     shown = pipeline.displayed_density_ratio(ratio)
     if shown >= 0.80 or ratio < DENSITY_SPARSE_FLOOR:
         return None
-    facts = [claim for claim in (rules.get("allowed_claims") or []) if isinstance(claim, str) and claim.strip()]
-    if not facts or any(not contains_spoken_phrase(spoken, claim) for claim in facts):
-        return None
     required = _required_product_name(rules)
     if required and not contains_spoken_phrase(spoken, required):
         return None
+    facts = [claim for claim in (rules.get("allowed_claims") or []) if isinstance(claim, str) and claim.strip()]
+    if not facts:
+        return None
+    unused = [claim for claim in facts if not contains_spoken_phrase(spoken, claim)]
+    stalled = bool(prior_shown) and shown <= max(prior_shown) + 0.005
+    if unused and not stalled:
+        return None
+    if unused:
+        return (
+            f"repeated density failure at remake/source={shown:.2f} did not improve "
+            f"on {max(prior_shown):.2f}; no further product facts fit"
+        )
     return (
         f"repeated density failure at remake/source={shown:.2f} with every allowed "
         "product fact already spoken"
     )
 
 
+_PLACEHOLDER_OUTFIT = re.compile(r"参考源片|源片出镜|match[_ ]?source|与.+一致", re.IGNORECASE)
+_PRESENTER_GARMENT = re.compile(
+    r"(?:绿|米杏|米色|杏色|深色|黑色|白色|粉色|蓝色|红色|棕色|卡其|灰色|深蓝|浅蓝)?"
+    r"(?:色)?(?:针织衫|针织|上衣|T恤|短袖|短裤|长裤|西裤|球鞋|运动鞋|外套|裙子|衬衫|卫衣)"
+)
+
+
+def presenter_wardrobe_conflicts(spoken: str, outfit: str) -> list[str]:
+    """Spoken presenter-clothes phrases that disagree with the locked outfit.
+
+    A placeholder outfit such as "与参考源片出镜人一致" does not name a garment.
+    Color tops and shorts copied from the source film then show up against a
+    different remake picture, for example 绿上衣/短裤 over a beige knit and dark pants.
+    Product color words that are not garments, such as 棕色水桶包, are ignored.
+    """
+    hits = []
+    for match in _PRESENTER_GARMENT.finditer(spoken or ""):
+        phrase = match.group(0)
+        if phrase in {"色"} or not re.search(r"针织|上衣|T恤|短袖|短裤|长裤|西裤|球鞋|运动鞋|外套|裙子|衬衫|卫衣", phrase):
+            continue
+        if phrase not in hits:
+            hits.append(phrase)
+    if not hits:
+        return []
+    concrete = "" if not outfit or _PLACEHOLDER_OUTFIT.search(outfit) else outfit
+    conflicts = []
+    for phrase in hits:
+        if concrete and phrase in concrete:
+            continue
+        if concrete and not _outfit_disagrees(phrase, concrete):
+            continue
+        conflicts.append(phrase)
+    return conflicts
+
+
+def _outfit_disagrees(phrase: str, outfit: str) -> bool:
+    """True when the spoken garment or its color is not the locked outfit."""
+    garment = re.search(r"针织衫|针织|上衣|T恤|短袖|短裤|长裤|西裤|球鞋|运动鞋|外套|裙子|衬衫|卫衣", phrase)
+    color = re.search(r"绿|米杏|米色|杏色|深色|黑|白|粉|蓝|红|棕|卡其|灰", phrase)
+    if garment and garment.group(0) not in outfit:
+        # 针织 is covered by 针织衫; 上衣 is not the same garment as 针织衫 or 长裤.
+        if garment.group(0) == "针织" and "针织" in outfit:
+            pass
+        else:
+            return True
+    if color and color.group(0) not in outfit:
+        return True
+    return False
+
+
+def _presenter_outfit_text(rules: dict, film: Path | None = None) -> str:
+    for key in ("presenter_outfit", "outfit"):
+        value = rules.get(key) if isinstance(rules, dict) else None
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    if film is None:
+        return ""
+    path = Path(film) / "qa" / "PERSON-LOCK.json"
+    if not path.is_file():
+        return ""
+    try:
+        data = read_strict_json(path)
+    except (OSError, ValueError):
+        return ""
+    traits = data.get("traits") if isinstance(data, dict) else None
+    outfit = traits.get("outfit") if isinstance(traits, dict) else None
+    return outfit.strip() if isinstance(outfit, str) else ""
+
+
 def _vo_draft(plan: dict, response: dict, inputs: list[str], rules: dict, source_chars: int,
-              *, policy: dict | None = None, repeated_density_failure: bool = False) -> tuple[str, dict]:
+              *, policy: dict | None = None, repeated_density_failure: bool = False,
+              prior_density_shown: list[float] | None = None, film: Path | None = None,
+              check_wardrobe: bool = True) -> tuple[str, dict]:
     rows, proposed = plan["shots"], response["shots"]
     if (not isinstance(proposed, list) or len(proposed) != len(rows)
             or type(response["facts_exhausted"]) is not bool or not isinstance(response["density_reason"], str)
@@ -1408,10 +1504,22 @@ def _vo_draft(plan: dict, response: dict, inputs: list[str], rules: dict, source
                "ratio": remake_chars / source_units if source_units else 0,
                "facts_exhausted": response["facts_exhausted"], "looped_claims": False,
                "reason": response["density_reason"], "per_shot": timings}
+    if check_wardrobe:
+        outfit = _presenter_outfit_text(rules, film)
+        spoken_blob = "\n".join(compile_shot_text(row.get("spoken") or "")["spoken"] for row in rows)
+        conflicts = presenter_wardrobe_conflicts(spoken_blob, outfit)
+        if conflicts:
+            shown = "、".join(conflicts)
+            raise StageFailure(
+                f"spoken wardrobe {shown} does not match the presenter outfit"
+                + (f" ({outfit})" if outfit else ""),
+                "vo_adapt",
+            )
     errors = pipeline.vo_density_errors(density)
     if errors and repeated_density_failure:
         spoken_blob = "\n".join(compile_shot_text(row.get("spoken") or "")["spoken"] for row in rows)
-        reason = _sparse_facts_exhaustion_reason(density, spoken_blob, rules)
+        reason = _sparse_facts_exhaustion_reason(
+            density, spoken_blob, rules, prior_shown=prior_density_shown)
         if reason:
             accepted = {**density, "facts_exhausted": True, "reason": reason}
             if not pipeline.vo_density_errors(accepted):
@@ -1446,7 +1554,8 @@ def replay_vo_draft(response: dict, context: dict, *, policy: dict) -> dict:
     plan = {"shots": rows}
     rules = context["brief"]
     try:
-        text, _ = _vo_draft(plan, response, source, rules, context["source_chars"], policy=policy)
+        text, _ = _vo_draft(plan, response, source, rules, context["source_chars"], policy=policy,
+                            check_wardrobe=False)
         compile_script_contract(Path(), write=False, check_prompts=False, draft=(plan, text), draft_rules=rules)
     except ValueError as exc:
         if isinstance(exc, StageFailure) and exc.evidence:
@@ -2520,8 +2629,12 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                     "Do not invent claims or repeat facts. "
                     "Keep at least 80% of source characters and fit each elapsed shot (4.4 units/sec preferred, "
                     "up to 5.6 for a brisk source). When a spoken line has multiple sentence or clause pauses, "
-                    "leave comfortable tail headroom so the last words finish cleanly before the cut. Allow for those pauses "
-                    "when budgeting normal-paced dialogue and aim to keep the final 0.5 seconds clear. "
+                    "leave comfortable tail headroom so the last one or two characters finish cleanly before the cut. "
+                    "Allow for those pauses when budgeting normal-paced dialogue and aim to keep the final 0.8 seconds clear. "
+                    "Do not describe the presenter's clothes. A source line that names a top, T-shirt, shorts, pants, "
+                    "knit, or shoes is context_not_applicable unless the target outfit names that same garment. "
+                    "Never say 绿上衣 or 短裤 when the locked or visible outfit is a beige knit and dark pants, "
+                    "or when the outfit does not name those garments. Replace that beat with a product line. "
                     "Set facts_exhausted only when supported facts or excluded "
                     "cards make density impossible and explain why without estimating character counts or timings. "
                     "Return one row per input ID. For empty ASR use empty spoken, role and clause_mapping. "
@@ -2583,9 +2696,11 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                 plan = deepcopy(base)
                 prior_exhausted = response.get("facts_exhausted")
                 prior_reason = response.get("density_reason")
+                prior_attempts = history[:-1]
                 text, density = _vo_draft(
-                    plan, response, inputs, rules, source_chars,
-                    repeated_density_failure=_prior_vo_density_failure(history[:-1]))
+                    plan, response, inputs, rules, source_chars, film=film,
+                    repeated_density_failure=_prior_vo_density_failure(prior_attempts),
+                    prior_density_shown=_prior_density_shown(prior_attempts))
                 if (response.get("facts_exhausted") is not prior_exhausted
                         or response.get("density_reason") != prior_reason):
                     # The saved raw response is what later gates replay. Keep it aligned

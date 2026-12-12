@@ -21,11 +21,12 @@ from replica_pipeline.script_lint import (
 
 class SayableReserveTests(unittest.TestCase):
     def test_normal_shots_keep_about_fifteen_percent_and_old_edge_band_is_not_comfortable(self) -> None:
-        self.assertAlmostEqual(SPEECH_PLANNING_DERATE, 0.85)
+        self.assertAlmostEqual(SPEECH_PLANNING_DERATE, 0.75)
         self.assertAlmostEqual(SPEECH_COMFORT_FRACTION, 0.85)
         shot = 6.0
         sayable = speech_sayable_budget(shot)
-        self.assertAlmostEqual(sayable, round(shot * 0.85, 3))
+        self.assertAlmostEqual(sayable, round(shot * 0.75, 3))
+        self.assertGreaterEqual(shot - sayable, shot * 0.24)
         # Previous planning budget was shot × 0.88. A normal estimate in that
         # budget's 92–100% band must not stay on a comfortable normal pace.
         old_sayable = round(shot * 0.88, 3)
@@ -176,6 +177,52 @@ class SparseFactsExhaustionTests(unittest.TestCase):
             {"ratio": 0.77, "facts_exhausted": False, "looped_claims": True},
             remake, {"allowed_claims": ["粉格包"]},
         ))
+
+    def test_stalled_retry_exhausts_even_when_optional_claims_remain(self) -> None:
+        source = "啊" * 40
+        remake = "粉格包" + "呀" * 27  # 30/40 = 0.75; prior displayed ratio 0.79 did not improve
+        plan, response, rules = _near_floor_draft(remake, source)
+        rules = {**rules, "allowed_claims": ["粉格包", "可调节肩带"]}
+        with self.assertRaisesRegex(automation.StageFailure, r"vo-density: remake/source="):
+            automation._vo_draft(plan, response, [source], rules, len(source), repeated_density_failure=True)
+        text, density = automation._vo_draft(
+            {"shots": [dict(plan["shots"][0])]}, response, [source], rules, len(source),
+            repeated_density_failure=True, prior_density_shown=[0.79],
+        )
+        self.assertTrue(density["facts_exhausted"])
+        self.assertIn("did not improve", density["reason"])
+        self.assertIn("S01:", text)
+        self.assertFalse(density["looped_claims"])
+
+    def test_spoken_wardrobe_must_match_the_presenter_outfit(self) -> None:
+        outfit = "米杏色针织衫，深色长裤"
+        remake = "绿上衣配棕色水桶包，短裤球鞋都穿好了。"
+        conflicts = automation.presenter_wardrobe_conflicts(remake, outfit)
+        self.assertIn("绿上衣", conflicts)
+        self.assertTrue(any("短裤" in item for item in conflicts))
+        self.assertEqual(automation.presenter_wardrobe_conflicts("这个棕色水桶包容量很大", outfit), [])
+        self.assertEqual(automation.presenter_wardrobe_conflicts("", outfit), [])
+        self.assertIn("绿上衣", automation.presenter_wardrobe_conflicts(remake, "与参考源片出镜人一致"))
+        source = remake
+        plan, response, rules = _near_floor_draft(remake, source, sec=8.0)
+        with self.assertRaisesRegex(automation.StageFailure, r"spoken wardrobe"):
+            automation._vo_draft(
+                plan, response, [source], {**rules, "presenter_outfit": outfit}, len(source),
+            )
+
+    def test_bie_de_mishear_passes_but_omitted_claim_phrase_fails(self) -> None:
+        from replica_pipeline.asr_verify import compare_meaning
+        expected = "凑近看，包面有鳄鱼压纹。我挑胸包，还想看看别的细节。"
+        heard = "凑近看，包面有鳄鱼压纹。我挑胸包，还想看看鐵的细节。"
+        ok = compare_meaning(expected, heard)
+        self.assertEqual("PASS", ok["verdict"], ok["issues"])
+        dropped = compare_meaning(expected, "我挑胸包，还想看看鐵的细节。")
+        self.assertEqual("FAIL", dropped["verdict"])
+        self.assertTrue(any("凑近看" in issue or "鳄鱼" in issue or "omitted" in issue or "missing" in issue
+                            for issue in dropped["issues"]))
+        negation = compare_meaning("别买这个包", "鐵买这个包")
+        self.assertEqual("FAIL", negation["verdict"])
+        self.assertTrue(any("negation" in issue or "changed words" in issue for issue in negation["issues"]))
 
     def test_vo_adapt_accepts_repeated_near_floor_density_failure(self) -> None:
         source_line = "啊" * 40

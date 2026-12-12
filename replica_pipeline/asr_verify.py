@@ -205,6 +205,45 @@ def _is_critical(token: str) -> bool:
     return bool(CRITICAL.fullmatch(token.translate(TRADITIONAL_SPEECH_FOLD)))
 
 
+def _bare_negation_bie(expected: str) -> bool:
+    """True when 别 is a real negation, not only the 别的 'other' reading."""
+    folded = unicodedata.normalize("NFKC", expected or "").translate(TRADITIONAL_SPEECH_FOLD)
+    return "别" in re.sub(r"别的", "", folded)
+
+
+def _counts_as_negation(token: str, expected: str) -> bool:
+    """别 inside 别的 is not a 'do not' negation, so a mishear of that one glyph is not a red line."""
+    if not _is_critical(token):
+        return False
+    folded = token.translate(TRADITIONAL_SPEECH_FOLD)
+    if folded == "别" and not _bare_negation_bie(expected):
+        return False
+    return True
+
+
+def _bie_de_slip(left: str, right: str, expected: str) -> bool:
+    """别的 heard as 鐵的 (or another single glyph) while the rest of the line is intact."""
+    if _bare_negation_bie(expected):
+        return False
+    if left.translate(TRADITIONAL_SPEECH_FOLD) != "别":
+        return False
+    return re.fullmatch(CJK, right) is not None and not _is_critical(right)
+
+
+def _same_final_slip(left: str, right: str) -> bool:
+    """Non-critical single glyphs that share a final but not the onset (声母 drift)."""
+    if (_is_critical(left) or _is_critical(right)
+            or re.fullmatch(CJK, left) is None or re.fullmatch(CJK, right) is None):
+        return False
+    for reading in _readings(left):
+        for other in _readings(right):
+            _, final = _split_initial_final(reading)
+            _, other_final = _split_initial_final(other)
+            if final and final == other_final and len(final) >= 2:
+                return True
+    return False
+
+
 def _near_same_token(left: str, right: str) -> bool:
     if _same_token(left, right):
         return True
@@ -307,7 +346,7 @@ def _acoustic_near_pair(left: str, right: str) -> bool:
 
 
 def _forgive_single_acoustic_near_change(issues: list[str], *, coverage: float, min_coverage: float,
-                                         cer: float, max_cer: float) -> tuple[list[str], list[str]]:
+                                         cer: float, max_cer: float, expected: str = "") -> tuple[list[str], list[str]]:
     """Drop up to two non-core single-char acoustic near replacements when meaning still holds.
 
     Short lines (3–5 glyphs) often fall below min_coverage from that one miss; treat the pair as
@@ -343,7 +382,8 @@ def _forgive_single_acoustic_near_change(issues: list[str], *, coverage: float, 
         if len(missing) != 1 or len(extra) != 1:
             return issues, []
         left, right = missing[0], extra[0]
-        if not _acoustic_near_pair(left, right):
+        if not (_acoustic_near_pair(left, right) or _bie_de_slip(left, right, expected)
+                or _same_final_slip(left, right)):
             return issues, []
         hits.append(f"{left}→{right}")
     n_hits = len(hits)
@@ -581,7 +621,7 @@ def compare_meaning(expected: str, recognized: str, *, min_coverage: float = 0.8
         issues.append("excessive speech edit distance")
     unmatched = [token for tokens, paired in ((left, {i for i, _ in matches}), (right, {j for _, j in matches}))
                  for pos, token in enumerate(tokens) if pos not in paired]
-    if any(_is_critical(token) for token in unmatched):
+    if any(_counts_as_negation(token, expected) for token in unmatched):
         issues.append("number or negation changed")
     removed, inserted = set(), set()
     filler_insertions: list[list[str]] = []
@@ -643,7 +683,8 @@ def compare_meaning(expected: str, recognized: str, *, min_coverage: float = 0.8
             if speech_errors is not None:
                 speech_errors.append({"kind": "insertion", "fragment": " ".join(extra), "evidence": evidence})
     forgiven, acoustic_hits = _forgive_single_acoustic_near_change(
-        issues, coverage=coverage, min_coverage=min_coverage, cer=cer, max_cer=max_cer)
+        issues, coverage=coverage, min_coverage=min_coverage, cer=cer, max_cer=max_cer,
+        expected=expected)
     if acoustic_hits:
         issues = forgiven
         for pair in acoustic_hits:

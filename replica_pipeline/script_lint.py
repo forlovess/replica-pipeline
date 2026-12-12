@@ -39,10 +39,10 @@ PACE_RATES_ZH = {
 # cuts (a hard 0.5s pad leaves almost no room for a real clause). The extra
 # reserve keeps a line that would finish on the last character from being
 # hard-cut at the shot tail.
-SPEECH_TAIL_HEADROOM_SEC = 0.35
+SPEECH_TAIL_HEADROOM_SEC = 0.60
 SHORT_SHOT_SEC = 2.0
 SHORT_SHOT_HEADROOM_SEC = 0.40
-SPEECH_PLANNING_DERATE = 0.85          # ~15% for normal cuts
+SPEECH_PLANNING_DERATE = 0.75          # ~25% for normal cuts, so the last 1–2 chars finish before the cut
 SHORT_SHOT_PLANNING_DERATE = 0.85      # <=2s showcase cuts stay at least this tight
 # Normal-pace estimates above this fraction of sayable need a shorter line or
 # fast pace before submit. Fast-pace estimates that still exceed sayable hard-fail
@@ -55,10 +55,11 @@ SAYABLE_SOFT_SLACK_SEC = 0.30
 def speech_sayable_budget(shot_sec: float) -> float:
     """Effective speakable seconds after reserving a natural tail cushion.
 
-    Brief allows either (shot − 0.35/0.4s) or a ~15% planning derate. A hard
+    Brief allows either (shot − 0.6/0.4s) or a ~25% planning derate. A hard
     absolute pad on 1.2–1.5s showcase cuts leaves almost no room for a clause,
     so we use the derate as the primary budget and only apply the absolute pad
-    when it is the *looser* of the two (typical on longer cuts).
+    when it is the *looser* of the two (typical on longer cuts). The wider
+    reserve is there so the last one or two characters are not hard-cut.
     """
     try:
         sec = float(shot_sec)
@@ -72,7 +73,7 @@ def speech_sayable_budget(shot_sec: float) -> float:
         # Short showcase: derate only — a fixed 0.4s pad crushes 1.2–1.5s clauses.
         budget = by_derate
     else:
-        # Longer cuts: take the stricter of ~15% derate vs absolute 0.35s pad.
+        # Longer cuts: take the stricter of ~25% derate vs absolute 0.6s pad.
         budget = min(by_derate, sec - SPEECH_TAIL_HEADROOM_SEC)
     # min(derated seconds, shot duration). The 0.2s floor must not outrun the shot.
     budget = min(max(0.0, budget), sec)

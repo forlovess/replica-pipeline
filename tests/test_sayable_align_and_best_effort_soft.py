@@ -21,11 +21,14 @@ class SayableAlignTests(unittest.TestCase):
         # Reproduce night-batch-04 03 S05 subclip: fast just over sayable by <0.30s.
         shot_sec = 3.9
         sayable = script_lint.speech_sayable_budget(shot_sec)
-        # 15% planning reserve: 3.9 × 0.85 = 3.315 (was 3.432 at the 0.88 derate).
-        self.assertAlmostEqual(sayable, 3.315, places=3)
-        # Build spoken so fast estimate sits in (sayable, sayable + slack].
-        spoken = "一二三四五六七八九十一二三四五六七八九十"  # 20 units → 20/5.6 ≈ 3.57
-        est_fast = script_lint.estimate_zh_speech(spoken, pace="fast")["estimated_sec"]
+        # 25% planning reserve: 3.9 × 0.75 = 2.925 (was 3.315 at the 0.85 derate).
+        self.assertAlmostEqual(sayable, round(shot_sec * script_lint.SPEECH_PLANNING_DERATE, 3), places=3)
+        # Build spoken so the fast estimate sits in (sayable, sayable + slack].
+        spoken = ""
+        est_fast = 0.0
+        while est_fast <= sayable:
+            spoken += "啊"
+            est_fast = script_lint.estimate_zh_speech(spoken, pace="fast")["estimated_sec"]
         self.assertGreater(est_fast, sayable)
         self.assertLessEqual(est_fast - sayable, script_lint.SAYABLE_SOFT_SLACK_SEC + 1e-9)
         prompt = f"<Picture 1> product.\n<d>{spoken}</d>"

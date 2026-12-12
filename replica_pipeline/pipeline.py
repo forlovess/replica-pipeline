@@ -682,7 +682,7 @@ def _generated_evidence(film: Path, stage: str) -> dict:
                         item["source_chars"] for item in expected_source_rows):
                     raise ValueError("vo-density.json: source rows differ from the beat sheet")
                 text, replay = _vo_draft(base, adaptation["response"], expected_lines, load_brief_rules(film),
-                                         adaptation_inputs["source_chars"])
+                                         adaptation_inputs["source_chars"], film=film, check_wardrobe=False)
                 live_text = (film / "qa/VO-REMAKE.md").read_text()
                 if (text != _visible_outcome_original_script(film, live_rows, live_text)
                         or any(density.get(k) != v for k, v in replay.items())):
