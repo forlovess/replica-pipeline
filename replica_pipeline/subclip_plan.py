@@ -11,13 +11,13 @@ from pathlib import Path
 try:
     from .asr_verify import CJK, _read_transcript, compare_meaning, meaning_transcript
     from .reference_clip import object_schema
-    from .script_lint import compile_shot_text, estimate_zh_speech, read_strict_json, spoken_signature, vo_speech_timing
+    from .script_lint import compile_shot_text, read_strict_json, spoken_signature, vo_speech_timing
     from .video_qa import file_sha256
     from .vlm_review import bound_raw_path
 except ImportError:
     from asr_verify import CJK, _read_transcript, compare_meaning, meaning_transcript
     from reference_clip import object_schema
-    from script_lint import compile_shot_text, estimate_zh_speech, read_strict_json, spoken_signature, vo_speech_timing
+    from script_lint import compile_shot_text, read_strict_json, spoken_signature, vo_speech_timing
     from video_qa import file_sha256
     from vlm_review import bound_raw_path
 
@@ -363,11 +363,9 @@ def validate_parts(row: dict, parts: object) -> list[dict]:
             raise ValueError("subclip job conflicts with product physical structure")
         prior_jobs.append(job.strip().casefold())
         spoken = compile_shot_text(spoken)["spoken"]
-        try:
-            vo_speech_timing({"id": f"{row['id']}-P{i}", "sec": sec, "beat": row["beat"]}, spoken)
-        except ValueError:
-            if estimate_zh_speech(spoken, pace="fast")["estimated_sec"] > sec * 1.05:
-                raise
+        # Same sayable budget as Stage 5 subclip prompt lint — do not allow a looser
+        # sec*1.05 escape that Stage 5 later rejects as prompt_lint.
+        vo_speech_timing({"id": f"{row['id']}-P{i}", "sec": sec, "beat": row["beat"]}, spoken)
     if abs(sum(p["sec"] for p in parts) - row["sec"]) > .35 + 1e-9:
         raise ValueError("subclip durations disagree with the shot duration")
     expected = spoken_signature(compile_shot_text(row["spoken"])["spoken"])

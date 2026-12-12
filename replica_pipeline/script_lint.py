@@ -42,6 +42,8 @@ SHORT_SHOT_SEC = 2.0
 SHORT_SHOT_HEADROOM_SEC = 0.40
 SPEECH_PLANNING_DERATE = 0.88          # ~12% for normal cuts
 SHORT_SHOT_PLANNING_DERATE = 0.85      # ~15% for <=2s showcase cuts
+# Stage 5 subclip lint: overflow under this slack is a warning (auto-fit first), not a hard kill.
+SAYABLE_SOFT_SLACK_SEC = 0.30
 
 
 def speech_sayable_budget(shot_sec: float) -> float:
@@ -70,6 +72,52 @@ def speech_headroom_sec(shot_sec: float) -> float:
     """Seconds reserved as unspoken tail buffer for a shot duration."""
     sec = max(0.0, float(shot_sec))
     return round(max(0.0, sec - speech_sayable_budget(sec)), 3)
+
+
+def spoken_fits_sayable(spoken: str, shot_sec: float, *, pace: str = "fast") -> bool:
+    """True when spoken estimate at pace fits the shared sayable budget."""
+    if not spoken or float(shot_sec) <= 0:
+        return True
+    est = estimate_zh_speech(spoken, pace=pace)["estimated_sec"]
+    return est <= speech_sayable_budget(shot_sec) + 1e-9
+
+
+def fit_spoken_to_sayable(spoken: str, shot_sec: float) -> str | None:
+    """Drop trailing clauses until fast estimate fits sayable; None if impossible.
+
+    Used before Stage 5 subclip submit so a 0.1–0.2s overflow is trimmed instead
+    of hard-failing into prompt_lint → prompt rollback already used.
+    """
+    text = (spoken or "").strip()
+    if not text:
+        return text
+    if spoken_fits_sayable(text, shot_sec, pace="fast"):
+        return text
+    # Split on Chinese/English sentence or clause punctuation.
+    parts = [p.strip() for p in re.split(r"(?<=[。！？!?；;])", text) if p and p.strip()]
+    if len(parts) <= 1:
+        # Character-level trim as last resort for a single clause.
+        chars = list(text)
+        while len(chars) > 2:
+            chars.pop()
+            candidate = "".join(chars).rstrip("，,、。.!！？?;； ")
+            if candidate and spoken_fits_sayable(candidate, shot_sec, pace="fast"):
+                return candidate
+        return None
+    while len(parts) > 1:
+        parts.pop()
+        candidate = "".join(parts).strip()
+        if candidate and spoken_fits_sayable(candidate, shot_sec, pace="fast"):
+            return candidate
+    return None
+
+
+def sayable_overflow_sec(spoken: str, shot_sec: float) -> float:
+    """How many seconds the fast-pace estimate exceeds the sayable budget (>=0)."""
+    if not spoken or float(shot_sec) <= 0:
+        return 0.0
+    est = estimate_zh_speech(spoken, pace="fast")["estimated_sec"]
+    return round(max(0.0, est - speech_sayable_budget(shot_sec)), 3)
 
 # Incomplete sentence tails that indicate careless mid-thought truncation.
 DANGLING_TAILS = (
@@ -744,11 +792,19 @@ def lint_prompt(
             est_normal = estimate_zh_speech(combined_speech, pace="normal")["estimated_sec"]
             est_fast = estimate_zh_speech(combined_speech, pace="fast")["estimated_sec"]
             # Match vo_speech_timing: allow fast pace before hard-failing the sayable budget.
-            if est_fast > sayable:
+            # Mild overflow (<= SAYABLE_SOFT_SLACK_SEC) stays a warning so Stage 5 can
+            # auto-fit / proceed instead of prompt_lint → rollback death.
+            overflow = round(max(0.0, est_fast - sayable), 3)
+            if est_fast > sayable and overflow > SAYABLE_SOFT_SLACK_SEC:
                 errors.append(
                     f"{shot_id}: dialogue estimates ~{est_fast:.1f}s ({speech_info['units']:.0f} units "
                     f"at fast) > sayable {sayable:g}s "
                     f"({shot_sec:g}s shot − {headroom:g}s tail) — risk of clipped final syllable"
+                )
+            elif est_fast > sayable:
+                warnings.append(
+                    f"{shot_id}: mild sayable overflow ~{overflow:.2f}s "
+                    f"({est_fast:.1f}s fast vs {sayable:g}s); trim trailing clause or keep soft"
                 )
             elif est_normal > sayable:
                 warnings.append(

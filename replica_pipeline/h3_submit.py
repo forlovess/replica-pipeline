@@ -1725,6 +1725,49 @@ def _lint_with_corrections(prompt: str, corrections: list[str] | None,
     return lint, remaining or None
 
 
+def _fit_prompt_dialogue_to_sayable(prompt: str, shot_sec: float) -> str | None:
+    """Trim trailing <d> dialogue clauses so fast estimate fits sayable; None if unchanged/unfittable."""
+    try:
+        from .script_lint import DIALOGUE_RE, fit_spoken_to_sayable
+    except ImportError:
+        from script_lint import DIALOGUE_RE, fit_spoken_to_sayable  # type: ignore
+    matches = list(DIALOGUE_RE.finditer(prompt or ""))
+    if not matches or shot_sec is None:
+        return None
+    # Fit the last dialogue segment (usually the overcrowded subclip clause).
+    last = matches[-1]
+    original = last.group(1)
+    fitted = fit_spoken_to_sayable(original, float(shot_sec))
+    if fitted is None or fitted == original.strip():
+        return None
+    return prompt[: last.start(1)] + fitted + prompt[last.end(1) :]
+
+
+def _lint_prompt_with_sayable_fit(prompt: str, corrections: list[str] | None,
+                                  options: dict) -> tuple[dict, list[str] | None, str]:
+    """Lint; on sayable overflow try one auto-trim of trailing dialogue before failing."""
+    lint, remaining = _lint_with_corrections(prompt, corrections, options)
+    if lint["ok"]:
+        return lint, remaining, prompt
+    sayable_errs = [e for e in (lint.get("errors") or []) if "sayable" in e or "clipped final syllable" in e]
+    other_errs = [e for e in (lint.get("errors") or []) if e not in sayable_errs]
+    if not sayable_errs or other_errs:
+        return lint, remaining, prompt
+    shot_sec = options.get("shot_sec")
+    if shot_sec is None:
+        return lint, remaining, prompt
+    fitted_prompt = _fit_prompt_dialogue_to_sayable(prompt, float(shot_sec))
+    if not fitted_prompt or fitted_prompt == prompt:
+        return lint, remaining, prompt
+    fitted_lint, fitted_remaining = _lint_with_corrections(fitted_prompt, remaining, options)
+    if fitted_lint["ok"]:
+        warnings = list(fitted_lint.get("warnings") or [])
+        warnings.append(f"{options.get('shot_id')}: auto-trimmed dialogue to fit sayable budget")
+        fitted_lint = {**fitted_lint, "warnings": warnings}
+        return fitted_lint, fitted_remaining, fitted_prompt
+    return lint, remaining, prompt
+
+
 def _direction_revision_record(meta: dict, prior_prompt: str, error: str) -> dict:
     return {"direction_sha256": meta.get("direction_sha256"),
             "prior_prompt_sha256": hashlib.sha256(prior_prompt.encode()).hexdigest(),
@@ -4395,13 +4438,24 @@ def _generate_subclip_part(film: Path, row: dict, part: dict, index: int, plan_s
                                             is_first_shot=voice is None or inputs["mode"] == "i2v",
                                             expect_audio_tag=inputs["mode"] != "i2v",
                                             silent=not part["spoken"], rules=load_brief_rules(film))
-                        lint, remaining = _lint_with_corrections(prompt, corrections, lint_options)
+                        lint, remaining, prompt = _lint_prompt_with_sayable_fit(
+                            prompt, corrections, lint_options
+                        )
+                        for warning in lint.get("warnings") or []:
+                            log(row["id"], "PROMPT_WARN", warning)
                         if not lint["ok"]:
                             raise ShotStopped("subclip prompt lint failed: " + "; ".join(lint["errors"]), "prompt_lint")
                         if remaining != corrections:
                             prompt, inputs = _subclip_take_inputs(
                                 film, row, part, index, attempt, plan_sha, images, voice, take_meta, base_seed,
                                 part_mode=part_mode, saved_version=version, corrections=remaining)
+                            lint, remaining, prompt = _lint_prompt_with_sayable_fit(
+                                prompt, remaining, lint_options
+                            )
+                            if not lint["ok"]:
+                                raise ShotStopped(
+                                    "subclip prompt lint failed: " + "; ".join(lint["errors"]), "prompt_lint"
+                                )
                         payload = _ref2v_payload(prompt, images, voice, inputs, part["sec"], inputs["seed"])
                         state = {**inputs, "state": "SUBMITTING", "task_id": None}
                         if incoming is not None:

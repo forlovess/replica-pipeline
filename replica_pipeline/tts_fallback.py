@@ -238,7 +238,11 @@ def _mild_issue_blob(item: dict, meaning: dict | None) -> str:
 
 
 def is_best_effort_eligible(item: dict, meaning: dict | None = None) -> bool:
-    """Visual PASS + mild non-core ASR, or soft micro-action FAIL without structure/loop breaks."""
+    """Visual PASS + mild non-core ASR, or soft micro-action FAIL without structure breaks.
+
+    At exhaustion, mild low_motion_loop (+ soft beat_intent) is also eligible when
+    product structure / person identity stay intact.
+    """
     try:
         from . import runtime_opts
     except ImportError:
@@ -248,6 +252,10 @@ def is_best_effort_eligible(item: dict, meaning: dict | None = None) -> bool:
     if soft_visual and not (categories & runtime_opts.HARD_VISUAL_CATEGORIES):
         # Exhausted action shots may promote a natural take with intact product structure.
         return True
+    if categories and runtime_opts.best_effort_visual_acceptable(categories):
+        # Soft + softenable low_motion_loop (no structure/person hard 穿帮).
+        if categories & runtime_opts.SOFT_ACTION_CATEGORIES or categories & runtime_opts.BEST_EFFORT_SOFTENABLE_HARD:
+            return True
     if not categories or not categories <= {"asr_meaning", "audio"}:
         return False
     if item.get("visual_status") != "PASS":
@@ -327,7 +335,13 @@ def apply_h3_best_effort(film: Path, shot: str, *, provider: str = "auto") -> di
         from . import runtime_opts
     except ImportError:
         import runtime_opts  # type: ignore
-    soft_visual = runtime_opts.only_soft_action_failures(item.get("failure_categories") or [])
+    item_cats = set(item.get("failure_categories") or [])
+    soft_visual = runtime_opts.only_soft_action_failures(item_cats)
+    prior_visual_pass = (
+        item.get("visual_status") == "PASS"
+        and not item.get("visual_issues")
+        and not (item_cats & runtime_opts.BEST_EFFORT_HARD_VISUAL)
+    )
     try:
         row = shot_row(film, shot)
         silent_planned = bool(row.get("silent")) or not speech_chars(row.get("spoken") or "")
@@ -368,12 +382,18 @@ def apply_h3_best_effort(film: Path, shot: str, *, provider: str = "auto") -> di
         meaning["silent_voice_strip"] = True
     write_meaning(film, shot, meaning)
     reviewed = state.get("candidate_visual_review")
-    # Always obtain a real review_id/contact sheet; soft micro-action demotion keeps metadata.
+    # Prefer archived PASS contact sheet; only re-review when missing.
     if not isinstance(reviewed, dict) or reviewed.get("status") != "PASS" or not reviewed.get("review_id"):
         reviewed = review_shot(film, shot, provider=provider)
     if reviewed.get("status") != "PASS":
         cats = reviewed.get("failure_categories") or item.get("failure_categories") or []
-        if soft_visual or runtime_opts.only_soft_action_failures(cats):
+        may_soft = (
+            soft_visual
+            or prior_visual_pass
+            or runtime_opts.only_soft_action_failures(cats)
+            or runtime_opts.best_effort_visual_acceptable(cats)
+        )
+        if may_soft:
             reviewed = {
                 **reviewed,
                 "status": "PASS",

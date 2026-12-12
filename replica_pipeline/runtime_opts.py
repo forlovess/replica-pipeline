@@ -29,11 +29,18 @@ _cli_h3_mode_guard = threading.Lock()
 SOFT_ACTION_CATEGORIES = frozenset({
     "job_achieved", "action_match", "beat_action", "completed_pose", "beat_intent",
 })
-# Never soft-pass these.
+# Never soft-pass these during normal acceptance.
 HARD_VISUAL_CATEGORIES = frozenset({
     "structure_hallucination", "low_motion_loop", "impossible_contact",
     "identity", "person", "product_not_visible", "captions", "size_out_of_tolerance",
 })
+# At H3_BEST_EFFORT exhaustion only: mild hold/loop / composition amplitude may soft-pass
+# when product structure and person identity stay intact (no true hard 穿帮).
+BEST_EFFORT_SOFTENABLE_HARD = frozenset({
+    "low_motion_loop",
+})
+# True hard failures that must never soft-pass even at best-effort.
+BEST_EFFORT_HARD_VISUAL = HARD_VISUAL_CATEGORIES - BEST_EFFORT_SOFTENABLE_HARD
 
 _ledger_locks: dict[str, threading.RLock] = {}
 _ledger_guard = threading.Lock()
@@ -141,6 +148,26 @@ def only_soft_action_failures(categories) -> bool:
     # Allow soft action flags plus harmless wrappers from stitch/review plumbing.
     allowed = SOFT_ACTION_CATEGORIES | {"gate_error", "subclip_visual"}
     return bool(cats & SOFT_ACTION_CATEGORIES) and cats <= allowed
+
+
+def best_effort_visual_acceptable(categories) -> bool:
+    """Whether exhausted H3_BEST_EFFORT may soft-pass these visual categories.
+
+    Keeps structure/person/product hard fails blocking. Allows soft micro-action
+    misses and mild low_motion_loop (static hold on a showcase cut) without a
+    true 穿帮.
+    """
+    cats = {str(c) for c in (categories or []) if c}
+    if not cats:
+        return True
+    if cats & BEST_EFFORT_HARD_VISUAL:
+        return False
+    benign = (
+        SOFT_ACTION_CATEGORIES
+        | BEST_EFFORT_SOFTENABLE_HARD
+        | {"gate_error", "subclip_visual", "asr_meaning", "audio"}
+    )
+    return cats <= benign
 
 
 def unexpected_speech_only(issues) -> bool:
