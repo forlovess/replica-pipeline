@@ -328,7 +328,8 @@ class ShotMeaningTests(unittest.TestCase):
             self.assertEqual(json.loads(task.read_text())['state'], 'NEEDS_ACCEPTANCE')
             with mock.patch.object(h3_submit, 'pipeline_require'), mock.patch.object(
                 h3_submit, 'review_shot', return_value={**review_policy.evaluate([]), 'status': 'PASS', 'issues': []}
-            ) as review, mock.patch.object(h3_submit, 'accepted_shot_errors', return_value=[]):
+            ) as review, mock.patch.object(h3_submit, 'accepted_shot_errors', return_value=[]), \
+                    mock.patch.object(h3_submit, 'record_shot_review'):
                 # review_shot is mocked, so the visual lock is not written; the bootstrap
                 # durability check is covered by tests.test_night_batch_exit2_fixes.
                 result = h3_submit.accept_downloaded_shot(film, 'S01')
@@ -421,7 +422,12 @@ class AssemblyTests(unittest.TestCase):
         self.assertIn('[bgm_delayed][vo_detect]sidechaincompress=', graph)
         self.assertIn('release=800', graph)
         self.assertIn('atrim=start=0.190000:end=7.190000', graph)
-        shots = [{'id': 'S01', 'sec': 4}, {'id': 'S02', 'sec': 4, 'audio_owner': 'S01', 'audio_in': 4, 'audio_out': 8}]
+        # Spanning audio merge requires non-silent owner VO; empty spoken is treated
+        # as planned-silent and intentionally refuses to merge into one mux window.
+        shots = [
+            {'id': 'S01', 'sec': 4, 'spoken': '只要九十九元'},
+            {'id': 'S02', 'sec': 4, 'audio_owner': 'S01', 'audio_in': 4, 'audio_out': 8, 'spoken': '包内有拉链'},
+        ]
         result = assemble_tools.build_assembly_timeline(Path('.'), shots, durations={'S01': 8, 'S02': 4})
         self.assertEqual([(row['audio_in'], row['audio_out']) for row in result['audio']], [(0.0, 8.0)])
         with self.assertRaisesRegex(ValueError, 'out-of-range'):
@@ -449,7 +455,8 @@ class AssemblyTests(unittest.TestCase):
                 {'word': '99', 'start': 3.55, 'end': 4.16}, {'word': '元', 'start': 4.16, 'end': 4.45},
             ]}]})
             with mock.patch.object(assemble_tools, 'burn_subtitles', side_effect=lambda src, cues, dest, **opts: assemble_tools._clean_remux(src, dest)):
-                output = assemble_tools.assemble_film(film, skip_gate=True, width=144, height=256, matrix_seed='demo')
+                output = assemble_tools.assemble_film(film, skip_gate=True, width=144, height=256, matrix_seed='demo',
+                                                      strip_h3_music=False)
             cues = json.loads((film / 'qa/captions.asr-cues.json').read_text())
             self.assertEqual(cues[0]['text'], '99元')
             self.assertLess(cues[0]['start'], 4)

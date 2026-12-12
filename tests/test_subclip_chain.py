@@ -328,6 +328,7 @@ class SubclipChainTests(unittest.TestCase):
                              take / f"part-{inputs['part']}-last.jpg"), \
                 patch.object(h3_submit, "_stitch_subclips", side_effect=stitch), \
                 patch.object(h3_submit, "voice_requirements", return_value=("", "S00", None)), \
+                patch.object(h3_submit, "accepted_shot_errors", return_value=[]), \
                 patch.object(h3_submit, "_check_downloaded_shot", side_effect=check) as acceptance:
             yield acceptance
 

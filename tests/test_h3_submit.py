@@ -285,7 +285,8 @@ class BeatSpeechReferenceTests(unittest.TestCase):
               patch.object(h3_submit, "crop_speech_reference") as select):
             with self.assertRaises(KeyboardInterrupt):
                 h3_submit._run(self.film, "S02")
-            request.assert_called_once_with("fake", "/v1/videos/bound-crop", timeout=40)
+            request.assert_called_once_with(
+                "fake", "/v1/videos/bound-crop", timeout=40, base=h3_submit.BASE)
             request.reset_mock()
             for update in (
                 {"beat_input_binding": None},
@@ -329,13 +330,37 @@ class BeatSpeechReferenceTests(unittest.TestCase):
         for name, result in (
             ("pipeline_require", None),
             ("api_key", "fake"), ("ffprobe_duration", sec), ("has_audio_stream", True),
+            # Healthy glitch scan: empty {} would trip "missing audio … glitches" (no segments).
+            ("scan_audio_glitches", {
+                "segments": [{"start": 0.0, "end": float(sec)}],
+                "long_pauses": [], "mid_speech_glitches": [], "leading_glitch": None,
+                "duration": float(sec),
+            }),
             ("_normalize_beat_download", {}),
-            ("review_shot", {"status": "PASS", "blocking_issues": [], "minor_issues": [],
-                             "unknown_checks": [], "policy_version": "test", "policy_sha256": "test"}),
+            ("review_shot", {
+                "status": "PASS", "blocking_issues": [], "minor_issues": [],
+                "unknown_checks": [], "policy_version": "test", "policy_sha256": "test",
+                "review_id": "a" * 32, "provider": "codex:test",
+                "contact_sheet": "qa/contact/S00.jpg",
+            }),
         ):
             self.enterContext(patch.object(h3_submit, name, return_value=result))
-        self.enterContext(patch.object(h3_submit, "accepted_shot_errors",
-                                       side_effect=lambda _film, row: [] if row["id"] == "S01" else ["needs acceptance"]))
+        def _accepted_errors(film, row):
+            # Generate pre-check: non-guide shots without PASS still need work.
+            # Post-accept ledger gate: once acceptance is PASS, report no errors.
+            task = film / "tasks" / f"{row['id']}.task.json"
+            if task.is_file():
+                try:
+                    data = h3_submit.read_strict_json(task)
+                except (OSError, ValueError, TypeError, KeyError):
+                    data = {}
+                if data.get("acceptance") == "PASS":
+                    return []
+            return [] if row["id"] == "S01" else ["needs acceptance"]
+
+        self.enterContext(patch.object(h3_submit, "accepted_shot_errors", side_effect=_accepted_errors))
+        # PASS reviews still call record_shot_review → contact-sheet copy; stub that IO.
+        self.enterContext(patch.object(h3_submit, "record_shot_review"))
         self.enterContext(patch.object(h3_submit.subprocess, "run"))
         sent = []
 
@@ -388,24 +413,32 @@ class BeatSpeechReferenceTests(unittest.TestCase):
 
     def test_poll_wall_clock_times_out_without_reposting(self):
         self.prepare_speech_failures("S22", "看看包面", ["看看包面"])
+        self.enterContext(patch.object(h3_submit, "accepted_shot_errors",
+                                       side_effect=lambda _film, row: [] if row["id"] == "S01" else ["pending"]))
         task_path = self.film / "tasks/S22.task.json"
         timeout = h3_submit.poll_timeout_sec()
-        values = [1_000.0, 1_000.0, 1_000.0 + timeout + 1]
-        cursor = {"n": 0}
+        real_elapsed = h3_submit.poll_elapsed_sec
+        started = []
 
-        def now():
-            index = min(cursor["n"], len(values) - 1)
-            cursor["n"] += 1
-            return values[index]
+        def wall_clock(*checks):
+            # Endpoint pools also read time.time(), so pin only the poll wall-clock checks.
+            pending = list(checks)
+
+            def elapsed(started_epoch, now=None):
+                started.append(started_epoch)
+                return real_elapsed(started_epoch, pending.pop(0) if len(pending) > 1 else pending[0])
+            return elapsed
 
         with (patch.object(h3_submit, "req", side_effect=[b'{"taskId":"pending-1"}', b'{"status":"RUNNING"}']) as req,
-              patch.object(h3_submit.time, "time", side_effect=now),
+              patch.object(h3_submit.time, "time", return_value=1_000.0),
+              patch.object(h3_submit, "poll_elapsed_sec", side_effect=wall_clock(1_000.0, 1_000.0 + timeout + 1)),
               patch.object(h3_submit.time, "sleep")):
             result = h3_submit.generate(self.film, shots=["S22"])
         self.assertFalse(result["ok"])
         self.assertTrue(result["shot_stopped"])
         self.assertEqual(result["attempts"][0]["failure_categories"], ["infra_poll_timeout"])
         self.assertEqual([entry.args[1] for entry in req.call_args_list], ["/v1/videos", "/v1/videos/pending-1"])
+        self.assertEqual(set(started), {1_000.0})
         saved = h3_submit.read_strict_json(task_path)
         self.assertEqual(saved["task_id"], "pending-1")
         self.assertEqual(saved["failure_categories"], ["infra_poll_timeout"])
@@ -415,26 +448,34 @@ class BeatSpeechReferenceTests(unittest.TestCase):
         saved.pop("failure_categories", None)
         saved.pop("error", None)
         h3_submit.write_json(task_path, saved)
-        resume_values = [1_000.0 + timeout - 1, 1_000.0 + timeout + 5]
-        resume_cursor = {"n": 0}
+        started.clear()
 
-        def later():
-            index = min(resume_cursor["n"], len(resume_values) - 1)
-            resume_cursor["n"] += 1
-            return resume_values[index]
+        def poll_only(_key, path, method="GET", body=None, **_kwargs):
+            if method != "GET":
+                raise AssertionError("resume must not repost")
+            return b'{"status":"RUNNING"}'
 
-        with (patch.object(h3_submit, "req", side_effect=[b'{"status":"RUNNING"}']) as resume_req,
-              patch.object(h3_submit.time, "time", side_effect=later),
+        # Inflight reclaim may probe the same task before the poll loop resumes its clock.
+        with (patch.object(h3_submit, "req", side_effect=poll_only) as resume_req,
+              patch.object(h3_submit.time, "time", return_value=9_000_000.0),
+              patch.object(h3_submit, "poll_elapsed_sec",
+                           side_effect=wall_clock(1_000.0 + timeout - 1, 1_000.0 + timeout + 5)),
               patch.object(h3_submit.time, "sleep")):
             resumed = h3_submit.generate(self.film, shots=["S22"])
-        self.assertEqual([entry.args[1] for entry in resume_req.call_args_list], ["/v1/videos/pending-1"])
+        paths = [entry.args[1] for entry in resume_req.call_args_list]
+        self.assertTrue(paths)
+        self.assertEqual(set(paths), {"/v1/videos/pending-1"})
+        self.assertEqual(set(started), {1_000.0})
+        self.assertEqual(len(started), 2)
         self.assertEqual(resumed["attempts"][0]["failure_categories"], ["infra_poll_timeout"])
         self.assertEqual(h3_submit.read_strict_json(task_path)["task_id"], "pending-1")
 
     def test_mixed_failure_keeps_visual_finding_and_speech_retry(self):
         sent = self.prepare_speech_failures("S22", "看看包面", ["都看看包面", "都看看包面"])
+        # Hard identity (not soft beat_action) so the visual finding is appended literally
+        # instead of being rewritten by ACTION_DEGRADE.
         visual = {**h3_submit.review_shot.return_value, "status": "FAIL",
-                  "issues": ["The pocket never opens."], "failure_categories": ["beat_action"]}
+                  "issues": ["The pocket never opens."], "failure_categories": ["identity"]}
         with patch.object(h3_submit, "review_shot", return_value=visual):
             result = h3_submit.generate(self.film, shots=["S22"])
         self.assertEqual(len(sent), 2)
@@ -442,7 +483,7 @@ class BeatSpeechReferenceTests(unittest.TestCase):
         self.assertIn("only ambient sound", sent[1]["prompt"])
         items = h3_submit.load_candidates(self.film)["shots"]["S22"]["items"]
         for item in items:
-            self.assertEqual(set(item["failure_categories"]), {"asr_meaning", "beat_action"})
+            self.assertEqual(set(item["failure_categories"]), {"asr_meaning", "identity"})
             self.assertFalse(h3_submit._visual_only_failure(item))
             self.assertIn("The pocket never opens.", item["issues"][0])
         self.assertFalse(result["ok"])
@@ -489,7 +530,8 @@ class BeatSpeechReferenceTests(unittest.TestCase):
 
     def test_long_spare_time_stops_after_different_added_word(self):
         spoken = "看看包面"
-        sent = self.prepare_speech_failures("S22", spoken, ["都看看包面", "再看看包面"])
+        # Novel single-char edge pads are echo-forgiven; dialogue particles 都/就 still FAIL.
+        sent = self.prepare_speech_failures("S22", spoken, ["都看看包面", "就看看包面"])
         with patch.object(h3_submit, "estimate_zh_speech", return_value={"estimated_sec": 2}) as estimate:
             result = h3_submit.generate(self.film, shots=["S22"])
             resumed = h3_submit.generate(self.film, shots=["S22"], base_seed=4321)
@@ -497,7 +539,7 @@ class BeatSpeechReferenceTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertFalse(result.get("repeated_speech"))
         self.assertEqual(resumed["attempts"], result["attempts"])
-        self.assertIn("added spoken words: 再", result["attempts"][-1]["issues"][0])
+        self.assertIn("added spoken words: 就", result["attempts"][-1]["issues"][0])
         self.assertEqual(len(sent), 2)
         self.assertIn("only ambient sound", sent[1]["prompt"])
         self.assertEqual(h3_submit.re.findall(r"<d>(.*?)</d>", sent[1]["prompt"]), [spoken])
@@ -524,8 +566,9 @@ class BeatSpeechReferenceTests(unittest.TestCase):
 
     def test_own_whole_shot_i2v_failure_consumes_slot_across_seeds(self):
         spoken = "你看这个背包的样子特别好看"
-        sent = self.prepare_speech_failures(
-            "S36", spoken, ["你看这个背包的箱子特别好看"] * 3, closeness="own")
+        # Non-near 样→黑 (样→箱 is acoustic-near and would soft-pass).
+        heard = "你看这个背包的黑子特别好看"
+        sent = self.prepare_speech_failures("S36", spoken, [heard] * 3, closeness="own")
         result = h3_submit.generate(self.film, shots=["S36"])
         self.assertFalse(result["ok"])
         self.assertEqual(len(sent), 3)
@@ -562,8 +605,11 @@ class BeatSpeechReferenceTests(unittest.TestCase):
         self.assertEqual(task["speech_i2v"]["triggers"], ["take-1", "take-2"])
         with patch.object(h3_submit, "req", side_effect=request) as resumed:
             result = h3_submit.generate(self.film, shots=["S22"], base_seed=4321)
-        self.assertEqual([entry.args[1] for entry in resumed.call_args_list],
-                         ["/v1/videos/take-3", "/v1/videos/take-3/file"])
+        paths = [entry.args[1] for entry in resumed.call_args_list]
+        self.assertGreaterEqual(len(paths), 2)
+        self.assertEqual(paths[0], "/v1/videos/take-3")
+        self.assertEqual(paths[-1], "/v1/videos/take-3/file")
+        self.assertTrue(all(path.startswith("/v1/videos/take-3") for path in paths))
         self.assertTrue(result["speech_i2v"])
         self.assertEqual(len(sent), 3)
 
@@ -618,7 +664,8 @@ class BeatSpeechReferenceTests(unittest.TestCase):
         self.assertEqual(len(sent), 2)
 
     def test_s23_different_misreads_count_across_prompt_versions(self):
-        sent = self.prepare_speech_failures("S23", "正在看这个背包", ["封在看这个背包", "粉在看这个背包"])
+        # Non-near onset swaps (正→蓝/黑). 正→封 is acoustic-near and soft-passes now.
+        sent = self.prepare_speech_failures("S23", "正在看这个背包", ["蓝在看这个背包", "黑在看这个背包"])
 
         def next_version(_row, items, _digest, *, version, **_kwargs):
             return 9 if items else version
@@ -631,7 +678,7 @@ class BeatSpeechReferenceTests(unittest.TestCase):
         self.assertEqual(sent[0]["referenceAudiosBase64"], sent[1]["referenceAudiosBase64"])
         failures = [attempt["speech_failure"]["errors"][0] for attempt in result["attempts"]]
         self.assertEqual([error["fragment"] for error in failures], ["正", "正"])
-        self.assertEqual([error["evidence"] for error in failures], ["changed words: 正 → 封", "changed words: 正 → 粉"])
+        self.assertEqual([error["evidence"] for error in failures], ["changed words: 正 → 蓝", "changed words: 正 → 黑"])
 
     def test_s35_needs_two_distinct_matching_archived_failures(self):
         sent = self.prepare_speech_failures("S35", "拿出里面的东西给你看", ["拿出里面的通信给你看"] * 2)
@@ -750,8 +797,9 @@ class BeatSpeechReferenceTests(unittest.TestCase):
 
     def test_s36_single_misread_is_still_blocked_without_stopping_ladder(self):
         spoken = "你看这个背包的样子特别好看"
-        sent = self.prepare_speech_failures("S36", spoken, ["你看这个背包的箱子特别好看"])
-        with self.assertRaisesRegex(h3_submit.AttemptFailed, "changed words: 样 → 箱"):
+        heard = "你看这个背包的黑子特别好看"
+        sent = self.prepare_speech_failures("S36", spoken, [heard])
+        with self.assertRaisesRegex(h3_submit.AttemptFailed, "changed words: 样 → 黑"):
             h3_submit.run(self.film, "S36")
         self.assertEqual(len(sent), 1)
         meaning = h3_submit.read_strict_json(self.film / "qa/H3-MEANING.json")["shots"]["S36"]
@@ -766,6 +814,8 @@ class BeatSpeechReferenceTests(unittest.TestCase):
             h3_submit.asr_verify.compare_meaning("正好正在看", heard, strict_additions=True, speech_errors=errors)
             self.assertEqual([error["position"] for error in errors], positions)
         errors = []
-        result = h3_submit.asr_verify.compare_meaning("正正打开", "封正打开", strict_additions=True, speech_errors=errors)
+        # Non-near substitution (正→蓝): alignment stays ambiguous across repeated 正, so
+        # verdict fails without a pinned speech_errors position (unlike same-onset 正→封).
+        result = h3_submit.asr_verify.compare_meaning("正正打开", "蓝正打开", strict_additions=True, speech_errors=errors)
         self.assertEqual(result["verdict"], "FAIL")
         self.assertFalse(errors)

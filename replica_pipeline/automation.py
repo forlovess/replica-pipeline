@@ -1407,12 +1407,25 @@ def set_beat_duration(row: dict, spoken: str) -> None:
     natural = estimate_zh_speech(spoken)["estimated_sec"]
     # Expand enough that sayable budget (sec − tail headroom) still fits the line.
     try:
-        from .script_lint import speech_headroom_sec
+        from .script_lint import (SHORT_SHOT_PLANNING_DERATE, SHORT_SHOT_SEC, SPEECH_PLANNING_DERATE,
+                                  speech_headroom_sec, speech_sayable_budget)
     except ImportError:
-        from script_lint import speech_headroom_sec  # type: ignore
-    # Headroom grows with the candidate duration; iterate once from natural/fast floors.
+        from script_lint import (SHORT_SHOT_PLANNING_DERATE, SHORT_SHOT_SEC, SPEECH_PLANNING_DERATE,  # type: ignore
+                                 speech_headroom_sec, speech_sayable_budget)
+    # Headroom grows with the candidate duration; start from natural/fast floors.
     floor = max(fast, round(natural / 1.25 + .001, 3))
-    needed = max(base, floor + speech_headroom_sec(max(base, floor + 0.4)))
+    derate = SHORT_SHOT_PLANNING_DERATE if floor <= SHORT_SHOT_SEC + 1e-9 else SPEECH_PLANNING_DERATE
+    by_derate = round(fast / derate + 1e-3, 3) if derate else floor
+    needed = max(base, floor, by_derate)
+    # Coarse absolute-pad estimate (longer cuts); keep if already in band.
+    coarse = max(base, floor + speech_headroom_sec(max(base, floor + 0.4)))
+    if beats.duration_matches(row["beat"], row["closeness"], coarse):
+        needed = max(needed, coarse)
+    # Grow a few steps when derate/pad interaction still undershoots sayable.
+    for _ in range(8):
+        if speech_sayable_budget(needed) + 1e-9 >= fast and natural <= needed * 1.25 + 1e-9:
+            break
+        needed = round(needed + 0.05, 3)
     # Long VO can expand the beat within the closeness band. An overlong draft is revised.
     if needed > base and beats.duration_matches(row["beat"], row["closeness"], needed) and needed <= beats.MAX_SEC:
         row["sec"] = needed

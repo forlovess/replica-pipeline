@@ -916,8 +916,13 @@ def _default_phrases_for_shot(film: Path, shot_obj: dict[str, Any]) -> list[dict
                 planned = normalize_spoken(
                     " ".join(DIALOGUE_RE.findall(prompt)), film=film
                 )
-    # Prefer plan phrases when present, else split the planned spoken line.
-    raw_phrases = shot_obj.get("phrases") or ([planned] if planned else [])
+    # Prefer plan phrases when present. Otherwise compile the raw plan/prompt
+    # string so Dual Text `<display|spoken>` keeps display glyphs for burn-in
+    # (planned_spoken collapses to spoken-only and must not seed captions).
+    raw_phrases = shot_obj.get("phrases")
+    if not raw_phrases:
+        raw_source = shot_obj.get("spoken") or shot_obj.get("vo") or planned
+        raw_phrases = [raw_source] if raw_source else []
     result = []
     for raw in raw_phrases:
         compiled = [raw] if isinstance(raw, dict) else compile_shot_text(raw)["phrases"]

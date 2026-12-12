@@ -144,12 +144,14 @@ class QueueFullRetryTests(unittest.TestCase):
             video = film / "shots/S01.mp4"
             row = {"id": "S01", "sec": 4, "spoken": "分开放。", "generation_mode": {"mode": "beat"}}
             state = {"state": "SUBMITTING", "shot": "S01", "generation_mode": {"mode": "beat"}}
+            download = Path(directory) / "h3-download.mp4"
+            _color_mp4(download, sec=0.5)
             responses = [
                 self._queue_full(),
                 self._queue_full(),
                 b'{"taskId":"queue-ok-1"}',
                 b'{"status":"SUCCEEDED"}',
-                b"fake-h3-bytes",
+                download.read_bytes(),
             ]
             with mock.patch.object(h3_submit, "api_key", return_value="fake"), \
                     mock.patch.object(h3_submit, "poll_timeout_sec", return_value=600), \

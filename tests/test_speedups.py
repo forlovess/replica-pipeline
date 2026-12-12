@@ -196,8 +196,9 @@ class SoftActionAndRetryCapTests(unittest.TestCase):
         self.assertTrue(tts_fallback.is_best_effort_eligible(item))
         blocked = {**item, "failure_categories": ["job_achieved", "structure_hallucination"]}
         self.assertFalse(tts_fallback.is_best_effort_eligible(blocked))
+        # Mild low_motion_loop is softenable at exhaustion when product structure stays intact.
         looped = {**item, "failure_categories": ["low_motion_loop"]}
-        self.assertFalse(tts_fallback.is_best_effort_eligible(looped))
+        self.assertTrue(tts_fallback.is_best_effort_eligible(looped))
 
     def test_check_downloaded_soft_passes_job_achieved(self):
         with tempfile.TemporaryDirectory() as directory:

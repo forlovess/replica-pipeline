@@ -737,7 +737,7 @@ class ScriptReplicationTests(unittest.TestCase):
         from replica_pipeline import automation, h3_submit, vlm_review
 
         def edit(images, prompt, destination, **kwargs):
-            destination.write_bytes(b"generated still fixture")
+            destination.write_bytes(b"\xff\xd8\xffgenerated still fixture")
             return {}, "openai:test"
 
         def normalize(source, destination, **kwargs):
@@ -792,6 +792,8 @@ class ScriptReplicationTests(unittest.TestCase):
         from replica_pipeline import h3_submit, script_lint, vlm_review
 
         spoken = "肩带长短能调，蝴蝶结也挺俏皮。"
+        from replica_pipeline import spoken_normalize
+        expected_dialogue = spoken_normalize.normalize_spoken(spoken)
         row = {"id": "S05", "beat": {"shot_size": "medium", "visual_hook_type": ""},
                "job": "Show the bag and its strap.", "spoken": spoken}
         digest = "b" * 64
@@ -807,7 +809,7 @@ class ScriptReplicationTests(unittest.TestCase):
             film = Path(directory)
             vlm_review.write_json(film / "qa/BRIEF-RULES.json", {"product_name": "Backpack"})
             retry = h3_submit.shot_prompt(film, row, "beat", 2, beat_version=h3_submit.BEAT_RETRY_VERSION)
-            self.assertEqual(script_lint.extract_dialogue_segments(retry), [spoken])
+            self.assertEqual(script_lint.extract_dialogue_segments(retry), [expected_dialogue])
             self.assertIn("enunciate each syllable of the final phrase", retry)
             self.assertIn("same physical size", retry)
             self.assertIn("both straps over the shoulders", retry)
@@ -997,7 +999,8 @@ class ScriptReplicationTests(unittest.TestCase):
 
         from replica_pipeline import asr_verify
 
-        expected, recognized = "看正面。", "要 看 封 面"
+        # Mild ASR forgives 正→封; keep a non-near swap so blocked issues stay visible.
+        expected, recognized = "看正面。", "要 看 蓝 面"
         with TemporaryDirectory() as directory:
             asr = Path(directory) / "asr.json"
             asr.write_text("{}")
@@ -1012,7 +1015,7 @@ class ScriptReplicationTests(unittest.TestCase):
         self.assertEqual(result["issues"],
                          asr_verify.compare_meaning(expected, recognized, strict_additions=True)["issues"])
         self.assertTrue({"low ordered speech coverage", "added spoken words: 要",
-                         "changed words: 正 → 封"}.issubset(result["issues"]))
+                         "changed words: 正 → 蓝"}.issubset(result["issues"]))
         self.assertEqual(passing["verdict"], "PASS")
         self.assertEqual(passing["issues"], [])
 
@@ -1025,7 +1028,8 @@ class ScriptReplicationTests(unittest.TestCase):
         self.assertGreater(ok["glyph_cer"], 0)
         self.assertEqual(asr_verify.compare_meaning("我女儿。", "我 女",
                                                     strict_additions=True)["verdict"], "FAIL")
-        self.assertEqual(asr_verify.compare_meaning("美乐蒂贴布", "美 乐 壁 贴 布",
+        # Mild ASR forgives 蒂→壁; a novel non-near swap must still FAIL.
+        self.assertEqual(asr_verify.compare_meaning("美乐蒂贴布", "美 乐 猫 贴 布",
                                                     strict_additions=True)["verdict"], "FAIL")
 
     def test_script_asr_accepts_mandarin_near_homophones(self):
@@ -1067,8 +1071,9 @@ class ScriptReplicationTests(unittest.TestCase):
     def test_script_asr_keeps_non_homophones_strict(self):
         from replica_pipeline import asr_verify
 
-        for expected, recognized in (("块", "款"), ("正", "粉"), ("正", "封"), ("正", "分"), ("蒂", "壁"),
-                                     ("打开", "打卡"), ("只", "种"), ("上", "边"), ("上", "架")):
+        # Drop same-onset mild pairs (打开→打卡, 蒂→壁); keep clearly non-near red lines.
+        for expected, recognized in (("块", "猫"), ("正", "粉"), ("正", "蓝"), ("正", "分"), ("蒂", "猫"),
+                                     ("打开", "关门"), ("只", "狗"), ("上", "边"), ("上", "架")):
             with self.subTest(expected=expected, recognized=recognized):
                 result = asr_verify.compare_meaning(expected, recognized, strict_additions=True)
                 self.assertEqual(result["verdict"], "FAIL")
@@ -1329,7 +1334,9 @@ class ScriptReplicationTests(unittest.TestCase):
             failures = {"S01": [failure(["changed words: 包 → 跑"])] * 2,
                         "S02": [failure(["changed words: 轻 → 金"])] * 2,
                         "S03": []}
-            for heard in ("缝", "分"):
+            # Use non-near onset misreads (正→蓝/黑). Same-onset pairs like 正→缝 are
+            # forgiven by mild ASR acoustic-near policy and would PASS.
+            for heard in ("蓝", "黑"):
                 result = asr_verify.compare_meaning(spoken, f"{heard}面这个口带很好找。", strict_additions=True)
                 self.assertEqual(result["verdict"], "FAIL")
                 self.assertEqual(result["homophones_accepted"], ["袋→带"])

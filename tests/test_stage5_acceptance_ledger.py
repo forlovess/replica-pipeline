@@ -174,7 +174,7 @@ class AcceptanceVisualLedgerTests(unittest.TestCase):
             }
             with mock.patch.object(h3_submit, "_validate_task_inputs", return_value={}), \
                     mock.patch.object(h3_submit, "shot_row", return_value={
-                        "id": shot, "silent": False, "spoken": "小物件", "job": "show cavity",
+                        "id": shot, "silent": False, "spoken": "小物件", "job": "show backpack cavity",
                     }), \
                     mock.patch.object(h3_submit, "_planned_shot_sec", return_value=1.0), \
                     mock.patch.object(h3_submit, "_duration_matches", return_value=True), \
@@ -183,6 +183,8 @@ class AcceptanceVisualLedgerTests(unittest.TestCase):
                     mock.patch.object(h3_submit, "scan_audio_glitches", return_value={"segments": [1]}), \
                     mock.patch.object(h3_submit, "verify_shot_meaning", return_value=dict(meaning_pass)), \
                     mock.patch.object(h3_submit, "review_shot", return_value=dict(visual_fail)), \
+                    mock.patch.object(h3_submit.subclip_plan, "product_structure_profile",
+                                      return_value={"kind": "dual_backpack"}), \
                     mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)):
                 with self.assertRaises(h3_submit.AttemptFailed) as ctx:
                     h3_submit._check_downloaded_shot(
@@ -200,7 +202,7 @@ class AcceptanceVisualLedgerTests(unittest.TestCase):
             }
             with mock.patch.object(h3_submit, "_validate_task_inputs", return_value={}), \
                     mock.patch.object(h3_submit, "shot_row", return_value={
-                        "id": shot, "silent": False, "spoken": "小物件", "job": "show cavity",
+                        "id": shot, "silent": False, "spoken": "小物件", "job": "show backpack cavity",
                     }), \
                     mock.patch.object(h3_submit, "_planned_shot_sec", return_value=1.0), \
                     mock.patch.object(h3_submit, "_duration_matches", return_value=True), \
@@ -209,6 +211,8 @@ class AcceptanceVisualLedgerTests(unittest.TestCase):
                     mock.patch.object(h3_submit, "scan_audio_glitches", return_value={"segments": [1]}), \
                     mock.patch.object(h3_submit, "verify_shot_meaning", return_value=dict(meaning_pass)), \
                     mock.patch.object(h3_submit, "review_shot", return_value=dict(visual_fail)), \
+                    mock.patch.object(h3_submit.subclip_plan, "product_structure_profile",
+                                      return_value={"kind": "dual_backpack"}), \
                     mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)):
                 meaning, reviewed = h3_submit._check_downloaded_shot(
                     film, shot, video, state2, role="", provider="auto",

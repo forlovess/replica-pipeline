@@ -324,7 +324,7 @@ class ReviewPolicyTests(unittest.TestCase):
             calls = []
             def edit(images, prompt, output, **kwargs):
                 calls.append(([image.read_bytes() for image in images], prompt))
-                output.write_bytes(f"candidate {len(calls)}".encode())
+                output.write_bytes(b"\xff\xd8\xff" + f"candidate {len(calls)}".encode())
                 return {}, "openai:test"
 
             def normalize(raw, output, **kwargs):
@@ -346,7 +346,7 @@ class ReviewPolicyTests(unittest.TestCase):
                 result = automation.make_stills(film, attempts=2)
             first, second = result["history"]
             self.assertEqual(calls[0][0], [b"source", b"product"])
-            self.assertEqual(calls[1][0], [b"candidate 1"])
+            self.assertEqual(calls[1][0], [b"\xff\xd8\xffcandidate 1"])
             self.assertIn("Restore one front pocket.", calls[1][1])
             self.assertNotIn("Restore the shirt logo.", calls[1][1])
             self.assertIsNone(first["parent_sha256"])

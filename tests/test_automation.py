@@ -221,7 +221,13 @@ class AutorunTests(unittest.TestCase):
                 self.assertRegex(str(path.relative_to(film)), r"^qa/asr/S01\.assembly-[0-9a-f]+\.json$")
                 write_json(path, {"words": words})
 
+            strict_align = assemble_tools.align_phrases_to_asr
+
             with ExitStack() as stack:
+                stack.enter_context(patch.object(
+                    assemble_tools, "align_phrases_to_asr",
+                    side_effect=lambda *args, **kwargs: strict_align(*args, **{**kwargs, "allow_proportional": False}),
+                ))
                 stack.enter_context(patch.object(assemble_tools, "pipeline_require"))
                 stack.enter_context(patch.object(assemble_tools, "_encode_trimmed_clip",
                                                  side_effect=lambda src, dest, *args, **kw: dest.touch()))
@@ -245,7 +251,7 @@ class AutorunTests(unittest.TestCase):
 
             self.assertTrue(result["ok"])
             cues = json.loads((film / "qa/captions.asr-cues.json").read_text())
-            self.assertEqual([cue["start"] for cue in cues], [10, 15.96])
+            self.assertEqual([cue["start"] for cue in cues], [10, round(16 - assemble_tools.SPEECH_HEAD_PAD_SEC, 3)])
             self.assertEqual([cue["text"] for cue in cues], [line, line])
             self.assertEqual([call.args[0] for call in align.call_args_list], [list(line)] * 4)
             self.assertEqual([len(call.args[1]) for call in align.call_args_list], [7, 16, 8, 8])
@@ -265,7 +271,7 @@ class AutorunTests(unittest.TestCase):
                 shot, timing = _timing_asr
                 return assemble_tools.align_phrases_to_asr(
                     film / "shots/S01.mp4", assemble_tools.asr_chars(timing), phrases,
-                    trim_t0=0, clip_dur=12, shot=shot, window_fallback=True,
+                    trim_t0=0, clip_dur=12, shot=shot, window_fallback=True, allow_proportional=False,
                 )
 
             def transcribe(film, shot, video, path, language):
@@ -337,7 +343,7 @@ class AutorunTests(unittest.TestCase):
             write_json(plan, {"shots": [{"id": "S01"}]})
             still_result = {"total_attempts": {"S01": {"first": 1, "end": 0}}}
 
-            def make_stills(film, *, provider):
+            def make_stills(film, *, provider, **_kwargs):
                 row = automation.read_strict_json(plan)["shots"][0]
                 self.assertEqual(row["generation_mode"], automation.beats.SCRIPT_STILL_MODE)
                 return still_result
@@ -348,7 +354,7 @@ class AutorunTests(unittest.TestCase):
                 result = automation._run_stage(film, "4_stills", source=None, kit=None,
                                                provider="codex", seed=83, assemble=False)
 
-            make.assert_called_once_with(film, provider="codex")
+            make.assert_called_once_with(film, provider="codex", concurrency=None)
             self.assertEqual(result, still_result)
 
     def test_cut_boundaries_and_word_assignment(self):
@@ -650,7 +656,8 @@ class AutorunTests(unittest.TestCase):
             source.write_bytes(b"source")
             write_json(film / "qa/source.json", {"path": str(source), "duration": 3})
             write_json(film / automation.PLAN_NAME, {"shots": [{"id": "S01", "t0": 0, "t1": 3}]})
-            candidates = iter((b"rejected candidate", b"accepted candidate"))
+            jpeg = b"\xff\xd8\xff"
+            candidates = iter((jpeg + b"rejected candidate", jpeg + b"accepted candidate"))
             good = {"verdict": "PASS"}
             bad = {"verdict": "FAIL", "issues": ["wrong variant"], "failure_categories": ["identity"]}
 
@@ -669,13 +676,13 @@ class AutorunTests(unittest.TestCase):
                 automation.make_stills(film)
             records = json.loads((film / automation.STILL_RUN).read_text())["history"]
             self.assertEqual([record["review"] for record in records], [bad, good])
-            for record, expected in zip(records, (b"rejected candidate", b"accepted candidate")):
+            for record, expected in zip(records, (jpeg + b"rejected candidate", jpeg + b"accepted candidate")):
                 generated = record["generation"]
                 archived = film / generated["archive_path"]
                 self.assertEqual(archived.read_bytes(), expected)
                 self.assertEqual(file_sha256(archived), generated["still_sha256"])
                 self.assertEqual(generated["source_time"], 0)
-            self.assertEqual((film / "first-frames/h3/S01-first.jpg").read_bytes(), b"accepted candidate")
+            self.assertEqual((film / "first-frames/h3/S01-first.jpg").read_bytes(), jpeg + b"accepted candidate")
 
     def test_reviewed_existing_tail_updates_matching_generation_attempt(self):
         for matching in (True, False):

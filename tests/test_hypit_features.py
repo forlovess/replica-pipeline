@@ -397,14 +397,19 @@ class AuditFixRegressionTests(unittest.TestCase):
         video = Path("candidate.mp4")
         with mock.patch.object(h3_submit.subprocess, "check_output",
                                return_value=json.dumps({"streams": [stream]})) as probe:
-            self.assertTrue(h3_submit._duration_matches(video, 8.708333, 8.1))
-            self.assertFalse(h3_submit._duration_matches(video, 8.74, 8.1))
-            self.assertTrue(h3_submit._duration_matches(video, 8.333333, 8))
+            self.assertTrue(h3_submit._at_h3_grid(video, 8.708333, 8.1))
+            self.assertFalse(h3_submit._at_h3_grid(video, 8.74, 8.1))
             probe.assert_called_once()
         stream["nb_frames"] = "208"
         with mock.patch.object(h3_submit.subprocess, "check_output",
                                return_value=json.dumps({"streams": [stream]})):
-            self.assertFalse(h3_submit._duration_matches(video, 8.708333, 8.1))
+            self.assertFalse(h3_submit._at_h3_grid(video, 8.708333, 8.1))
+        # Stage 6 trim slack absorbs exact grid overruns without probing; off-grid overruns still fail.
+        with mock.patch.object(h3_submit.subprocess, "check_output") as probe:
+            self.assertTrue(h3_submit._duration_matches(video, 8.708333, 8.1))
+            self.assertTrue(h3_submit._duration_matches(video, 8.333333, 8))
+            self.assertFalse(h3_submit._duration_matches(video, 8.74, 8.1))
+            probe.assert_not_called()
 
 
 if __name__ == "__main__":

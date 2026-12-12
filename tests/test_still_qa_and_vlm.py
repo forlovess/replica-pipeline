@@ -601,9 +601,10 @@ class StillResumeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "size mismatch"):
             vlm_review.rebind_still_review(self.film, "S01", previous, "first")
         _, drawn, locked, reviewed, _ = self.resume()
-        self.assertEqual(drawn, ["S01", "S02", "S12"])
-        self.assertEqual(locked, drawn)
-        self.assertEqual(reviewed, drawn)
+        # All three shots redraw/lock/review; iteration order follows plan vs lock-map insert.
+        self.assertCountEqual(drawn, ["S01", "S02", "S12"])
+        self.assertCountEqual(locked, drawn)
+        self.assertCountEqual(reviewed, drawn)
 
     def test_canon_change_rechecks_only_stills_that_used_it_in_generation(self):
         history = self.seed_reviews("S01")

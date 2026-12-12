@@ -364,6 +364,8 @@ def _forgive_single_acoustic_near_change(issues: list[str], *, coverage: float, 
 
 # WhisperX sometimes pads short lines with fixed nonsense syllables (not dialogue particles).
 SHORT_LINE_ASR_EDGE_PADS = frozenset({"恭喜", "多喜"})
+# Novel prefix/suffix discourse particles still FAIL (short-line contract); 恭喜/多喜 stay allowlisted above.
+DIALOGUE_PARTICLE_INSERTIONS = frozenset({"都", "就"})
 
 
 def _forgive_single_echo_insertion(issues: list[str], *, expected: str, coverage: float,
@@ -374,6 +376,7 @@ def _forgive_single_echo_insertion(issues: list[str], *, expected: str, coverage
     Example: expected 可调节, recognized 可调节节 → sole issue ``added spoken words: 节``.
     Also allows a lone edge pad after mild near-homophone replacements were cleared.
     Mid-phrase novel insertions like 要 (口带要很好) still FAIL.
+    Dialogue particles like 都/就 stay FAIL even at the edge.
     """
     if coverage < min_coverage:
         return issues, []
@@ -389,6 +392,8 @@ def _forgive_single_echo_insertion(issues: list[str], *, expected: str, coverage
         return issues, []
     expected_glyphs = speech_chars(expected)
     if fragment not in expected_glyphs:
+        if fragment in DIALOGUE_PARTICLE_INSERTIONS:
+            return issues, []
         heard = speech_chars(recognized)
         # Only edge pads (prefix/suffix), not mid-phrase meaning inserts.
         if not heard or (not heard.startswith(fragment) and not heard.endswith(fragment)):

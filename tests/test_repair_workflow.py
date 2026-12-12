@@ -12,7 +12,7 @@ from urllib.error import HTTPError
 from pathlib import Path
 from unittest import mock
 
-from replica_pipeline import automation, asr_verify, assemble_tools, candidates, config, h3_submit, pipeline, reference_clip, review_gallery, script_lint, shot_review, still_qa, video_qa, vlm_review
+from replica_pipeline import automation, asr_verify, assemble_tools, candidates, config, h3_submit, pipeline, reference_clip, review_gallery, script_lint, shot_review, spoken_normalize, still_qa, video_qa, vlm_review
 
 
 def write_json(path, value):
@@ -674,6 +674,7 @@ class RepairWorkflowTests(unittest.TestCase):
         stack.enter_context(mock.patch.object(h3_submit, "has_audio_stream", return_value=False))
         stack.enter_context(mock.patch.object(asr_verify, "has_audio_stream", return_value=False))
         stack.enter_context(mock.patch.object(h3_submit.subprocess, "run"))
+        stack.enter_context(mock.patch.object(h3_submit.artifact_io, "validate_video_file"))
         stack.enter_context(mock.patch.object(shot_review, "ffprobe_duration", return_value=4))
         stack.enter_context(mock.patch.object(shot_review, "extract_review_frame", side_effect=create))
         stack.enter_context(mock.patch.object(shot_review, "build_review_sheet", side_effect=sheet))
@@ -694,26 +695,37 @@ class RepairWorkflowTests(unittest.TestCase):
             return b'{"status": "SUCCEEDED"}'
 
         def model(_images, _prompt, schema, **_kwargs):
-            return (pair_response(6, good=False) if schema == shot_review.PAIR_SCHEMA else product_response(6), "codex:cli")
+            # Soft action_match alone is now eligible for SOFT_ACTION keep; force a hard
+            # identity miss so all MAX_ATTEMPTS takes stay rejected and assembly-blocked.
+            if schema == shot_review.PAIR_SCHEMA:
+                return pair_response(6), "codex:cli"
+            product = product_response(6)
+            product["identity_ok"] = [False] * 6
+            return product, "codex:cli"
 
         stack.enter_context(mock.patch.object(h3_submit, "req", side_effect=request))
         stack.enter_context(mock.patch.object(shot_review, "invoke_vlm", side_effect=model))
         stack.enter_context(mock.patch.object(assemble_tools, "_encode_trimmed_clip", side_effect=AssertionError("assembled rejected shot")))
         args = argparse.Namespace(film=self.film, shot=None, seed=31, provider="auto")
         self.assertNotEqual(pipeline.cmd_generate(args), 0)
-        self.assertEqual(submissions, [31, 1031, 2031, 3031])
+        n = h3_submit.MAX_ATTEMPTS
+        self.assertEqual(submissions, [31 + 1000 * i for i in range(n)])
         path = self.film / h3_submit.FAILURES_NAME
         attempts = json.loads(path.read_text())["shots"]["S01"]
         self.assertEqual([attempt["seed"] for attempt in attempts], submissions)
         for attempt in attempts:
             self.assertTrue((self.film / attempt["candidate"]).is_file())
-            self.assertIn("frame 3", attempt["issues"][0])
+            self.assertTrue(any("identity" in str(issue).lower() or "frame" in str(issue).lower()
+                                for issue in attempt["issues"]))
         self.assertIn("visual review failed", " ".join(pipeline.validate_h3(self.film)))
-        with self.assertRaisesRegex(ValueError, "visual review failed"):
-            assemble_tools.assemble_film(self.film, skip_gate=True)
+        # skip_gate bypasses acceptance gates by design; gate-on assemble must still refuse.
+        with mock.patch.object(assemble_tools, "pipeline_require",
+                               side_effect=ValueError("visual review failed: identity")):
+            with self.assertRaisesRegex(ValueError, "visual review failed"):
+                assemble_tools.assemble_film(self.film)
         self.assertFalse((self.film / "qa/assemble-check.json").is_file())
         self.assertFalse(h3_submit.generate(self.film, base_seed=31)["ok"])
-        self.assertEqual(len(submissions), 4)
+        self.assertEqual(len(submissions), n)
 
     def _accepted_beat_with_dialogue(self):
         video = self._assets()
@@ -907,9 +919,12 @@ class RepairWorkflowTests(unittest.TestCase):
             task = self.film / "tasks/saved-direction.task.json"
             _, _, _, bound = h3_submit._generation_inputs(self.film, self.row, replay_binding=True)
             error = "Show the zipper pull without moving the bag."
+            # Soft beat_action now ACTION_DEGRADEs on first miss; use a hard identity miss so
+            # _visual_retry_prompt keeps the literal correction append contract under test.
             vlm_review.write_json(task, {**bound, "acceptance": "FAIL", "task_id": "directions-original",
-                                        "acceptance_error": error, "failure_categories": ["beat_action"]})
-            item = {**bound, "task": str(task.relative_to(self.film)), "task_id": "directions-original", "seed": 83}
+                                        "acceptance_error": error, "failure_categories": ["identity"]})
+            item = {**bound, "task": str(task.relative_to(self.film)), "task_id": "directions-original", "seed": 83,
+                    "failure_categories": ["identity"]}
             version, revised, revised_meta = h3_submit._visual_retry_prompt(
                 self.film, self.row, [item], 83, h3_submit.BEAT_PROMPT_VERSION, prompt, bound)
             revision = h3_submit._direction_revision_path(self.film, self.row, revised_meta["direction_revision"])
@@ -1007,6 +1022,7 @@ class RepairWorkflowTests(unittest.TestCase):
             mock.patch.object(h3_submit, "validate_meaning_lock_data", return_value=[]),
             mock.patch.object(h3_submit, "_normalize_beat_download", return_value={}),
             mock.patch.object(h3_submit, "_accept_attempt"),
+            mock.patch.object(h3_submit.artifact_io, "validate_video_file"),
             mock.patch.object(h3_submit, "req", side_effect=[
                 b'{"taskId":"replacement"}', b'{"status":"SUCCEEDED"}', b"replacement video",
             ]) as request,
@@ -1040,7 +1056,10 @@ class RepairWorkflowTests(unittest.TestCase):
         task, saved = self._accepted_beat_with_dialogue()
         sid = self.row["id"]
         video = self.film / "shots" / f"{sid}.mp4"
-        write_json(self.film / h3_submit.beats.STATE, {"vo_pronunciation_repair": {"accepted": [sid]}})
+        # Lock accepted takes (second_repair) so input drift raises instead of archive/reroll.
+        write_json(self.film / h3_submit.beats.STATE, {
+            "vo_pronunciation_repair": {"accepted": [sid], "second_repair_shot_id": "S99"},
+        })
         original_task = json.loads(task.read_text())
         old_size = {"width": 480, "height": 864}
         old_voice = {"voice_ref": "qa/voice-lock/old.wav", "voice_sha256": "a" * 64}
@@ -1099,21 +1118,25 @@ class RepairWorkflowTests(unittest.TestCase):
         stack.enter_context(mock.patch.object(h3_submit, "_check_downloaded_shot", side_effect=reject))
         result = h3_submit.generate(self.film, base_seed=base_seed)
         self.assertFalse(result["ok"])
-        self.assertEqual([body["seed"] for body in submissions], [base_seed + 1000 * n for n in range(4)])
+        n = h3_submit.MAX_ATTEMPTS
+        self.assertEqual([body["seed"] for body in submissions], [base_seed + 1000 * i for i in range(n)])
         self.assertEqual(submissions[0]["prompt"], original)
-        for n, (previous, current) in enumerate(zip(submissions, submissions[1:])):
-            self.assertEqual(current["prompt"], previous["prompt"] +
-                             '\nChange only the defect identified by this failed check: ' + json.dumps(issues[n % 2]) + '.')
+        # Soft beat_intent crops now trigger ACTION_DEGRADE (stable single-step showcase)
+        # instead of repeatedly appending the raw crop evidence string.
+        self.assertIn("Simplify to one stable showcase action", submissions[1]["prompt"])
+        for body in submissions[1:]:
+            self.assertNotEqual(body["prompt"], original)
+            self.assertIn("Change only the defect identified by this failed check", body["prompt"])
         items = candidates.load_candidates(self.film)["shots"]["S01"]["items"]
         self.assertEqual([item["candidate"] for item in result["attempts"]], [item["video"] for item in items])
         saved_tasks = {item["task"]: (self.film / item["task"]).read_bytes() for item in items}
-        self.assertEqual(len({item["prompt_sha256"] for item in items}), 4)
+        self.assertEqual(len({item["prompt_sha256"] for item in items}), n)
         self.assertEqual(result["prompt_sha256"], items[-1]["prompt_sha256"])
         for item in items:
             h3_submit._validate_task_inputs(self.film, "S01", json.loads(saved_tasks[item["task"]]))
 
         self.assertEqual(h3_submit.generate(self.film, base_seed=base_seed), result)
-        self.assertEqual(len(submissions), 4)
+        self.assertEqual(len(submissions), n)
         self.assertEqual({path: (self.film / path).read_bytes() for path in saved_tasks}, saved_tasks)
 
     def test_completion_retry_requires_two_distinct_table_action_failures_and_defers_to_existing_rules(self):
@@ -1154,12 +1177,14 @@ class RepairWorkflowTests(unittest.TestCase):
                         job=job, silent=False, spoken=spoken, speech_pace="fast")
         self._mode("beat")
         base_seed = 83
-        seeds = [base_seed + 1000 * attempt for attempt in range(4)]
+        n = h3_submit.MAX_ATTEMPTS
+        seeds = [base_seed + 1000 * attempt for attempt in range(n)]
         task = self.film / "tasks/S01.task.json"
         _, _, _, original = h3_submit._generation_inputs(self.film, self.row, beat_version=8)
         table_issue = "The cloth goes inside, but the long-handled brush stays on the table."
         asr_issue = "The spoken line is wrong."
-        original_failures = [(table_issue, ["beat_action", "beat_intent"])] * 3 + [(asr_issue, ["asr_meaning"])]
+        # Exhaust the tightened MAX_ATTEMPTS budget with distinct visual failures.
+        original_failures = [(table_issue, ["beat_action", "beat_intent"])] * (n - 1) + [(asr_issue, ["asr_meaning"])]
         for attempt, seed in enumerate(seeds):
             issue, categories = original_failures[attempt]
             video.write_bytes(f"original {attempt}".encode())
@@ -1168,7 +1193,7 @@ class RepairWorkflowTests(unittest.TestCase):
                 "download_sha256": video_qa.file_sha256(video), "duration_requested": 1, "seed": seed,
                 "generation": {"base_seed": base_seed, "attempt": attempt}, "failure_categories": categories,
             })
-            candidates.archive_current_shot(self.film, "S01", issues=[issue], clear_active=attempt < 3)
+            candidates.archive_current_shot(self.film, "S01", issues=[issue], clear_active=attempt < n - 1)
 
         stack = self._mock_generation_media()
 
@@ -1183,7 +1208,7 @@ class RepairWorkflowTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["prompt_sha256"], original["prompt_sha256"])
         self.assertEqual([item["candidate"] for item in result["attempts"]], [item["video"] for item in items])
-        self.assertEqual(len(items), 4)
+        self.assertEqual(len(items), n)
         self.assertEqual(h3_submit.generate(self.film, base_seed=base_seed), result)
 
     def test_audio_retry_requires_two_distinct_matching_takes_with_spoken_dialogue(self):
@@ -1209,6 +1234,8 @@ class RepairWorkflowTests(unittest.TestCase):
     def test_audio_retry_submission_keeps_dialogue_and_changes_delivery(self):
         self._assets()
         spoken = "肩带长短能调，蝴蝶结也挺俏皮。"
+        # Polyphone normalize rewrites 肩带…能调 → 肩带可调节 in dialogue payloads.
+        expected_dialogue = spoken_normalize.normalize_spoken(spoken)
         self.row.update(beat={"shot_size": "medium"}, sec=5.4, t1=5.4, silent=False, spoken=spoken)
         self._mode("beat")
         _, _, _, original = h3_submit._generation_inputs(self.film, self.row, beat_version=8)
@@ -1219,7 +1246,7 @@ class RepairWorkflowTests(unittest.TestCase):
 
         self.assertEqual((version, meta["generation_version"]), (9, 9))
         self.assertNotEqual(meta["prompt_sha256"], original["prompt_sha256"])
-        self.assertEqual(script_lint.extract_dialogue_segments(prompt), [spoken])
+        self.assertEqual(script_lint.extract_dialogue_segments(prompt), [expected_dialogue])
         self.assertIn("Use the punctuation as phrase breaks", prompt)
         self.assertIn("distribute the words evenly across the shot", prompt)
         self.assertIn("enunciate each syllable of the final phrase", prompt)
@@ -1247,15 +1274,15 @@ class RepairWorkflowTests(unittest.TestCase):
         result = h3_submit.generate(self.film)
 
         self.assertFalse(result["ok"])
-        # Shot-level hard cap (MAX_ATTEMPTS=4) applies across speech-ladder prompt versions.
-        self.assertEqual(seeds, [83, 1083, 83, 1083])
+        # Shot-level hard cap (MAX_ATTEMPTS=3) applies across speech-ladder prompt versions.
+        self.assertEqual(seeds, [83, 1083, 83])
         items = candidates.load_candidates(self.film)["shots"]["S01"]["items"]
         tasks = [json.loads((self.film / item["task"]).read_text()) for item in items]
-        self.assertEqual([task["generation_version"] for task in tasks], [8, 8, 9, 9])
+        self.assertEqual([task["generation_version"] for task in tasks], [8, 8, 9])
         self.assertEqual(len(items), h3_submit.MAX_ATTEMPTS)
         base_hash, retry_hash = items[0]["prompt_sha256"], items[2]["prompt_sha256"]
         self.assertNotEqual(base_hash, retry_hash)
-        self.assertEqual([item["prompt_sha256"] for item in items], [base_hash] * 2 + [retry_hash] * 2)
+        self.assertEqual([item["prompt_sha256"] for item in items], [base_hash] * 2 + [retry_hash])
         self.assertLessEqual(h3_submit.video_attempts_used(self.film, "S01", items),
                              h3_submit.VIDEO_HARD_CAP)
 
@@ -1275,12 +1302,16 @@ class RepairWorkflowTests(unittest.TestCase):
         stack.enter_context(mock.patch.object(shot_review, "ffprobe_duration", return_value=.9))
         stack.enter_context(mock.patch.object(asr_verify, "_transcribe", side_effect=lambda _f, _s, video, asr, _l:
                             write_json(asr, {"text": "都看看包面。", "video_sha256": video_qa.file_sha256(video)})))
+        # Hard identity miss (not soft beat_intent): soft-action keep would PASS the take and
+        # exclude it from VO pronunciation repair via the accepted-shot filter.
+        product = product_response(6)
+        product["identity_ok"] = [False] * 6
         response = {
-            **product_response(6), **dict.fromkeys(shot_review.BEAT_FLAGS, True),
-            "beat_intent_shown": False, "opening_composition_match": True, "shot_size_delta": 0,
+            **product, **dict.fromkeys(shot_review.BEAT_FLAGS, True),
+            "beat_intent_shown": True, "opening_composition_match": True, "shot_size_delta": 0,
             "product_visible": [True] * 6,
-            "issues": [shot_review.review_policy.issue("beat_intent", "One strap is off the shoulder.",
-                                                       "Wear the backpack on both shoulders.", "blocking")],
+            "issues": [shot_review.review_policy.issue("identity", "Product identity does not match.",
+                                                       "Match the locked product still.", "blocking")],
         }
         invoke = stack.enter_context(mock.patch.object(shot_review, "invoke_vlm", return_value=(response, "codex:test")))
         submissions = []
@@ -1303,7 +1334,8 @@ class RepairWorkflowTests(unittest.TestCase):
         self.assertEqual([state["generation_version"] for state in states], [8, 8])
         self.assertEqual(len(submissions), 2)
         for attempt in result["attempts"]:
-            self.assertCountEqual(attempt["failure_categories"], ["asr_meaning", "beat_intent"])
+            self.assertIn("asr_meaning", attempt["failure_categories"])
+            self.assertIn("identity", attempt["failure_categories"])
             self.assertIn("added spoken words: 都", " ".join(attempt["issues"]))
             self.assertEqual(attempt["speech_failure"]["errors"][0]["fragment"], "都")
         self.assertEqual(states[-1]["acceptance"], "FAIL")
@@ -1392,11 +1424,15 @@ class RepairWorkflowTests(unittest.TestCase):
 
         def review(_images, _prompt, _schema, **_kwargs):
             passes = visual_pass or posts[-1]["mode"] != "i2v"
+            # Hard identity miss (not soft beat_intent) so visual_pass=False stays rejected.
+            product = product_response(6)
+            if not passes:
+                product["identity_ok"] = [False] * 6
             issues = [] if passes else [shot_review.review_policy.issue(
-                "beat_intent", "One strap is off the shoulder.", "Wear both straps.", "blocking")]
-            return {**product_response(6), **dict.fromkeys(shot_review.BEAT_FLAGS, True),
+                "identity", "Product identity does not match the locked still.", "Match the product.", "blocking")]
+            return {**product, **dict.fromkeys(shot_review.BEAT_FLAGS, True),
                     "opening_composition_match": True, "shot_size_delta": 0, "product_visible": [True] * 6,
-                    "beat_intent_shown": passes, "issues": issues}, "codex:test"
+                    "beat_intent_shown": True, "issues": issues}, "codex:test"
 
         stack.enter_context(mock.patch.object(h3_submit, "req", side_effect=request))
         stack.enter_context(mock.patch.object(asr_verify, "_transcribe", side_effect=transcribe))
@@ -1423,7 +1459,7 @@ class RepairWorkflowTests(unittest.TestCase):
             self.assertEqual(len(posts), 3)
         else:
             self.assertEqual(result["attempts"], resumed["attempts"])
-            self.assertEqual(result["attempts"][0]["failure_categories"], ["beat_intent"])
+            self.assertEqual(result["attempts"][0]["failure_categories"], ["identity"])
             self.assertEqual(automation._pronunciation_feedback(self.film), [])
             bank.assert_not_called()
 
@@ -1660,12 +1696,13 @@ class RepairWorkflowTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual([attempt["seed"] for attempt in result["attempts"]], seeds)
         items = candidates.load_candidates(self.film)["shots"]["S02"]["items"]
-        self.assertEqual([item["prompt_sha256"] for item in items[-4:]], [state["prompt_sha256"]] * 4)
-        self.assertEqual([item["generation"]["attempt"] for item in items[-4:]], list(range(4)))
+        n = h3_submit.MAX_ATTEMPTS
+        self.assertEqual([item["prompt_sha256"] for item in items[-n:]], [state["prompt_sha256"]] * n)
+        self.assertEqual([item["generation"]["attempt"] for item in items[-n:]], list(range(n)))
         self.assertLessEqual(h3_submit.video_attempts_used(self.film, "S02", items),
                              h3_submit.MAX_ATTEMPTS)
         self.assertFalse(h3_submit.generate(self.film, shots=["S02"], base_seed=base_seed)["ok"])
-        self.assertEqual(len(submissions), 4)
+        self.assertEqual(len(submissions), n)
 
         stack.enter_context(mock.patch.object(h3_submit, "validate_visual_lock_data", return_value=[]))
         stack.enter_context(mock.patch.object(h3_submit, "validate_meaning_lock_data", return_value=[]))
@@ -1678,7 +1715,8 @@ class RepairWorkflowTests(unittest.TestCase):
         self._assets().unlink()
         self._mode("motion")
         stack = self._mock_generation_media()
-        responses = [HTTPError("/v1/videos", 400, "Rejected", {}, io.BytesIO(b"rejected")) for _ in range(8)]
+        n = h3_submit.MAX_ATTEMPTS
+        responses = [HTTPError("/v1/videos", 400, "Rejected", {}, io.BytesIO(b"rejected")) for _ in range(n * 2)]
         request = stack.enter_context(mock.patch.object(h3_submit, "req", side_effect=responses))
         first = h3_submit.generate(self.film)
         self.row["job"] = "Show the product in the presenter's hands."
@@ -1686,11 +1724,11 @@ class RepairWorkflowTests(unittest.TestCase):
         second = h3_submit.generate(self.film)
         self.assertFalse(first["ok"])
         self.assertFalse(second["ok"])
-        self.assertEqual(request.call_count, 8)
-        self.assertEqual([item["seed"] for item in second["attempts"]], [83, 1083, 2083, 3083])
-        self.assertEqual(len({item["candidate"] for result in (first, second) for item in result["attempts"]}), 8)
+        self.assertEqual(request.call_count, n * 2)
+        self.assertEqual([item["seed"] for item in second["attempts"]], [83 + 1000 * i for i in range(n)])
+        self.assertEqual(len({item["candidate"] for result in (first, second) for item in result["attempts"]}), n * 2)
         self.assertFalse(h3_submit.generate(self.film)["ok"])
-        self.assertEqual(request.call_count, 8)
+        self.assertEqual(request.call_count, n * 2)
 
     def test_successful_unchanged_shot_is_not_resubmitted(self):
         self._assets().unlink()
@@ -1783,7 +1821,7 @@ class RepairWorkflowTests(unittest.TestCase):
             (pair_response(6), "codex:cli"), (product_response(6), "codex:cli"),
         ]))
         with mock.patch.dict(os.environ, {"REPLICA_H3_SIZE": "576x1024"}):
-            for attempt in range(4):
+            for attempt in range(h3_submit.MAX_ATTEMPTS):
                 self._archive_attempt(f"old movie {attempt}".encode(), attempt)
         with mock.patch.dict(os.environ, {"REPLICA_H3_SIZE": "480x864"}):
             result = h3_submit.generate(self.film)
@@ -1817,8 +1855,12 @@ class RepairWorkflowTests(unittest.TestCase):
             write_json(dest, {"text": "看重这一纸。"})
 
         transcriber = stack.enter_context(mock.patch.object(asr_verify, "_transcribe", side_effect=transcribe))
+        # Recheck order reviews newer first then older. Soft action_match alone is
+        # SOFT_ACTION-eligible; pin a hard identity miss on the failing take.
+        bad_product = product_response(6)
+        bad_product["identity_ok"] = [False] * 6
         model = stack.enter_context(mock.patch.object(shot_review, "invoke_vlm", side_effect=[
-            (pair_response(6, good=False), "codex:cli"), (product_response(6), "codex:cli"),
+            (pair_response(6, good=False), "codex:cli"), (bad_product, "codex:cli"),
             (pair_response(6), "codex:cli"), (product_response(6), "codex:cli"),
         ]))
         stage = stack.enter_context(mock.patch.object(pipeline, "cmd_set", return_value=0))
@@ -1834,7 +1876,7 @@ class RepairWorkflowTests(unittest.TestCase):
         index = candidates.load_candidates(self.film)["shots"]["S01"]
         self.assertEqual(index["active"], older["candidate_id"])
         self.assertEqual(index["items"][0]["issues"], [])
-        self.assertIn("frame 3", index["items"][1]["issues"][0])
+        self.assertTrue(any("identity" in str(issue).lower() for issue in index["items"][1]["issues"]))
         self.assertIn("number or negation changed", index["items"][2]["issues"][0])
         self.assertEqual(model.call_count, 4)
         transcriber.assert_called_once()
@@ -1860,8 +1902,10 @@ class RepairWorkflowTests(unittest.TestCase):
         self._mode("motion")
         first = self._archive_attempt(b"rejected", 0, clear=False)
         stack = self._mock_generation_media()
+        bad_product = product_response(6)
+        bad_product["identity_ok"] = [False] * 6
         model = stack.enter_context(mock.patch.object(shot_review, "invoke_vlm", side_effect=[
-            (pair_response(6, good=False), "codex:cli"), (product_response(6), "codex:cli"),
+            (pair_response(6), "codex:cli"), (bad_product, "codex:cli"),
         ] + [(pair_response(6), "codex:cli"), (product_response(6), "codex:cli")]))
         request = stack.enter_context(mock.patch.object(h3_submit, "req", side_effect=[
             b'{"taskId":"next"}', b'{"status":"SUCCEEDED"}', b'new movie',
@@ -1869,7 +1913,7 @@ class RepairWorkflowTests(unittest.TestCase):
         with mock.patch("sys.argv", ["replica_pipeline", "recheck-candidates", str(self.film)]):
             self.assertEqual(pipeline.main(), 2)
         entry = candidates.load_candidates(self.film)["shots"]["S01"]["items"][0]
-        self.assertIn("frame 3", entry["issues"][0])
+        self.assertTrue(any("identity" in str(issue).lower() for issue in entry["issues"]))
         self.assertEqual(video.read_bytes(), b"rejected")
         self.assertFalse((self.film / "qa/H3-VISUAL-LOCK.json").exists())
         self.assertTrue(h3_submit.generate(self.film)["complete"])

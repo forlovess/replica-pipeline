@@ -195,7 +195,17 @@ class PipelineResumeTests(unittest.TestCase):
             self.assertEqual(tracked[-1].read_bytes(), b"replacement encoded")
 
     def test_stitch_rejects_delta_when_only_asr_passed_part_can_absorb_it(self):
-        with (patch.object(h3_submit, "ffprobe_duration", side_effect=[4.4, 4]),
+        # All parts ASR-locked: a mild overrun is shared as one chain-wide tempo.
+        with (patch.object(h3_submit, "ffprobe_duration", side_effect=[4.4, 4, 8]),
+              patch.object(h3_submit.subprocess, "run") as encode):
+            durations = h3_submit._stitch_subclips([Path("first"), Path("second")], Path("output"), 8,
+                                                   {"width": 64, "height": 96}, planned_parts=[4, 4],
+                                                   asr_passed={1, 2}, retryable={2})
+        encode.assert_called_once()
+        self.assertAlmostEqual(sum(durations), 8)
+        self.assertTrue(all(fitted < raw for fitted, raw in zip(durations, [106 / 24, 96 / 24])))
+        # Beyond the mild tempo window the retryable part is still blamed and nothing is encoded.
+        with (patch.object(h3_submit, "ffprobe_duration", side_effect=[5.0, 4.5]),
               patch.object(h3_submit.subprocess, "run") as encode):
             with self.assertRaises(h3_submit.StitchDurationError) as failure:
                 h3_submit._stitch_subclips([Path("first"), Path("second")], Path("output"), 8,
