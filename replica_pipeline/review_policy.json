@@ -32,6 +32,7 @@
     "low_motion_loop": {"severity": "blocking"},
     "structure_hallucination": {"severity": "blocking"},
     "product_not_visible": {"severity": "blocking"},
+    "product_box": {"severity": "blocking", "structured_only": true},
     "added_presenter": {"severity": "blocking"},
     "still_geometry": {"severity": "blocking", "deterministic_only": true},
     "clean_reference": {"severity": "blocking"},

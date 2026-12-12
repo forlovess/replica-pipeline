@@ -1311,7 +1311,16 @@ def _vo_draft(plan: dict, response: dict, inputs: list[str], rules: dict, source
         source_count, remake_count = len(speech_chars(original)), len(speech_chars(compiled))
         mapping = item.get("clause_mapping")
         if not source_count and remake_count:
-            raise StageFailure(f"{sid}: VO response added speech to a silent source shot", "vo_adapt")
+            # Auto-correct: never abort the film because the LLM talked over a silent source shot.
+            print(
+                f"[replica-pipeline] WARNING: {sid}: VO response added speech to a silent source shot; "
+                f"forcing empty spoken (was {spoken!r})",
+                flush=True,
+            )
+            spoken = ""
+            compiled = ""
+            remake_count = 0
+            item = {**item, "spoken": "", "role": ""}
         if source_count and not remake_count:
             if not ("beat" in row and isinstance(mapping, list) and mapping and all(
                 isinstance(entry, dict) and entry.get("status") == "substituted"
@@ -5741,15 +5750,44 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                     f"[replica-pipeline] still review failed context: {json.dumps(context, ensure_ascii=False)}",
                     flush=True,
                 )
+                # Legacy / residual invalid product_box ValueErrors are retryable VLM misses,
+                # not non-retryable infrastructure stops.
+                product_box_miss = isinstance(exc, ValueError) and "invalid product_box" in str(exc)
+                categories = ["product_box"] if product_box_miss else ["tool_error"]
+                try:
+                    from .reference_clip import PRODUCT_BOX_FIX
+                except ImportError:
+                    from reference_clip import PRODUCT_BOX_FIX  # type: ignore
+                decision = {
+                    "blocking_issues": [
+                        review_policy.issue(
+                            "product_box", detail, PRODUCT_BOX_FIX, "blocking",
+                        )
+                    ],
+                    "failure_categories": categories,
+                    "issues": [detail],
+                    "verdict": "FAIL",
+                } if product_box_miss else {}
                 if record is not None:
                     record.update(
                         status="fail",
                         reason=detail,
-                        failure_categories=["tool_error"],
+                        failure_categories=categories,
                         error_context=context,
                     )
+                    if decision:
+                        save_review(record, decision)
+                        remember(record, decision)
                     write_json(path, result)
-                raise StageFailure(f"{sid}: still review failed: {detail}", "tool_error") from exc
+                if product_box_miss and can_draw_again(sid, "first", decision, categories):
+                    redraw[sid] = decision.get("blocking_issues") or detail
+                    if sid == canon_sid:
+                        break
+                    continue
+                raise StageFailure(
+                    f"{sid}: still review failed: {detail}",
+                    *categories,
+                ) from exc
         if not redraw:
             break
     if opening_redraws:

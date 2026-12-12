@@ -78,6 +78,67 @@ def valid_box(box: object) -> bool:
     return width > 0 and height > 0 and x + width <= 1 and y + height <= 1
 
 
+PRODUCT_BOX_FIX = (
+    "Return product_box as normalized [left, top, width, height] in 0–1 on the full candidate frame "
+    "(equivalently corners [x1, y1, x2, y2] with x2>x1 and y2>y1), or null if the product is absent. "
+    "Do not use pixel coordinates, zero-area boxes, or values outside the frame."
+)
+
+
+def normalize_product_box(box: object) -> list[float] | None:
+    """Coerce a VLM product_box into valid xywh in [0, 1], or None if absent/unusable.
+
+    Accepts the schema form ``[left, top, width, height]`` and common ``[x1, y1, x2, y2]``
+    corner mistakes. Clamps into the unit square; returns None when the box is missing,
+    malformed, or collapses to zero area after clamping.
+    """
+    if box is None:
+        return None
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
+        return None
+    try:
+        nums = [float(value) for value in box]
+    except (TypeError, ValueError):
+        return None
+    if any(not math.isfinite(value) for value in nums):
+        return None
+    a, b, c, d = nums
+    if valid_box([a, b, c, d]):
+        return [float(a), float(b), float(c), float(d)]
+
+    def _from_xyxy(x1: float, y1: float, x2: float, y2: float) -> list[float] | None:
+        left, right = sorted((max(0.0, min(1.0, x1)), max(0.0, min(1.0, x2))))
+        top, bottom = sorted((max(0.0, min(1.0, y1)), max(0.0, min(1.0, y2))))
+        width, height = right - left, bottom - top
+        if width <= 1e-6 or height <= 1e-6:
+            return None
+        out = [left, top, width, height]
+        return out if valid_box(out) else None
+
+    def _from_xywh(x: float, y: float, width: float, height: float) -> list[float] | None:
+        left = max(0.0, min(1.0, x))
+        top = max(0.0, min(1.0, y))
+        w = max(0.0, min(1.0 - left, width))
+        h = max(0.0, min(1.0 - top, height))
+        if w <= 1e-6 or h <= 1e-6:
+            return None
+        out = [left, top, w, h]
+        return out if valid_box(out) else None
+
+    # Corner form when (c,d) cannot be width/height inside the unit square.
+    if c >= a and d >= b and (a + c > 1.0 + 1e-6 or b + d > 1.0 + 1e-6 or c > 1.0 or d > 1.0):
+        converted = _from_xyxy(a, b, c, d)
+        if converted is not None:
+            return converted
+    clamped = _from_xywh(a, b, c, d)
+    if clamped is not None:
+        return clamped
+    # Last resort: only when (c,d) are clearly greater corners (not zero/negative size).
+    if c > a and d > b:
+        return _from_xyxy(a, b, c, d)
+    return None
+
+
 def source_intervals(cuts: list, duration: float) -> list[tuple[float, float]]:
     points = [0.0]
     for cut in cuts:

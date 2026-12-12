@@ -142,8 +142,15 @@ class ScriptReplicationTests(unittest.TestCase):
         source_chars = sum(len(automation.speech_chars(line)) for line in inputs)
 
         added = {**response["shots"][2], "spoken": "看这里", "role": "HOST"}
-        with self.assertRaisesRegex(automation.StageFailure, r"S19: VO response added"):
-            automation._vo_draft({"shots": [deepcopy(rows[2])]}, {**response, "shots": [added]}, [""], {}, 0)
+        # Silent source shot: auto-clear illicit speech instead of aborting the film.
+        silent_plan = {"shots": [deepcopy(rows[2])]}
+        text, density = automation._vo_draft(
+            silent_plan, {**response, "shots": [added]}, [""], {}, 0,
+        )
+        self.assertTrue(silent_plan["shots"][0]["silent"])
+        self.assertEqual(silent_plan["shots"][0]["spoken"], "")
+        self.assertEqual(density["per_shot"]["S19"]["remake_chars"], 0)
+        self.assertNotIn("S19:", text)
 
         cases = (
             ("kept clause", {"clause_mapping": [{**omitted, "status": "kept", "reason": ""}]},

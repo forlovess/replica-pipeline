@@ -382,16 +382,45 @@ def still_review(response: dict, context: dict, *, policy: dict | None = None, l
             ))
     else:
         try:
-            from .reference_clip import valid_box
+            from .reference_clip import PRODUCT_BOX_FIX, normalize_product_box, valid_box
         except ImportError:
-            from reference_clip import valid_box
-        box = response.get("product_box")
-        if "product_box" not in response or (box is not None and not valid_box(box)):
-            raise ValueError("invalid product_box")
+            from reference_clip import PRODUCT_BOX_FIX, normalize_product_box, valid_box
         end = context["review_kind"] == "still-end"
         computed = []
+        if "product_box" not in response:
+            computed.append(issue(
+                "product_box", "missing product_box", PRODUCT_BOX_FIX, "blocking",
+            ))
+        else:
+            raw_box = response.get("product_box")
+            normalized = normalize_product_box(raw_box)
+            if raw_box is not None and normalized is None:
+                # Do not raise: invalid VLM geometry is a retryable review miss, not infra.
+                computed.append(issue(
+                    "product_box",
+                    f"invalid product_box={raw_box!r}",
+                    PRODUCT_BOX_FIX,
+                    "blocking",
+                ))
+                response["product_box"] = None
+            else:
+                if normalized is not None and normalized != raw_box:
+                    response["product_box"] = normalized
+                elif normalized is None:
+                    response["product_box"] = None
+                if response.get("product_box") is not None and not valid_box(response["product_box"]):
+                    computed.append(issue(
+                        "product_box",
+                        f"invalid product_box={response.get('product_box')!r}",
+                        PRODUCT_BOX_FIX,
+                        "blocking",
+                    ))
+                    response["product_box"] = None
         if response.get("product_box") is None and context["product_required"]:
-            computed.append(issue("product_not_visible", "No product box for a required product.", "Show the target product."))
+            if not any(item["check"] == "product_box" for item in computed):
+                computed.append(issue(
+                    "product_not_visible", "No product box for a required product.", "Show the target product.",
+                ))
         computed.extend(flag_issues(response, {**STILL_FLAGS, **({"completed_action_match": "completed_pose"} if end else {})}))
         clean = response.get("clean_refs_ok")
         if not isinstance(clean, list) or len(clean) != context["clean_count"] or any(type(value) is not bool for value in clean):
