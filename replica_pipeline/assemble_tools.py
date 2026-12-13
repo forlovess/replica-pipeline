@@ -62,7 +62,7 @@ STRIP_METADATA = ["-map_metadata", "-1", "-map_chapters", "-1", "-map_metadata:s
 TAIL_SILENCE_TRIM_THRESHOLD = 0.20
 # Safety pad after last word/VAD end so Stage 6 tail-trim does not swallow syllables.
 # Keep in [0.18, 0.25]; clamp to source duration (never past clip end).
-SPEECH_TAIL_PAD_SEC = 0.20
+SPEECH_TAIL_PAD_SEC = 0.40
 SPEECH_HEAD_PAD_SEC = 0.05
 TAIL_PAD_AFTER_SPEECH = SPEECH_TAIL_PAD_SEC  # alias — trim paths use the same pad
 MIN_CLIP_SEC = 1.2
@@ -670,7 +670,7 @@ def detect_trim_window(
 ) -> dict[str, Any]:
     """Compute clean [t0, t1] window, skipping isolated leading glitch bursts and silence.
 
-    Spoken clips always keep SPEECH_TAIL_PAD_SEC (default 0.20s) after the last
+    Spoken clips always keep SPEECH_TAIL_PAD_SEC (default 0.40s) after the last
     word/VAD end, clamped to the source duration so syllables are not swallowed
     by aggressive silence trim. Head pad defaults to SPEECH_HEAD_PAD_SEC (0.05s).
     Micro afade is applied later on the padded clip edges.
@@ -682,7 +682,8 @@ def detect_trim_window(
     # Clamp pads into the production safety band without exceeding the source.
     head_pad = max(0.0, min(0.25, float(pad_in)))
     # Prefer the larger of explicit pad_out / tail_pad so callers can't under-pad.
-    speech_tail_pad = max(0.18, min(0.25, max(float(pad_out), float(tail_pad), SPEECH_TAIL_PAD_SEC)))
+    # Keep at least ~0.35s after the last glyph; ASR ends often precede the audible ring-out.
+    speech_tail_pad = max(0.35, min(0.50, max(float(pad_out), float(tail_pad), SPEECH_TAIL_PAD_SEC)))
 
     skip_head_chars = 0
     if glitch and len(segs) >= 2:

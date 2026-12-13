@@ -2630,7 +2630,7 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                     "Keep at least 80% of source characters and fit each elapsed shot (4.4 units/sec preferred, "
                     "up to 5.6 for a brisk source). When a spoken line has multiple sentence or clause pauses, "
                     "leave comfortable tail headroom so the last one or two characters finish cleanly before the cut. "
-                    "Allow for those pauses when budgeting normal-paced dialogue and aim to keep the final 0.8 seconds clear. "
+                    "Allow for those pauses when budgeting normal-paced dialogue and aim to keep the final 1.0 seconds clear. "
                     "Do not describe the presenter's clothes. A source line that names a top, T-shirt, shorts, pants, "
                     "knit, or shoes is context_not_applicable unless the target outfit names that same garment. "
                     "Never say 绿上衣 or 短裤 when the locked or visible outfit is a beige knit and dark pants, "

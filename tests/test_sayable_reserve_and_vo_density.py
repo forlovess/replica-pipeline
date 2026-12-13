@@ -21,12 +21,12 @@ from replica_pipeline.script_lint import (
 
 class SayableReserveTests(unittest.TestCase):
     def test_normal_shots_keep_about_fifteen_percent_and_old_edge_band_is_not_comfortable(self) -> None:
-        self.assertAlmostEqual(SPEECH_PLANNING_DERATE, 0.75)
+        self.assertAlmostEqual(SPEECH_PLANNING_DERATE, 0.70)
         self.assertAlmostEqual(SPEECH_COMFORT_FRACTION, 0.85)
         shot = 6.0
         sayable = speech_sayable_budget(shot)
-        self.assertAlmostEqual(sayable, round(shot * 0.75, 3))
-        self.assertGreaterEqual(shot - sayable, shot * 0.24)
+        self.assertAlmostEqual(sayable, round(shot * 0.70, 3))
+        self.assertGreaterEqual(shot - sayable, shot * 0.29)
         # Previous planning budget was shot × 0.88. A normal estimate in that
         # budget's 92–100% band must not stay on a comfortable normal pace.
         old_sayable = round(shot * 0.88, 3)
@@ -255,7 +255,6 @@ class SparseFactsExhaustionTests(unittest.TestCase):
             self.assertTrue(raw["response"]["facts_exhausted"])
             self.assertEqual(raw["response"]["density_reason"], evidence["reason"])
             self.assertIn("product fact already spoken", evidence["reason"])
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -208,8 +208,8 @@ class ClipAfadeTests(unittest.TestCase):
 
 
 class SpeechTailPadTests(unittest.TestCase):
-    def test_spoken_trim_keeps_020s_tail_pad(self) -> None:
-        self.assertEqual(SPEECH_TAIL_PAD_SEC, 0.20)
+    def test_spoken_trim_keeps_040s_tail_pad(self) -> None:
+        self.assertEqual(SPEECH_TAIL_PAD_SEC, 0.40)
         self.assertEqual(SPEECH_HEAD_PAD_SEC, 0.05)
         # Speech long enough that min_clip_sec does not dominate the tail pad.
         chars = [
@@ -226,9 +226,9 @@ class SpeechTailPadTests(unittest.TestCase):
             win = detect_trim_window(Path("S01.mp4"), chars)
         self.assertTrue(win["trimmed_tail"])
         self.assertAlmostEqual(win["last_word_end"], 2.00)
-        # Force ≥0.20s after last word, clamped inside source duration.
-        self.assertGreaterEqual(win["t1"] - win["last_word_end"], 0.20 - 1e-6)
-        self.assertAlmostEqual(win["t1"], 2.20)
+        # Force ≥0.40s after last word, clamped inside source duration.
+        self.assertGreaterEqual(win["t1"] - win["last_word_end"], 0.40 - 1e-6)
+        self.assertAlmostEqual(win["t1"], 2.40)
         self.assertAlmostEqual(win["tail_pad_applied"], SPEECH_TAIL_PAD_SEC)
         self.assertLessEqual(win["t1"], audio["duration"] + 1e-9)
         self.assertAlmostEqual(win["t0"], max(0.0, 0.40 - SPEECH_HEAD_PAD_SEC))
@@ -265,7 +265,7 @@ class SpeechTailPadTests(unittest.TestCase):
         with mock.patch("replica_pipeline.assemble_tools.scan_audio_glitches", return_value=audio):
             win = detect_trim_window(Path("S12.mp4"), chars)
         self.assertGreaterEqual(win["t1"], 2.00 + SPEECH_TAIL_PAD_SEC - 1e-6)
-        self.assertAlmostEqual(win["t1"], 2.20)
+        self.assertAlmostEqual(win["t1"], 2.40)
         self.assertAlmostEqual(win["last_word_end"], 2.00)
 
 

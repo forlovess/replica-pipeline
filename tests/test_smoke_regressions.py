@@ -1550,13 +1550,13 @@ class SmokeRegressionTests(unittest.TestCase):
     def test_livestream_vo_mapping_preserves_beats_and_declares_substitutions(self):
         with TemporaryDirectory() as directory:
             film = Path(directory)
-            # Duration must clear the 25% sayable budget. The remake is trimmed so its
-            # fast estimate still fits a 15s shot (MAX_SHOT_SEC) after the tighter reserve.
+            # Duration must clear the 30% sayable budget. Source ASR is shortened so a
+            # remake that still fits 15s (MAX_SHOT_SEC) can clear the 0.80 density floor.
             source, _ = self.set_up_shot(film, duration=15.0)
-            src = ["是你收到货如果不是正品跟我讲", "解有任何不一样就", "今天啊因为表哥我说了啊",
-                   "一个都一个来月没怎么直播了对不对啊", "今天呢咱们就从小从大账号里边就是来回馈的", "没了就没了啊"]
-            remake = ["收到这个包先看看走线细不细", "有细节就仔细瞧呀", "今天就说说这只包啊",
-                      "浅粉白格配白花边对不对呀", "今天聊聊日常怎么背", "这个样子你喜不喜欢啊"]
+            src = ["如果不是正品跟我讲", "有任何不一样就", "今天表哥说了啊",
+                   "一个来月没直播对不对", "今天就来回馈的", "没了就没了"]
+            remake = ["收到这个包先看走线", "有细节就仔细瞧呀", "今天就说说这只包啊",
+                      "浅粉白格配白花边对不对", "今天聊聊日常怎么背", "这个样子你喜不喜欢"]
             reasons = ["banned_term", "unverifiable_claim", "context_not_applicable",
                        "context_not_applicable", "context_not_applicable", "unverifiable_claim"]
             mapping = [{"source_clause": left, "remake_clause": right, "status": "substituted", "reason": reason}
@@ -1639,8 +1639,8 @@ class SmokeRegressionTests(unittest.TestCase):
     def test_iteration_three_vo_review_judges_spoken_meaning_using_measured_timing(self):
         with TemporaryDirectory() as directory:
             film = Path(directory)
-            # 25% sayable reserve needs ~11.8s for this 8.75s-fast remake (10.5s fit the old 15% derate).
-            source, _ = self.set_up_shot(film, duration=11.8)
+            # 30% sayable reserve needs ~12.5s for this 8.75s-fast remake (11.8s fit the old 25% derate).
+            source, _ = self.set_up_shot(film, duration=12.5)
             clauses = [
                 ("用 翻 来 翻 去", "找东西不用翻来翻去", ""),
                 ("自 带 手 提 饼", "包上有美乐蒂贴布", "unverifiable_claim"),
@@ -1653,7 +1653,7 @@ class SmokeRegressionTests(unittest.TestCase):
             write_json(film / "qa/source-asr.json", {"text": " ".join(src for src, _, _ in clauses)})
             write_json(film / "qa/BRIEF-RULES.json", {"allowed_claims": [dst for _, dst, _ in clauses],
                                                     "banned_terms": ["加宽"]})
-            regions = {"segments": [{"t0": 0, "t1": 11.8, "kind": "product_demo"}]}
+            regions = {"segments": [{"t0": 0, "t1": 12.5, "kind": "product_demo"}]}
             row = {"id": "S01", "spoken": "，".join(dst for _, dst, _ in clauses) + "。", "role": "HOST",
                    "hook": clauses[0][1], "hook_reason": "",
                    "clause_mapping": [{"source_clause": src, "remake_clause": dst,
