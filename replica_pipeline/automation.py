@@ -2964,13 +2964,49 @@ def _valid_beat_job(item: object, sid: str) -> bool:
                 tag in item["job"].lower() for tag in ("<d>", "<audio", "<video", "<picture")))
 
 
-def _apply_beat_jobs(plan: dict, response: dict, evidence: dict) -> None:
+# Source hanging charms / pouches / cords that often leak into target jobs when the
+# source beat shows an accessory the target SKU does not carry.
+_SOURCE_HANGING_ACCESSORY = re.compile(
+    r"(?i)\b(?:olive(?:\s+round)?(?:\s+pouch)?|mint(?:\s*[- ]?\s*cord)?|hanging\s+(?:doll|charm|pouch|bag)|"
+    r"round\s+pouch|charm\s+pouch)\b|"
+    r"(?:橄榄绿|薄荷绿|绿色玩偶|玩偶挂|挂件|挂包|挂绳|圆形挂)"
+)
+_TARGET_HANGING_CLAIM = re.compile(r"(?i)挂件|挂包|挂饰|挂绳|charm|吊坠|玩偶")
+
+
+def brief_allows_hanging_accessory(rules: dict | None) -> bool:
+    """True when the product kit already names a hanging charm / pouch as a claim."""
+    if not isinstance(rules, dict):
+        return False
+    blob = " ".join(str(item) for item in (rules.get("allowed_claims") or []) if item)
+    blob = f"{blob} {rules.get('product_name') or ''}"
+    return bool(_TARGET_HANGING_CLAIM.search(blob))
+
+
+def source_accessory_leak_in_job(job: str, reason: str = "", *, rules: dict | None = None) -> str | None:
+    """Reject target jobs that invent a source hanging accessory absent from the kit."""
+    if brief_allows_hanging_accessory(rules):
+        return None
+    text = f"{job or ''}\n{reason or ''}"
+    if not text.strip():
+        return None
+    if _SOURCE_HANGING_ACCESSORY.search(text):
+        return ("target visual job invents a source hanging accessory "
+                "that is absent from the product kit references")
+    return None
+
+
+def _apply_beat_jobs(plan: dict, response: dict, evidence: dict, *, rules: dict | None = None) -> None:
     proposed = response.get("shots")
     if not isinstance(proposed, list) or len(proposed) != len(plan["shots"]):
         raise ValueError("beat-plan: one target job per beat required")
     for row, item in zip(plan["shots"], proposed):
         if not _valid_beat_job(item, row["id"]):
             raise ValueError(f"{row['id']}: invalid target visual job")
+        leak = source_accessory_leak_in_job(item.get("job", ""), item.get("adaptation_reason", ""),
+                                            rules=rules)
+        if leak:
+            raise ValueError(f"{row['id']}: {leak}")
         row.update(job=item["job"], adaptation_reason=item["adaptation_reason"])
     plan["beat_plan_evidence"] = evidence
 
@@ -3330,11 +3366,19 @@ def validate_beat_jobs(film: Path, plan: dict) -> None:
     candidates = _beat_job_candidates(doc["response"], [row["id"] for row in rows])
     receipts = state.get("visible_outcome_repairs", {})
     pronunciation = state.get("vo_pronunciation_repair", {})
+    rules = load_brief_rules(film)
     for row in rows:
         sid = row["id"]
         candidate = candidates.get(sid, {})
         if not _valid_beat_job(candidate, sid) and "beat_evidence" not in row:
             raise ValueError(f"{sid}: missing valid target visual job")
+        leak = source_accessory_leak_in_job(
+            candidate.get("job", "") if isinstance(candidate, dict) else "",
+            candidate.get("adaptation_reason", "") if isinstance(candidate, dict) else "",
+            rules=rules,
+        )
+        if leak and "beat_evidence" not in row:
+            raise ValueError(f"{sid}: {leak}")
         item = _beat_job_seed(candidate, sid)
         receipt = receipts.get(sid)
         if "beat_evidence" in row and not receipt and not reused_visual_jobs:
@@ -4522,6 +4566,8 @@ def _script_beat_plan(film: Path, provider: str) -> dict:
             film, sid, "beat-plan", clean,
             "Repair the target visual job in plain English. Preserve the shot size, visual result, "
             "timing, product facts and target setup. Use no dialogue, captions or claims. "
+            "Never invent source-only hanging charms, pouches, cords, or dolls onto the target product; "
+            "keep only features visible on the target product references. "
             "Return an empty product_conflict_note, false for source_internal_cut and an empty "
             "source_internal_cut_times list. "
             f"Presenter: {json.dumps(traits, ensure_ascii=False)}. Setting: {place}."
@@ -4569,8 +4615,12 @@ def _script_beat_plan(film: Path, provider: str) -> dict:
                     f"Mandatory target presenter details: {json.dumps(traits, ensure_ascii=False)}. "
                     f"Mandatory target setting: {place}. The beat describes the source. Preserve only story and geometry, "
                     "with any source wardrobe, lighting, background, or location details replaced by the target setup. "
-                    "If an original product detail is impossible, show a verified analogous feature serving the same beat, "
-                    "and explain that substitution in adaptation_reason. Keep the same selling point category where "
+                    "Never invent source-only hanging charms, pouches, cords, dolls, or logos onto the target product. "
+                    "If the source beat shows a hanging accessory and the target product references do not, keep the "
+                    "same selling beat with the target product alone — do not invent a substitute charm or pouch. "
+                    "If an original product detail is impossible, show a verified analogous feature that is already "
+                    "visible on the target product references, and explain that substitution in adaptation_reason. "
+                    "Keep the same selling point category where "
                     "possible. State what the opening image shows and what action or result develops, in visual language "
                     "only. No dialogue, captions, precise source hand positions, branding, product names or numbers. "
                     "For inside-product reveals specify a clear starting pose and a visible outcome. "
@@ -4594,7 +4644,8 @@ def _script_beat_plan(film: Path, provider: str) -> dict:
 
         candidates = _beat_job_candidates(response, [row["id"] for row in rows])
         plan["beat_plan_evidence"] = evidence
-        pending = []
+        rules = load_brief_rules(film)
+        pending: list[tuple[dict, str]] = []
         for live, row in zip(plan["shots"], rows):
             sid = row["id"]
             original = candidates.get(sid, {})
@@ -4610,12 +4661,17 @@ def _script_beat_plan(film: Path, provider: str) -> dict:
                     pass
             row.pop("beat_evidence", None)
             row.update(seed)
+            leak = source_accessory_leak_in_job(seed.get("job", ""), seed.get("adaptation_reason", ""),
+                                               rules=rules)
+            if leak:
+                pending.append((row, f"{sid}: {leak}"))
+                continue
             if not _valid_beat_job(original, sid):
-                pending.append(row)
+                pending.append((row, f"{sid}: missing or invalid target visual job"))
         if pending:
             write_json(path, plan)
-            for row in pending:
-                repair_job(row, StageFailure(f"{row['id']}: missing or invalid target visual job", "beat_plan"))
+            for row, reason in pending:
+                repair_job(row, StageFailure(reason, "beat_plan"))
                 write_json(path, plan)
         validate_beat_jobs(film, plan)
         write_json(path, plan)
@@ -4814,6 +4870,8 @@ def _draw_still(film: Path, row: dict, kind: str, feedback: str, *, provider: st
             "When a substitution is documented, depict the target construction described in Our target opening "
             "and action plan and match the target product references. Treat absent product traits in the beat "
             "as source context. "
+            "Do not invent hanging charms, pouches, cords, dolls, or logos that are absent from the target "
+            "product references, even if the source beat or job text names them. "
             "Depict the starting pose for the action. Keep enough target identity visible for review whenever the "
             f"beat requires product visibility: {row['beat']['product_visible']}. "
         )

@@ -256,5 +256,51 @@ class SparseFactsExhaustionTests(unittest.TestCase):
             self.assertEqual(raw["response"]["density_reason"], evidence["reason"])
             self.assertIn("product fact already spoken", evidence["reason"])
 
+    def test_source_hanging_accessory_is_rejected_unless_brief_allows_it(self) -> None:
+        job = ("Medium shot. The gray tote stands front-on with the olive round pouch "
+               "and mint cord hanging across the front.")
+        reason = "用图中已确认的橄榄绿圆形挂包替换绿色玩偶，保留挂件亮相。"
+        rules = {"product_name": "灰尼龙字母包",
+                 "allowed_claims": ["灰色尼龙，正面有一行字母", "包口有抽绳", "可折叠、耐脏"]}
+        leak = automation.source_accessory_leak_in_job(job, reason, rules=rules)
+        self.assertIsNotNone(leak)
+        self.assertIn("hanging accessory", leak)
+        allowed = {**rules, "allowed_claims": rules["allowed_claims"] + ["正面有挂件"]}
+        self.assertIsNone(automation.source_accessory_leak_in_job(job, reason, rules=allowed))
+        clean = "Medium shot. The gray nylon tote stands front-on with the letter print readable."
+        self.assertIsNone(automation.source_accessory_leak_in_job(clean, "", rules=rules))
+
+    def test_hands_only_limb_added_presenter_is_demoted(self) -> None:
+        from replica_pipeline import shot_review
+        decision = {
+            "verdict": "FAIL",
+            "blocking_issues": [
+                {"check": "added_presenter", "severity": "blocking",
+                 "evidence": "The presenter's hand, forearm, trouser legs, and shoes appear throughout.",
+                 "fix": "Frame the tote alone."},
+                {"check": "beat_intent", "severity": "blocking",
+                 "evidence": "The planned front-on still is missing.",
+                 "fix": "Hold the still."},
+            ],
+            "minor_issues": [],
+        }
+        demoted = shot_review.demote_hands_only_limb_presenter(decision)
+        self.assertEqual(demoted["verdict"], "FAIL")
+        self.assertEqual([item["check"] for item in demoted["blocking_issues"]], ["beat_intent"])
+        self.assertEqual(demoted["minor_issues"][0]["check"], "added_presenter")
+        face = {
+            "verdict": "FAIL",
+            "blocking_issues": [
+                {"check": "added_presenter", "severity": "blocking",
+                 "evidence": "A face enters the product-only beat.",
+                 "fix": "Keep the face out."},
+            ],
+            "minor_issues": [],
+        }
+        kept = shot_review.demote_hands_only_limb_presenter(face)
+        self.assertEqual(kept["verdict"], "FAIL")
+        self.assertEqual([item["check"] for item in kept["blocking_issues"]], ["added_presenter"])
+
+
 if __name__ == "__main__":
     unittest.main()

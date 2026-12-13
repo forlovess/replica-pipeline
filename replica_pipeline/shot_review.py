@@ -185,7 +185,54 @@ def beat_decision(response: dict, inputs: dict, *, policy: dict | None = None, l
                                     presenter_visible=beat.get("presenter_visible")))
     decision = review_policy.evaluate(response["issues"], computed, policy=policy, advisory_reported=advisory)
     decision = review_policy.scope_hook_decision(decision, visual_hook=hook, strict_hook=inputs["strict_hook"])
+    if beat.get("presenter_visible") is False:
+        decision = demote_hands_only_limb_presenter(decision)
     return _review_result(decision, [{"product_visible": seen} for seen in visible])
+
+
+_FACE_PRESENTER = re.compile(
+    r"(?i)\b(?:face|faces|head|heads|torso|upper\s+body|portrait|chin|cheek|forehead)\b|"
+    r"(?:脸|面部|正脸|侧脸|头|头部|上半身|胸口|肩膀以上)"
+)
+_LIMB_PRESENTER = re.compile(
+    r"(?i)\b(?:hand|hands|forearm|forearms|wrist|wrists|arm|arms|finger|fingers|"
+    r"leg|legs|trouser|trousers|shoe|shoes|foot|feet|ankle|ankles)\b|"
+    r"(?:手|手臂|小臂|前臂|手腕|手指|腿|裤腿|裤管|鞋|脚|脚踝)"
+)
+
+
+def demote_hands_only_limb_presenter(decision: dict) -> dict:
+    """In product-only / hands-only beats, limbs may appear; only a face is blocking.
+
+    H3 often keeps a grip or lower body in frame on hands-only films. Treat
+    limb-only ``added_presenter`` reports as advisory so soft action acceptance
+    can still clear mild composition misses without inventing a face.
+    """
+    if not isinstance(decision, dict):
+        return decision
+    blocking = list(decision.get("blocking_issues") or [])
+    minor = list(decision.get("minor_issues") or [])
+    kept = []
+    changed = False
+    for item in blocking:
+        if not isinstance(item, dict) or item.get("check") != "added_presenter":
+            kept.append(item)
+            continue
+        evidence = str(item.get("evidence") or "")
+        if _FACE_PRESENTER.search(evidence) or not _LIMB_PRESENTER.search(evidence):
+            kept.append(item)
+            continue
+        minor.append({**item, "severity": "minor"})
+        changed = True
+    if not changed:
+        return decision
+    next_decision = {
+        **decision,
+        "blocking_issues": kept,
+        "minor_issues": minor,
+        "verdict": "FAIL" if kept else "PASS",
+    }
+    return next_decision
 
 
 def _review_result(result: dict, frames: list[dict]) -> dict:
@@ -444,7 +491,12 @@ def _review_beat(film: Path, row: dict, video: Path, provider: str, *, record: b
         "Use the generated still and target presenter canon to judge continuity. "
         "When the presenter is not visible, absence of a face or presenter is correct: "
         "set person_consistent true for that product-only part. "
-        "No presenter is expected in a product-only beat. "
+        "No presenter face is expected in a product-only or hands-only beat. "
+        "Hands, wrists, forearms, lower legs, or shoes may remain in frame while handling "
+        "the product; do not report added_presenter for limbs alone. Report added_presenter "
+        "only when a face or full upper body enters a product-only beat. "
+        "Accept mild grip or placement motion when the opening frame matches the planned still "
+        "and the target product identity stays correct. "
         "Report any baked captions, watermarks and hallucinated attached tags. "
         + review_policy.STILL_ISSUES
     )
