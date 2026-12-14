@@ -102,6 +102,12 @@ class Sample:
     def diversity_key(self) -> tuple:
         return (self.sku, self.presenter_mode, self.source_label)
 
+    @property
+    def product_kit_arg(self) -> Path:
+        """Prefer kit/spec.json so load_product_kit reads presenter + root."""
+        spec = self.kit / "spec.json"
+        return spec if spec.is_file() else self.kit
+
 
 @dataclass
 class SampleResult:
@@ -295,12 +301,18 @@ def prepare_film_workdir(sample: Sample, work_root: Path) -> Path:
     if film.exists():
         shutil.rmtree(film)
     film.mkdir(parents=True)
-    (film / "qa").mkdir(parents=True, exist_ok=True)
+    qa = film / "qa"
+    qa.mkdir(parents=True, exist_ok=True)
     dest_source = film / "source.mp4"
     try:
         os.link(sample.source, dest_source)
     except OSError:
         shutil.copy2(sample.source, dest_source)
+    # Match FilmDesk job spawn: seed PERSON-LOCK from the kit so hands_only /
+    # match_source preflight does not depend on a presenter template.
+    kit_person = sample.kit / "qa" / "PERSON-LOCK.json"
+    if kit_person.is_file():
+        shutil.copy2(kit_person, qa / "PERSON-LOCK.json")
     return film
 
 
@@ -344,7 +356,7 @@ def run_sample(
         report = automation.autorun(
             film,
             source=film / "source.mp4",
-            product_kit=sample.kit,
+            product_kit=sample.product_kit_arg,
             provider=provider,
             seed=seed,
             assemble=False,
