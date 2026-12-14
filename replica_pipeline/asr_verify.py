@@ -140,9 +140,18 @@ TRADITIONAL_SPEECH_FOLD = str.maketrans({
 })
 
 
+def _format_number_token(value: Decimal) -> str:
+    """Stable number token text: 30 stays \"30\", never Decimal scientific \"3E+1\"."""
+    normalized = value.normalize()
+    text = format(normalized, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
 def _number(value: str) -> str:
     if value[0].isdigit():
-        return str(Decimal(value).normalize())
+        return _format_number_token(Decimal(value))
     integer, _, fractional = value.partition("点")
     if all(char in DIGITS for char in integer):
         total = int("".join(str(DIGITS[char]) for char in integer))
@@ -162,10 +171,16 @@ def _number(value: str) -> str:
                 section, pending = 0, 0
         total += section + pending
     suffix = "." + "".join(str(DIGITS[char]) for char in fractional) if fractional else ""
-    return str(Decimal(str(total) + suffix).normalize())
+    return _format_number_token(Decimal(str(total) + suffix))
+
+
+def _collapse_spaced_digits(text: str) -> str:
+    """Join Hypit/WhisperX digit spacing so \"3 0 多块\" aligns with 三十/30."""
+    return re.sub(r"(?<=\d)\s+(?=\d)", "", text)
 
 
 def timed_tokens(text: str) -> list[tuple[str, int, int]]:
+    text = _collapse_spaced_digits(text)
     chars = [unicodedata.normalize("NFKC", char).casefold() for char in text]
     normalized = "".join(chars)
     indices = [idx for idx, char in enumerate(chars) for _ in char]

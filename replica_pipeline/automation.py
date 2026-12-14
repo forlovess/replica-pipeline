@@ -1233,14 +1233,30 @@ def _check_clause_mapping(sid: str, mapping: object, original: str, spoken: str,
         original_part, remake_part, status, reason = (entry[key] for key in keys)
         valid_substitution = status == "substituted" and reason in VO_SUBSTITUTION_REASONS
         for side, clause in (("source", original_part), ("remake", remake_part)):
+            # Substitutions may omit remake text, or inject remake-only claims with empty source.
             if side == "remake" and clause == "" and valid_substitution:
                 continue
+            if side == "source" and clause == "" and valid_substitution and remake_part != "":
+                continue
             expected, actual = remaining[side], speech_chars(clause)
-            if not actual or not expected.startswith(actual):
+            if not actual:
+                if not expected:
+                    # Punctuation-only / already-exhausted stream: treat as a no-op.
+                    continue
+                raise ClauseMappingFailure(
+                    f"{label}: {side} clause is empty but unmapped text remains "
+                    f"({expected[:24]!r} at character 1; raw_clause={clause!r})",
+                    "vo_adapt",
+                )
+            if not expected.startswith(actual):
                 offset = next((i for i, (a, b) in enumerate(zip(expected, actual)) if a != b),
                               min(len(expected), len(actual)))
-                raise ClauseMappingFailure(f"{label}: {side} expected prefix {expected[offset:offset + 24]!r}, "
-                                   f"got {actual[offset:offset + 24]!r} at character {offset + 1}", "vo_adapt")
+                raise ClauseMappingFailure(
+                    f"{label}: {side} expected prefix {expected[offset:offset + 24]!r}, "
+                    f"got {actual[offset:offset + 24]!r} at character {offset + 1} "
+                    f"(remaining={expected[:32]!r} clause={clause!r})",
+                    "vo_adapt",
+                )
             remaining[side] = expected[len(actual):]
         if (status, reason) == ("kept", ""):
             kept_source += original_part

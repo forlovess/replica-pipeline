@@ -515,7 +515,9 @@ class AutorunTests(unittest.TestCase):
         original = "你看这款，百搭不出错，喜欢就选它。"
         spoken = "看看这款，喜欢就选这只。"
         for description, entries, source, remake, error in (
-            ("empty source", [first, {**omitted, "source_clause": ""}, last], original, spoken, r"entry 2: source"),
+            # Empty source + empty remake is a no-op substitution; source claim stays unmapped.
+            ("empty source omission", [first, {**omitted, "source_clause": ""}, last], original, spoken,
+             r"source.*unmapped text"),
             ("empty kept remake", [first, {**omitted, "status": "kept", "reason": ""}, last],
              original, spoken, r"entry 2: remake"),
             ("omission without reason", [first, {**omitted, "reason": ""}, last], original, spoken, r"entry 2: remake"),
@@ -529,6 +531,18 @@ class AutorunTests(unittest.TestCase):
             with self.subTest(description=description):
                 with self.assertRaisesRegex(automation.StageFailure, error):
                     automation._check_clause_mapping("S01", entries, source, remake, {})
+
+    def test_vo_clause_mapping_allows_remake_only_substitution_with_empty_source(self):
+        # Live letter-bag S02: source ASR is only "谁能想到"; model injects product claim via
+        # substituted entry with empty source_clause (was: expected prefix '', got '').
+        mapping = [
+            {"source_clause": "谁能想到", "remake_clause": "谁能想到", "status": "kept", "reason": ""},
+            {"source_clause": "", "remake_clause": "这款还自带拉链小圆包",
+             "status": "substituted", "reason": "context_not_applicable"},
+        ]
+        original = "谁能想到"
+        spoken = "谁能想到，这款还自带拉链小圆包？"
+        self.assertEqual(automation._check_clause_mapping("S02", mapping, original, spoken, {}), [])
 
     def test_vo_and_beat_plan_generate_evidence_and_lint(self):
         from replica_pipeline import automation

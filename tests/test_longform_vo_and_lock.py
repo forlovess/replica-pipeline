@@ -168,7 +168,10 @@ class VlmTokenLimitTests(unittest.TestCase):
                 patch("replica_pipeline.vlm_review.subprocess.run", fake_run):
             parsed, provider = vlm_review._call_codex_vlm([], "prompt", schema, max_tokens=5000)
         self.assertEqual(parsed, {"ok": True})
-        self.assertEqual(provider, "codex:cli")
+        # Default cheap Codex tier is gpt-6-luna when REPLICA_VLM_CODEX_MODEL is unset.
+        self.assertEqual(provider, "codex:cli:gpt-6-luna")
+        self.assertIn("--model", seen["cmd"])
+        self.assertEqual(seen["cmd"][seen["cmd"].index("--model") + 1], "gpt-6-luna")
         self.assertTrue(seen["cmd"])
 
 

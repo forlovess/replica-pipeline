@@ -78,7 +78,8 @@ def _call_codex_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *,
     cli = shutil.which("codex")
     if not cli:
         raise RuntimeError("codex CLI not found on PATH for VLM review")
-    model = os.environ.get("REPLICA_VLM_CODEX_MODEL", "").strip()
+    # Default to the cheap Codex text/vision tier; override with REPLICA_VLM_CODEX_MODEL.
+    model = (os.environ.get("REPLICA_VLM_CODEX_MODEL") or "gpt-6-luna").strip() or "gpt-6-luna"
     if any(char.isspace() for char in model):
         raise ValueError("REPLICA_VLM_CODEX_MODEL must be a model ID")
     with tempfile.TemporaryDirectory(prefix="replica-vlm-") as td:
@@ -92,9 +93,12 @@ def _call_codex_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *,
             "--skip-git-repo-check",
             "--sandbox",
             "read-only",
+            "--model",
+            model,
         ]
-        if model:
-            cmd.extend(["--model", model])
+        # Luna is the cost tier: keep reasoning low unless the caller overrides via env later.
+        if model == "gpt-6-luna":
+            cmd.extend(["-c", 'model_reasoning_effort="low"'])
         for img in images:
             cmd.extend(["-i", str(img)])
         cmd.extend(["--output-schema", str(sp), "-o", str(op), "-"])
@@ -102,7 +106,7 @@ def _call_codex_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *,
         if res.returncode != 0 or not op.is_file():
             detail = (res.stderr or res.stdout or "").strip()[-300:]
             raise RuntimeError(f"codex VLM review failed (rc={res.returncode}): {detail}")
-        return json.loads(op.read_text()), f"codex:cli:{model}" if model else "codex:cli"
+        return json.loads(op.read_text()), f"codex:cli:{model}"
 
 
 def _call_openai_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *,

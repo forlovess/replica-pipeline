@@ -55,6 +55,23 @@ class AcousticNearHomophoneTests(unittest.TestCase):
         self.assertEqual(neg["verdict"], "FAIL")
         num = asr_verify.compare_meaning("只要 29 块", "只要 39 块", strict_additions=True)
         self.assertEqual(num["verdict"], "FAIL")
+        # Negation red line (别买) must stay hard.
+        bie = asr_verify.compare_meaning("别买这个包", "快买这个包", strict_additions=True)
+        self.assertEqual(bie["verdict"], "FAIL", bie)
+
+    def test_spaced_arabic_digits_match_chinese_numeral_thirty(self):
+        # Live bucket S01: planned 三十多块…; Hypit ASR wrote "3 0 多 块…" and was
+        # mis-serialized as changed words: #3E+1 → #3 #0.
+        expected = "三十多块的包，背着像几百吧？就这么出门，今天就想显得干练一点。"
+        recognized = "3 0 多 块 的 包 背 着 像 几 百 吧 就 这 么 出 门 今 天 就 想 显 得 干 练 一 点"
+        result = asr_verify.compare_meaning(expected, recognized, strict_additions=True)
+        self.assertEqual(result["verdict"], "PASS", result)
+        self.assertNotIn("number or negation changed", result["issues"])
+        self.assertTrue(all(not issue.startswith("changed words:") for issue in result["issues"]))
+        # Token encoding must stay fixed-point, not Decimal scientific notation.
+        self.assertEqual(asr_verify._number("三十"), "30")
+        self.assertEqual(asr_verify._tokens("三十多块")[0], "#30")
+        self.assertEqual(asr_verify._tokens("3 0 多块")[0], "#30")
 
     def test_de_di_near_pair_helper(self):
         self.assertTrue(asr_verify._acoustic_near_pair("的", "地"))
