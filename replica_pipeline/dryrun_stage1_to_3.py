@@ -27,12 +27,79 @@ DEFAULT_FILMDESK_JOBS = Path(
         "~/Library/Application Support/FilmDesk/backend/.desk/replica/jobs"
     )
 )
+# Same fallback FilmDesk desk_replica uses for local ASR.
+_HYPIT_PROJECT_CANDIDATES = (
+    Path("/Volumes/greatwall/下载/ 美乐蒂包包款复刻/批次-20261127/19-室内妈妈讲解/qa/hypit-cli"),
+)
 REQUIRED_SKUS = (
     "dy3836023087464316969",  # 灰尼龙字母包
     "dy3816267588770595067",  # 棕色水桶包
 )
 MAX_STOP_AFTER_STAGE = 3
 STAGE_LABELS = ("1_read_source", "2_vo_adapt", "3_beat_plan")
+
+
+def _is_hypit_project(directory: Path) -> bool:
+    try:
+        data = json.loads((directory / "package.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeError):
+        return False
+    hypit = data.get("hypit") if isinstance(data, dict) else None
+    return isinstance(hypit, dict) and hypit.get("project") is True
+
+
+def _whisperx_ready(directory: Path) -> bool:
+    try:
+        data = json.loads((directory / "hypit.runtime.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    endpoints = data.get("endpoints")
+    bindings = data.get("bindings")
+    return (
+        isinstance(endpoints, dict)
+        and isinstance(endpoints.get("whisperx.local"), dict)
+        and isinstance(bindings, dict)
+        and "whisperx.local" in bindings.values()
+    )
+
+
+def discover_hypit_project() -> Path | None:
+    """Locate a Hypit project for Stage 1 ASR (env override wins)."""
+    configured = str(os.environ.get("REPLICA_HYPIT_PROJECT") or "").strip()
+    if configured:
+        path = Path(configured).expanduser()
+        return path if path.is_dir() else None
+    seen: set[Path] = set()
+    roots = [Path.cwd()]
+    try:
+        roots.append(Path(__file__).resolve().parents[1])
+    except Exception:
+        pass
+    for start in roots:
+        try:
+            resolved = start.resolve()
+        except OSError:
+            continue
+        for directory in (resolved, *resolved.parents):
+            if directory in seen:
+                continue
+            seen.add(directory)
+            if _is_hypit_project(directory) and _whisperx_ready(directory):
+                return directory
+    for candidate in _HYPIT_PROJECT_CANDIDATES:
+        if _is_hypit_project(candidate) and _whisperx_ready(candidate):
+            return candidate
+    return None
+
+
+def ensure_hypit_env() -> Path | None:
+    """Set REPLICA_HYPIT_PROJECT when missing so Stage 1 ASR can run."""
+    found = discover_hypit_project()
+    if found is not None:
+        os.environ["REPLICA_HYPIT_PROJECT"] = str(found)
+    return found
 
 
 class Stage45HardGuardError(RuntimeError):
@@ -537,6 +604,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     stop_after = assert_stop_after_stage(args.stop_after_stage)
+    hypit = ensure_hypit_env()
+    if hypit is None and not args.list_only:
+        print(
+            "ERROR: No Hypit project for Stage 1 ASR. Set REPLICA_HYPIT_PROJECT "
+            "to a directory with package.json hypit.project=true.",
+            file=sys.stderr,
+        )
+        return 2
     candidates = discover_filmdest_samples(Path(args.jobs_root))
     if args.sku:
         wanted = set(args.sku)
@@ -556,6 +631,8 @@ def main(argv: list[str] | None = None) -> int:
     work_root.mkdir(parents=True, exist_ok=True)
     report_path = Path(args.report).expanduser() if args.report else work_root / "DRYRUN-REPORT.json"
 
+    if hypit is not None:
+        print(f"REPLICA_HYPIT_PROJECT={hypit}")
     print(f"Selected {len(selected)} sample(s); stop-after-stage={stop_after}")
     for sample in selected:
         print(
