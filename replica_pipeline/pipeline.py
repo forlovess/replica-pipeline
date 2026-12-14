@@ -416,6 +416,28 @@ def displayed_density_ratio(ratio: float) -> float:
     return float(f"{float(ratio):.2f}")
 
 
+# Nominal remake/source floor. When speech_budget physics cannot hold 0.80 of
+# source chars, vo_density_errors lowers the gate (see budget_cap_chars).
+VO_DENSITY_FLOOR = 0.80
+# Remakes below this stay hard-fail even with facts_exhausted / budget relief.
+VO_DENSITY_HARD_FLOOR = 0.55
+# When budget_cap/source < 0.80, effective floor = min(0.80, budget_ratio * this).
+VO_DENSITY_BUDGET_RELIEF = 0.92
+
+
+def effective_vo_density_floor(d: dict) -> tuple[float, bool]:
+    """Return (floor, budget_constrained) for remake/source density checks."""
+    src = d.get("source_chars") or 0
+    budget_cap = d.get("budget_cap_chars")
+    if (type(src) in (int, float) and src > 0
+            and type(budget_cap) in (int, float) and budget_cap >= 0):
+        budget_ratio = float(budget_cap) / float(src)
+        if budget_ratio < VO_DENSITY_FLOOR:
+            floor = min(VO_DENSITY_FLOOR, budget_ratio * VO_DENSITY_BUDGET_RELIEF)
+            return max(VO_DENSITY_HARD_FLOOR, floor), True
+    return VO_DENSITY_FLOOR, bool(d.get("budget_constrained"))
+
+
 def vo_density_errors(d: dict) -> list[str]:
     src, rem = d.get("source_chars") or 0, d.get("remake_chars") or 0
     if type(src) not in (int, float) or type(rem) not in (int, float):
@@ -429,11 +451,26 @@ def vo_density_errors(d: dict) -> list[str]:
     # Compare the displayed two-decimal ratio. A value that prints as 0.80
     # (for example 0.7996) is on the floor, not under it.
     shown = displayed_density_ratio(ratio)
-    if d.get("facts_exhausted") is not True and shown < 0.80:
+    floor, budget_constrained = effective_vo_density_floor(d)
+    floor_shown = displayed_density_ratio(floor)
+    if shown < VO_DENSITY_HARD_FLOOR:
         errs.append(
-            f"vo-density: remake/source={shown:.2f} < 0.80 and facts_exhausted!=true "
+            f"vo-density: remake/source={shown:.2f} < {VO_DENSITY_HARD_FLOOR:.2f} hard floor "
             "(collapse into short lines forbidden)"
         )
+    elif d.get("facts_exhausted") is not True and shown < floor_shown:
+        if budget_constrained:
+            budget_ratio = float(d.get("budget_cap_chars") or 0) / float(src)
+            errs.append(
+                f"vo-density: remake/source={shown:.2f} < {floor_shown:.2f} "
+                f"(budget_constrained; budget_cap/source={displayed_density_ratio(budget_ratio):.2f}) "
+                "and facts_exhausted!=true"
+            )
+        else:
+            errs.append(
+                f"vo-density: remake/source={shown:.2f} < {floor_shown:.2f} and facts_exhausted!=true "
+                "(collapse into short lines forbidden)"
+            )
     if d.get("looped_claims"):
         errs.append("vo-density: looped_claims=true forbidden")
     return errs
@@ -676,8 +713,17 @@ def _generated_evidence(film: Path, stage: str) -> dict:
             if script:
                 base = beats.saved_film_plan_base(film, rows)
                 expected_lines = [row["beat"]["source_line"] for row in base["shots"]]
-                expected_source_rows = [{**row, "asr": line, "source_chars": len(speech_chars(line))}
-                                        for row, line in zip(base["shots"], expected_lines)]
+                try:
+                    from .script_lint import shot_max_speech_chars, speech_sayable_budget
+                except ImportError:
+                    from script_lint import shot_max_speech_chars, speech_sayable_budget
+                expected_source_rows = [{
+                    **row,
+                    "asr": line,
+                    "source_chars": len(speech_chars(line)),
+                    "max_chars": shot_max_speech_chars(row["sec"]),
+                    "sayable_sec": speech_sayable_budget(row["sec"]),
+                } for row, line in zip(base["shots"], expected_lines)]
                 if source_rows != expected_source_rows or adaptation_inputs.get("source_chars") != sum(
                         item["source_chars"] for item in expected_source_rows):
                     raise ValueError("vo-density.json: source rows differ from the beat sheet")

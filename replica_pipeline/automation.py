@@ -41,8 +41,9 @@ try:
                                  object_schema, replacement_action_at, select_generation_mode, shot_interval, shot_row,
                                  source_info, unresolved_cut_times)
     from .script_lint import (SHOT_RE, compile_remake_text, compile_script_contract, compile_shot_text, estimate_zh_speech,
-                              lint_claims, lint_film_prompts, load_brief_rules, read_strict_json, reviewed_vo_row,
-                              speech_chars, vo_speech_timing)
+                              film_speech_budget_cap_chars, lint_claims, lint_film_prompts, load_brief_rules,
+                              read_strict_json, reviewed_vo_row, shot_max_speech_chars, shot_speech_budget_feedback,
+                              speech_chars, speech_sayable_budget, vo_speech_timing)
     from . import review_policy
     from .size_lock import apply_size_review
     from .still_qa import (PRODUCT_LOCK_NAME, apply_product_review, build_product_lock, build_review_sheet, check_still_geometry,
@@ -74,8 +75,9 @@ except ImportError:
                                 object_schema, replacement_action_at, select_generation_mode, shot_interval, shot_row,
                                 source_info, unresolved_cut_times)
     from script_lint import (SHOT_RE, compile_remake_text, compile_script_contract, compile_shot_text, estimate_zh_speech,
-                             lint_claims, lint_film_prompts, load_brief_rules, read_strict_json, reviewed_vo_row,
-                             speech_chars, vo_speech_timing)
+                             film_speech_budget_cap_chars, lint_claims, lint_film_prompts, load_brief_rules,
+                             read_strict_json, reviewed_vo_row, shot_max_speech_chars, shot_speech_budget_feedback,
+                             speech_chars, speech_sayable_budget, vo_speech_timing)
     import review_policy
     from size_lock import apply_size_review
     from still_qa import (PRODUCT_LOCK_NAME, apply_product_review, build_product_lock, build_review_sheet, check_still_geometry,
@@ -1293,7 +1295,12 @@ def vo_requirements(rows: list[dict], rules: dict, source_lines: list[str] | Non
         try:
             vo_speech_timing(row, spoken)
         except ValueError as exc:
-            issues.append(review_policy.issue("speech_budget", str(exc), "Shorten the line to the shot budget."))
+            budget = shot_speech_budget_feedback(row["id"], row["sec"], spoken)
+            evidence = (
+                f"{exc}; max_chars={budget['max_chars']} current_chars={budget['current_chars']} "
+                f"remove>={budget['overflow_chars']}"
+            )
+            issues.append(review_policy.issue("speech_budget", evidence, budget["fix"]))
     if source_lines is not None:
         if len(source_lines) != len(rows):
             raise ValueError("Missing source VO for clause review")
@@ -1525,10 +1532,27 @@ def _vo_draft(plan: dict, response: dict, inputs: list[str], rules: dict, source
         source_units = input_units if inputs else float(source_chars or 0)
     remake_chars = int(remake_units) if remake_units == int(remake_units) else remake_units
     source_units = int(source_units) if source_units == int(source_units) else source_units
+    # Physical fast-pace capacity under sayable/tail rules. Prefer the source cut
+    # duration (pre-expansion) so density relief matches speech_budget physics.
+    source_secs = []
+    for row in rows:
+        base = row.get("duration_adjustment", {}).get("source_sec")
+        if type(base) in (int, float):
+            source_secs.append(float(base))
+        elif "t0" in row and "t1" in row and type(row["t0"]) in (int, float) and type(row["t1"]) in (int, float):
+            source_secs.append(float(row["t1"]) - float(row["t0"]))
+        else:
+            source_secs.append(float(row["sec"]))
+    budget_cap_chars = film_speech_budget_cap_chars(source_secs)
+    budget_ratio = (budget_cap_chars / source_units) if source_units else 0.0
+    budget_constrained = bool(source_units) and budget_ratio < pipeline.VO_DENSITY_FLOOR
     density = {"source_chars": source_units, "remake_chars": remake_chars,
                "ratio": remake_chars / source_units if source_units else 0,
                "facts_exhausted": response["facts_exhausted"], "looped_claims": False,
-               "reason": response["density_reason"], "per_shot": timings}
+               "reason": response["density_reason"], "per_shot": timings,
+               "budget_cap_chars": budget_cap_chars,
+               "budget_cap_ratio": round(budget_ratio, 4) if source_units else 0.0,
+               "budget_constrained": budget_constrained}
     if check_wardrobe:
         outfit = _presenter_outfit_text(rules, film)
         spoken_blob = "\n".join(compile_shot_text(row.get("spoken") or "")["spoken"] for row in rows)
@@ -2537,6 +2561,18 @@ def _vo_retry_feedback(record: dict, response: dict | None, rows: list[dict], pr
         keep = [sid for sid in shot_ids if sid not in excluded]
         feedback.update(editable_shot_ids=keep or list(shot_ids),
                         locked_shot_ids=[sid for sid in shot_ids if sid not in (keep or shot_ids)])
+    if any(issue.get("check") == "speech_budget" for issue in blocking) and previous_spoken:
+        limits = []
+        for row in rows:
+            sid = row["id"]
+            spoken = previous_spoken.get(sid, "")
+            info = shot_speech_budget_feedback(sid, row["sec"], spoken)
+            if info["overflow_chars"] > 0 or any(
+                    issue.get("check") == "speech_budget" and sid in str(issue.get("evidence") or "")
+                    for issue in blocking):
+                limits.append(info)
+        if limits:
+            feedback["speech_budget_limits"] = limits
     return feedback, pending, repaired
 
 
@@ -2557,7 +2593,13 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
     rules = load_brief_rules(film)
     if not rules.get("allowed_claims"):
         raise StageFailure("BRIEF-RULES.json needs allowed_claims from the product kit")
-    source_rows = [{**row, "asr": line, "source_chars": len(speech_chars(line))} for row, line in zip(rows, inputs)]
+    source_rows = [{
+        **row,
+        "asr": line,
+        "source_chars": len(speech_chars(line)),
+        "max_chars": shot_max_speech_chars(row["sec"]),
+        "sayable_sec": speech_sayable_budget(row["sec"]),
+    } for row, line in zip(rows, inputs)]
     source_chars = sum(len(speech_chars(line)) for line in inputs) if script else len(speech_chars(recognized))
     binding = {"review_kind": "vo-adapt", "source_rows": source_rows, "source_chars": source_chars,
                "source_sha256": file_sha256(source),
@@ -2652,8 +2694,10 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                     'Keep the omitted text in source_clause. If all source clauses in a script-mode shot are '
                     'validly omitted this way, set both spoken and role to "". '
                     "Do not invent claims or repeat facts. "
-                    "Keep at least 80% of source characters and fit each elapsed shot (4.4 units/sec preferred, "
-                    "up to 5.6 for a brisk source). When a spoken line has multiple sentence or clause pauses, "
+                    "Keep at least 80% of source characters when the summed per-shot max_chars allow it; "
+                    "each timed source row includes max_chars (fast-pace hard cap) and sayable_sec — never exceed max_chars. "
+                    "Fit each elapsed shot (4.4 units/sec preferred, up to 5.6 for a brisk source). "
+                    "When a spoken line has multiple sentence or clause pauses, "
                     "leave comfortable tail headroom so the last one or two characters finish cleanly before the cut. "
                     "Allow for those pauses when budgeting normal-paced dialogue and aim to keep the final 1.0 seconds clear. "
                     "Do not describe the presenter's clothes. A source line that names a top, T-shirt, shorts, pants, "

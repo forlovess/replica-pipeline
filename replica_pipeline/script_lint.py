@@ -42,6 +42,10 @@ PACE_RATES_ZH = {
 SPEECH_TAIL_HEADROOM_SEC = 0.85
 SHORT_SHOT_SEC = 2.0
 SHORT_SHOT_HEADROOM_SEC = 0.40
+# Cuts under this (but above SHORT_SHOT_SEC) use proportional tail headroom so a
+# fixed 0.85s pad does not crush ~2.0–3.0s clauses into ~1.5s of sayable time.
+SHORT_SHOT_PROPORTIONAL_SEC = 3.0
+MIN_PROPORTIONAL_HEADROOM_SEC = 0.45
 SPEECH_PLANNING_DERATE = 0.70          # ~30% for normal cuts, so the last 1–2 chars finish before the cut
 SHORT_SHOT_PLANNING_DERATE = 0.85      # <=2s showcase cuts stay at least this tight
 # Normal-pace estimates above this fraction of sayable need a shorter line or
@@ -52,14 +56,35 @@ SPEECH_COMFORT_FRACTION = 0.85
 SAYABLE_SOFT_SLACK_SEC = 0.30
 
 
+def speech_tail_pad_sec(shot_sec: float) -> float:
+    """Absolute unspoken tail reserved for a shot (0 for derate-only showcase cuts).
+
+    Normal cuts (>= 3.0s) keep the fixed 0.85s anti-hard-cut pad. Mid-length cuts
+    (2–3s) scale the pad as min(0.85, max(0.45, sec * 0.25)) so sayable room is
+    not collapsed. Sub-2s showcase cuts stay derate-only (pad deferred to
+    speech_headroom_sec via sayable).
+    """
+    try:
+        sec = float(shot_sec)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(sec) or sec <= 0:
+        return 0.0
+    if sec <= SHORT_SHOT_SEC + 1e-9:
+        return 0.0
+    if sec < SHORT_SHOT_PROPORTIONAL_SEC:
+        return round(min(SPEECH_TAIL_HEADROOM_SEC, max(MIN_PROPORTIONAL_HEADROOM_SEC, sec * 0.25)), 3)
+    return SPEECH_TAIL_HEADROOM_SEC
+
+
 def speech_sayable_budget(shot_sec: float) -> float:
     """Effective speakable seconds after reserving a natural tail cushion.
 
-    Brief allows either (shot − 0.85/0.4s) or a ~30% planning derate. A hard
+    Brief allows either (shot − headroom) or a ~30% planning derate. A hard
     absolute pad on 1.2–1.5s showcase cuts leaves almost no room for a clause,
-    so we use the derate as the primary budget and only apply the absolute pad
-    when it is the *looser* of the two (typical on longer cuts). The wider
-    reserve is there so the last one or two characters are not hard-cut.
+    so we use the derate as the primary budget there. Mid 2–3s cuts use a
+    proportional pad; longer cuts keep the fixed 0.85s reserve so the last one
+    or two characters are not hard-cut.
     """
     try:
         sec = float(shot_sec)
@@ -70,11 +95,11 @@ def speech_sayable_budget(shot_sec: float) -> float:
     derate = SHORT_SHOT_PLANNING_DERATE if sec <= SHORT_SHOT_SEC + 1e-9 else SPEECH_PLANNING_DERATE
     by_derate = sec * derate
     if sec <= SHORT_SHOT_SEC + 1e-9:
-        # Short showcase: derate only — a fixed 0.4s pad crushes 1.2–1.5s clauses.
+        # Short showcase: derate only — a fixed pad crushes 1.2–1.5s clauses.
         budget = by_derate
     else:
-        # Longer cuts: take the stricter of ~30% derate vs absolute 0.85s pad.
-        budget = min(by_derate, sec - SPEECH_TAIL_HEADROOM_SEC)
+        # Mid/long cuts: take the stricter of planning derate vs absolute pad.
+        budget = min(by_derate, sec - speech_tail_pad_sec(sec))
     # min(derated seconds, shot duration). The 0.2s floor must not outrun the shot.
     budget = min(max(0.0, budget), sec)
     if sec >= 0.2 and budget < 0.2:
@@ -86,6 +111,49 @@ def speech_headroom_sec(shot_sec: float) -> float:
     """Seconds reserved as unspoken tail buffer for a shot duration."""
     sec = max(0.0, float(shot_sec))
     return round(max(0.0, sec - speech_sayable_budget(sec)), 3)
+
+
+def shot_max_speech_chars(shot_sec: float) -> int:
+    """Hard fast-pace pronunciation-unit cap that still fits the sayable budget."""
+    sayable = speech_sayable_budget(shot_sec)
+    if sayable <= 0:
+        return 0
+    return int(math.floor(sayable * PACE_RATES_ZH["fast"] + 1e-9))
+
+
+def film_speech_budget_cap_chars(shot_secs) -> int:
+    """Sum of per-shot fast-pace caps under current sayable / tail rules."""
+    total = 0
+    for sec in shot_secs or ():
+        try:
+            value = float(sec)
+        except (TypeError, ValueError):
+            continue
+        total += shot_max_speech_chars(value)
+    return total
+
+
+def shot_speech_budget_feedback(shot_id: str, shot_sec: float, spoken: str) -> dict:
+    """Exact max_chars / overflow payload for speech_budget prompts and retries."""
+    max_chars = shot_max_speech_chars(shot_sec)
+    current_chars = int(round(count_speech_units(spoken or "")))
+    overflow = max(0, current_chars - max_chars)
+    sayable = speech_sayable_budget(shot_sec)
+    return {
+        "id": shot_id,
+        "shot_sec": round(float(shot_sec), 6) if shot_sec is not None else 0.0,
+        "sayable_sec": sayable,
+        "headroom_sec": speech_headroom_sec(shot_sec),
+        "max_chars": max_chars,
+        "current_chars": current_chars,
+        "overflow_chars": overflow,
+        "fix": (
+            f"Shorten {shot_id} to at most {max_chars} chars "
+            f"(now {current_chars}, remove at least {overflow})."
+            if overflow else
+            f"Keep {shot_id} within {max_chars} chars (sayable {sayable:g}s)."
+        ),
+    }
 
 
 def spoken_fits_sayable(spoken: str, shot_sec: float, *, pace: str = "fast") -> bool:

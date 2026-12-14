@@ -11,9 +11,16 @@ from replica_pipeline import automation, pipeline
 from replica_pipeline.script_lint import (
     SPEECH_COMFORT_FRACTION,
     SPEECH_PLANNING_DERATE,
+    SPEECH_TAIL_HEADROOM_SEC,
+    SHORT_SHOT_PROPORTIONAL_SEC,
     estimate_zh_speech,
+    film_speech_budget_cap_chars,
     lint_prompt,
+    shot_max_speech_chars,
+    shot_speech_budget_feedback,
+    speech_headroom_sec,
     speech_sayable_budget,
+    speech_tail_pad_sec,
     spoken_fits_sayable,
     vo_speech_timing,
 )
@@ -84,14 +91,24 @@ class VoDensityFloorTests(unittest.TestCase):
         self.assertIn("remake/source=0.79 < 0.80", below[0])
         self.assertNotIn("0.80 < 0.80", below[0])
 
+        # facts_exhausted can waive the 0.80 floor inside the sparse band, but not
+        # the hard 0.55 collapse floor.
         exhausted = pipeline.vo_density_errors({
+            "source_chars": 1000,
+            "remake_chars": 760,
+            "ratio": 0.76,
+            "facts_exhausted": True,
+            "looped_claims": False,
+        })
+        self.assertEqual(exhausted, [])
+        too_short = pipeline.vo_density_errors({
             "source_chars": 1000,
             "remake_chars": 500,
             "ratio": 0.5,
             "facts_exhausted": True,
             "looped_claims": False,
         })
-        self.assertEqual(exhausted, [])
+        self.assertTrue(any("0.55 hard floor" in item for item in too_short))
 
         looped = pipeline.vo_density_errors({
             "source_chars": 100,
@@ -101,6 +118,112 @@ class VoDensityFloorTests(unittest.TestCase):
             "looped_claims": True,
         })
         self.assertTrue(any("looped_claims" in item for item in looped))
+
+    def test_budget_constrained_floor_passes_field_ratio_but_keeps_hard_floor(self) -> None:
+        # Brown bucket FAIL site: budget_cap/source≈0.78 < 0.80, remake 0.77.
+        bucket = {
+            "source_chars": 122,
+            "remake_chars": 94,
+            "ratio": 94 / 122,
+            "budget_cap_chars": 95,
+            "facts_exhausted": False,
+            "looped_claims": False,
+        }
+        self.assertLess(95 / 122, 0.80)
+        self.assertEqual(pipeline.vo_density_errors(bucket), [])
+        floor, constrained = pipeline.effective_vo_density_floor(bucket)
+        self.assertTrue(constrained)
+        self.assertLess(floor, 0.80)
+        self.assertGreaterEqual(floor, 0.55)
+
+        # Letter-bag class: physical cap ~0.73, remake 0.77 still OK; 0.50 hard-fails.
+        letter = {
+            "source_chars": 201,
+            "remake_chars": 155,
+            "ratio": 155 / 201,
+            "budget_cap_chars": 147,
+            "facts_exhausted": False,
+            "looped_claims": False,
+        }
+        self.assertEqual(pipeline.vo_density_errors(letter), [])
+        collapsed = {
+            **letter,
+            "remake_chars": 100,
+            "ratio": 100 / 201,
+        }
+        self.assertTrue(any("0.55 hard floor" in item for item in pipeline.vo_density_errors(collapsed)))
+
+    def test_short_shot_proportional_pad_keeps_long_shot_headroom(self) -> None:
+        self.assertAlmostEqual(SHORT_SHOT_PROPORTIONAL_SEC, 3.0)
+        self.assertAlmostEqual(SPEECH_TAIL_HEADROOM_SEC, 0.85)
+        # Mid 2–3s cuts: proportional pad opens sayable vs the old fixed 0.85s.
+        mid = 2.41667
+        self.assertAlmostEqual(speech_tail_pad_sec(mid), round(max(0.45, mid * 0.25), 3))
+        self.assertGreater(speech_sayable_budget(mid), mid - 0.85)
+        self.assertAlmostEqual(
+            speech_sayable_budget(mid),
+            round(min(mid * SPEECH_PLANNING_DERATE, mid - speech_tail_pad_sec(mid)), 3),
+        )
+        # Long cuts keep the fixed 0.85s anti-hard-cut pad.
+        long = 6.58333
+        self.assertAlmostEqual(speech_tail_pad_sec(long), 0.85)
+        self.assertAlmostEqual(speech_headroom_sec(long), round(long - speech_sayable_budget(long), 3))
+        self.assertGreaterEqual(speech_headroom_sec(long), 0.85 - 1e-9)
+        # Sub-2s showcase stays derate-only (no absolute pad collapse).
+        short = 1.2
+        self.assertEqual(speech_tail_pad_sec(short), 0.0)
+        self.assertAlmostEqual(speech_sayable_budget(short), round(short * 0.85, 3))
+
+    def test_speech_budget_feedback_carries_max_chars_and_overflow(self) -> None:
+        info = shot_speech_budget_feedback("S04", 2.41667, "啊" * 16)
+        self.assertEqual(info["id"], "S04")
+        self.assertEqual(info["max_chars"], shot_max_speech_chars(2.41667))
+        self.assertEqual(info["current_chars"], 16)
+        self.assertGreater(info["overflow_chars"], 0)
+        self.assertIn(f"at most {info['max_chars']} chars", info["fix"])
+        self.assertIn(f"remove at least {info['overflow_chars']}", info["fix"])
+
+        issues = automation.vo_requirements(
+            [{"id": "S04", "sec": 2.41667, "t0": 0.0, "t1": 2.41667, "spoken": "啊" * 16}],
+            {"allowed_claims": ["粉格包"]},
+        )
+        budget = [item for item in issues if item["check"] == "speech_budget"]
+        self.assertEqual(len(budget), 1)
+        self.assertIn(f"max_chars={info['max_chars']}", budget[0]["evidence"])
+        self.assertIn(f"current_chars={info['current_chars']}", budget[0]["evidence"])
+        self.assertIn(f"remove>={info['overflow_chars']}", budget[0]["evidence"])
+        self.assertEqual(budget[0]["fix"], info["fix"])
+
+        record = {
+            "status": "fail",
+            "reason": budget[0]["evidence"],
+            "blocking_issues": budget,
+        }
+        response = {
+            "shots": [{
+                "id": "S04", "spoken": "啊" * 16, "hook": "", "hook_reason": "",
+                "role": "HOST", "clause_mapping": [],
+            }],
+            "facts_exhausted": False,
+            "density_reason": "",
+        }
+        feedback, _, _ = automation._vo_retry_feedback(
+            record, response,
+            [{"id": "S04", "sec": 2.41667, "t0": 0.0, "t1": 2.41667}],
+            [], None, script=False,
+        )
+        self.assertEqual(feedback["speech_budget_limits"][0]["max_chars"], info["max_chars"])
+        self.assertEqual(feedback["speech_budget_limits"][0]["overflow_chars"], info["overflow_chars"])
+        self.assertIn(str(info["max_chars"]), feedback["speech_budget_limits"][0]["fix"])
+
+        # Field letter-bag / bucket caps: sum of per-shot max_chars stays under 0.80 source.
+        letter_secs = [
+            2.933333, 1.05, 1.116667, 2.416667, 0.833333, 2.033333, 1.15, 1.583333, 1.15,
+            1.483333, 2.033333, 1.416667, 0.75, 1.516667, 3.433333, 1.516667, 0.616667, 5.9, 1.95,
+        ]
+        bucket_secs = [6.583333, 6.583333, 7.291667, 4.45875]
+        self.assertLess(film_speech_budget_cap_chars(letter_secs) / 201, 0.80)
+        self.assertLess(film_speech_budget_cap_chars(bucket_secs) / 122, 0.80)
 
 
 def _near_floor_draft(remake: str, source: str, *, sec: float = 12.0) -> tuple[dict, dict, dict]:
