@@ -422,7 +422,8 @@ VO_DENSITY_FLOOR = 0.80
 # Remakes below this stay hard-fail even with facts_exhausted / budget relief.
 VO_DENSITY_HARD_FLOOR = 0.55
 # When budget_cap/source < 0.80, effective floor = min(0.80, budget_ratio * this).
-VO_DENSITY_BUDGET_RELIEF = 0.92
+# 0.85 leaves a usable corridor under the physical speech_budget cap (e.g. 0.70 → 0.595).
+VO_DENSITY_BUDGET_RELIEF = 0.85
 
 
 def effective_vo_density_floor(d: dict) -> tuple[float, bool]:

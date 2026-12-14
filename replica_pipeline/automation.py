@@ -1342,6 +1342,152 @@ def vo_requirements(rows: list[dict], rules: dict, source_lines: list[str] | Non
 DENSITY_SPARSE_FLOOR = 0.75
 _DENSITY_FAIL_RE = re.compile(r"vo-density|remake/source", re.IGNORECASE)
 
+# Sparse speech_budget overflows use a targeted micro-trim instead of rewriting
+# the whole film (whack-a-mole). Broad overflows fall back to a full rewrite.
+SPEECH_BUDGET_TRIM_MAX_SHOTS = 3
+SPEECH_BUDGET_TRIM_MAX_RATIO = 0.35
+SPEECH_BUDGET_TRIM_MICRO_RETRIES = 2
+
+
+def _speech_budget_overflow_limits(response_shots: list, plan_rows: list[dict]) -> list[dict]:
+    """Per-shot max_chars overflow payloads for a VO response draft."""
+    by_id = {row["id"]: row for row in plan_rows if isinstance(row, dict) and isinstance(row.get("id"), str)}
+    limits = []
+    for item in response_shots or []:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            continue
+        row = by_id.get(item["id"])
+        if not row:
+            continue
+        spoken = compile_shot_text(item.get("spoken") or "")["spoken"]
+        info = shot_speech_budget_feedback(item["id"], row["sec"], spoken)
+        if info["overflow_chars"] > 0:
+            limits.append(info)
+    return limits
+
+
+def _eligible_speech_budget_trim(exc: Exception, response: dict | None, plan_rows: list[dict]) -> list[dict] | None:
+    """Return overflow limits when failure is speech_budget-only and sparse enough to micro-trim."""
+    if not isinstance(exc, StageFailure):
+        return None
+    cats = [c for c in (exc.categories or ()) if c]
+    if not cats or set(cats) != {"speech_budget"}:
+        return None
+    evidence = exc.evidence if isinstance(exc.evidence, dict) else {}
+    blocking = evidence.get("blocking_issues") or []
+    if any(isinstance(item, dict) and item.get("check") not in {None, "speech_budget"}
+           for item in blocking):
+        return None
+    if not isinstance(response, dict) or not isinstance(response.get("shots"), list):
+        return None
+    limits = _speech_budget_overflow_limits(response["shots"], plan_rows)
+    if not limits:
+        return None
+    total = len(plan_rows)
+    if (len(limits) > SPEECH_BUDGET_TRIM_MAX_SHOTS
+            and (total <= 0 or len(limits) / total > SPEECH_BUDGET_TRIM_MAX_RATIO + 1e-12)):
+        return None
+    return limits
+
+
+def _merge_trimmed_vo_shots(response: dict, trimmed_shots: list) -> dict:
+    by_id = {}
+    for item in trimmed_shots or []:
+        if isinstance(item, dict) and isinstance(item.get("id"), str):
+            by_id[item["id"]] = item
+    merged = []
+    for item in response["shots"]:
+        sid = item.get("id")
+        if sid in by_id:
+            patch = by_id[sid]
+            updated = {**item}
+            for key in ("spoken", "hook", "hook_reason", "role", "clause_mapping"):
+                if key in patch:
+                    updated[key] = patch[key]
+            merged.append(updated)
+        else:
+            merged.append(item)
+    return {**response, "shots": merged}
+
+
+def _targeted_speech_budget_trim(
+        film: Path, response: dict, plan_rows: list[dict], source_lines: list[str], rules: dict,
+        limits: list[dict], *, provider: str, opener: Path | None, binding: dict) -> tuple[dict, dict]:
+    """LLM micro-repair for overflow shots only; local max_chars gate with up to 2 retries."""
+    source_by_id = {row["id"]: line for row, line in zip(plan_rows, source_lines)}
+    row_by_id = {row["id"]: row for row in plan_rows}
+    draft_by_id = {item["id"]: item for item in response["shots"] if isinstance(item, dict)}
+    current = response
+    last_evidence: dict | None = None
+    remaining = list(limits)
+    for attempt in range(SPEECH_BUDGET_TRIM_MICRO_RETRIES + 1):
+        targets = []
+        for info in remaining:
+            sid = info["id"]
+            item = draft_by_id.get(sid) or next(
+                (row for row in current["shots"] if isinstance(row, dict) and row.get("id") == sid), {})
+            spoken = item.get("spoken") or ""
+            live = shot_speech_budget_feedback(sid, row_by_id[sid]["sec"], compile_shot_text(spoken)["spoken"])
+            targets.append({
+                **live,
+                "spoken": spoken,
+                "clause_mapping": item.get("clause_mapping") or [],
+                "source_text": source_by_id.get(sid, ""),
+                "hook": item.get("hook") or "",
+                "hook_reason": item.get("hook_reason") or "",
+                "role": item.get("role") or "HOST",
+                "target_chars_lo": max(1, int(live["max_chars"] * 0.85)),
+                "target_chars_hi": max(1, int(live["max_chars"] * 0.95)),
+            })
+        prompt = (
+            "Tighten ONLY the listed overflow shots so each spoken line fits max_chars at fast pace. "
+            "Aim for 85%–95% of max_chars (a little under the hard cap is better than overshooting). "
+            "Preserve product facts from allowed claims; drop modifiers, fillers, and redundant clauses first. "
+            "Update clause_mapping remake_clause text so concatenated remake_clause values match spoken. "
+            "Return one row per overflow id with spoken, hook, hook_reason, role, and clause_mapping. "
+            "Do not invent claims. "
+            f"Keep facts_exhausted={json.dumps(bool(current.get('facts_exhausted')))} and "
+            f"density_reason={json.dumps(current.get('density_reason') or '')}. "
+            f"BRIEF-RULES and allowed claims: {json.dumps(rules, ensure_ascii=False)}. "
+            f"Overflow shots to compress: {json.dumps(targets, ensure_ascii=False)}."
+        )
+        trim_binding = {
+            **binding,
+            "review_kind": "vo-adapt-trim",
+            "overflow_shot_ids": [item["id"] for item in targets],
+            "attempt": attempt + 1,
+        }
+        images = [opener] if opener is not None and Path(opener).is_file() else []
+        trimmed, evidence = ask(
+            film, "FILM", "vo-adapt-trim", images, prompt, VO_SCHEMA, provider, trim_binding,
+            max_tokens=vo_group_max_tokens(max(1, len(targets))),
+        )
+        last_evidence = evidence
+        if not isinstance(trimmed, dict) or not isinstance(trimmed.get("shots"), list):
+            raise StageFailure("vo-adapt-trim: invalid trim response", "vo_adapt")
+        returned = {item.get("id") for item in trimmed["shots"] if isinstance(item, dict)}
+        missing = [item["id"] for item in targets if item["id"] not in returned]
+        if missing:
+            raise StageFailure(f"vo-adapt-trim: missing shots {', '.join(missing)}", "vo_adapt")
+        current = _merge_trimmed_vo_shots(current, trimmed["shots"])
+        draft_by_id = {item["id"]: item for item in current["shots"] if isinstance(item, dict)}
+        remaining = _speech_budget_overflow_limits(
+            [draft_by_id[item["id"]] for item in limits if item["id"] in draft_by_id],
+            plan_rows,
+        )
+        remaining = [info for info in remaining if info["id"] in {item["id"] for item in limits}]
+        if not remaining:
+            return current, {"provider": evidence["provider"], "raw": evidence.get("raw"),
+                             "trimmed_shot_ids": [item["id"] for item in limits],
+                             "attempts": attempt + 1}
+    # Local gate still failing after micro-retries — surface the remaining overflows.
+    detail = "; ".join(
+        f"{info['id']}: max_chars={info['max_chars']} current_chars={info['current_chars']} "
+        f"remove>={info['overflow_chars']}"
+        for info in remaining
+    )
+    raise StageFailure(f"speech_budget trim still over budget: {detail}", "speech_budget")
+
 
 def _prior_vo_density_failure(records: list[dict]) -> bool:
     """True when an earlier vo-adapt attempt already failed the density gate."""
@@ -2729,6 +2875,7 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                     "Do not invent claims or repeat facts. "
                     "Keep at least 80% of source characters when the summed per-shot max_chars allow it; "
                     "each timed source row includes max_chars (fast-pace hard cap) and sayable_sec — never exceed max_chars. "
+                    "Target about 85%–95% of each shot's max_chars (a little under the hard cap beats overshooting). "
                     "Fit each elapsed shot (4.4 units/sec preferred, up to 5.6 for a brisk source). "
                     "When a spoken line has multiple sentence or clause pauses, "
                     "leave comfortable tail headroom so the last one or two characters finish cleanly before the cut. "
@@ -2799,10 +2946,43 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                 prior_exhausted = response.get("facts_exhausted")
                 prior_reason = response.get("density_reason")
                 prior_attempts = history[:-1]
-                text, density = _vo_draft(
-                    plan, response, inputs, rules, source_chars, film=film,
-                    repeated_density_failure=_prior_vo_density_failure(prior_attempts),
-                    prior_density_shown=_prior_density_shown(prior_attempts))
+                try:
+                    text, density = _vo_draft(
+                        plan, response, inputs, rules, source_chars, film=film,
+                        repeated_density_failure=_prior_vo_density_failure(prior_attempts),
+                        prior_density_shown=_prior_density_shown(prior_attempts))
+                except StageFailure as draft_exc:
+                    # Sparse speech_budget overflows: micro-trim those shots instead of
+                    # rewriting the whole film and re-breaking already-good lines.
+                    trim_limits = _eligible_speech_budget_trim(draft_exc, response, base["shots"])
+                    if trim_limits is None:
+                        raise
+                    response, trim_evidence = _targeted_speech_budget_trim(
+                        film, response, base["shots"], inputs, rules, trim_limits,
+                        provider=provider, opener=opener, binding=binding)
+                    original = read_strict_json(bound_raw_path(film, evidence))
+                    raw = save_raw(
+                        film, "FILM", uuid4().hex, "vo-adapt", response,
+                        trim_evidence.get("provider") or evidence["provider"],
+                        {**original.get("inputs", {}),
+                         "speech_budget_trim": trim_evidence.get("raw"),
+                         "trimmed_shot_ids": [item["id"] for item in trim_limits]},
+                    )
+                    evidence = {
+                        "provider": trim_evidence.get("provider") or evidence["provider"],
+                        "raw": raw,
+                    }
+                    record["adaptation"] = evidence
+                    record["speech_budget_trim"] = {
+                        "trimmed_shot_ids": [item["id"] for item in trim_limits],
+                        "attempts": trim_evidence.get("attempts"),
+                        "raw": trim_evidence.get("raw"),
+                    }
+                    plan = deepcopy(base)
+                    text, density = _vo_draft(
+                        plan, response, inputs, rules, source_chars, film=film,
+                        repeated_density_failure=_prior_vo_density_failure(prior_attempts),
+                        prior_density_shown=_prior_density_shown(prior_attempts))
                 if (response.get("facts_exhausted") is not prior_exhausted
                         or response.get("density_reason") != prior_reason):
                     # The saved raw response is what later gates replay. Keep it aligned

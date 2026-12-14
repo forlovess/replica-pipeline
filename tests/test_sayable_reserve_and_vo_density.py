@@ -120,6 +120,7 @@ class VoDensityFloorTests(unittest.TestCase):
         self.assertTrue(any("looped_claims" in item for item in looped))
 
     def test_budget_constrained_floor_passes_field_ratio_but_keeps_hard_floor(self) -> None:
+        self.assertAlmostEqual(pipeline.VO_DENSITY_BUDGET_RELIEF, 0.85)
         # Brown bucket FAIL site: budget_cap/source≈0.78 < 0.80, remake 0.77.
         bucket = {
             "source_chars": 122,
@@ -136,16 +137,21 @@ class VoDensityFloorTests(unittest.TestCase):
         self.assertLess(floor, 0.80)
         self.assertGreaterEqual(floor, 0.55)
 
-        # Letter-bag class: physical cap ~0.73, remake 0.77 still OK; 0.50 hard-fails.
+        # Letter-bag site: budget_cap/source=0.70 → floor 0.595; remake 0.63 passes, 0.50 hard-fails.
         letter = {
             "source_chars": 201,
-            "remake_chars": 155,
-            "ratio": 155 / 201,
-            "budget_cap_chars": 147,
+            "remake_chars": 127,  # 0.6318
+            "ratio": 127 / 201,
+            "budget_cap_chars": int(201 * 0.70),
             "facts_exhausted": False,
             "looped_claims": False,
         }
+        budget_ratio = letter["budget_cap_chars"] / letter["source_chars"]
+        self.assertLess(budget_ratio, 0.80)
         self.assertEqual(pipeline.vo_density_errors(letter), [])
+        floor, constrained = pipeline.effective_vo_density_floor(letter)
+        self.assertTrue(constrained)
+        self.assertAlmostEqual(floor, max(0.55, budget_ratio * 0.85), places=4)
         collapsed = {
             **letter,
             "remake_chars": 100,
@@ -423,6 +429,139 @@ class SparseFactsExhaustionTests(unittest.TestCase):
         kept = shot_review.demote_hands_only_limb_presenter(face)
         self.assertEqual(kept["verdict"], "FAIL")
         self.assertEqual([item["check"] for item in kept["blocking_issues"]], ["added_presenter"])
+
+
+def _shot_row(sid: str, sec: float, line: str) -> dict:
+    return {"id": sid, "t0": 0.0, "t1": sec, "sec": sec, "spoken": line,
+            "clause_mapping": [{
+                "source_clause": line, "remake_clause": line, "status": "kept", "reason": "",
+            }]}
+
+
+def _vo_shot(sid: str, spoken: str, *, hook: str = "") -> dict:
+    return {
+        "id": sid, "spoken": spoken, "hook": hook or spoken[:4], "hook_reason": "",
+        "role": "HOST",
+        "clause_mapping": [{
+            "source_clause": spoken, "remake_clause": spoken, "status": "kept", "reason": "",
+        }],
+    }
+
+
+class SpeechBudgetTargetedTrimTests(unittest.TestCase):
+    def test_letter_only_s15_overflow_triggers_trim_and_preserves_others(self) -> None:
+        # Desensitized letter-bag shape: 19 shots, only S15 over budget (18 > 13).
+        secs = [
+            2.933333, 1.05, 1.116667, 2.416667, 0.833333, 2.033333, 1.15, 1.583333, 1.15,
+            1.483333, 2.033333, 1.416667, 0.75, 1.516667, 3.433333, 1.516667, 0.616667, 5.9, 1.95,
+        ]
+        plan_rows = []
+        shots = []
+        sources = []
+        for i, sec in enumerate(secs, 1):
+            sid = f"S{i:02d}"
+            max_chars = shot_max_speech_chars(sec)
+            line = "啊" * max(1, max_chars - 1)
+            if sid == "S15":
+                line = "啊" * 18  # field overflow: max_chars=13
+            plan_rows.append(_shot_row(sid, sec, line))
+            shots.append(_vo_shot(sid, line, hook=line[:2]))
+            sources.append(line)
+        response = {"shots": shots, "facts_exhausted": False, "density_reason": ""}
+        limits = automation._speech_budget_overflow_limits(shots, plan_rows)
+        self.assertEqual([item["id"] for item in limits], ["S15"])
+        self.assertGreaterEqual(limits[0]["overflow_chars"], 5)
+        exc = automation.StageFailure(limits[0]["fix"], "speech_budget")
+        self.assertEqual(
+            [item["id"] for item in automation._eligible_speech_budget_trim(exc, response, plan_rows)],
+            ["S15"],
+        )
+
+        trimmed_line = "啊" * shot_max_speech_chars(secs[14])
+        trimmed = {
+            "shots": [_vo_shot("S15", trimmed_line)],
+            "facts_exhausted": False,
+            "density_reason": "",
+        }
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            (film / "qa").mkdir(parents=True)
+            with patch.object(automation, "ask", return_value=(trimmed, {"provider": "codex:test", "raw": {"path": "x"}})) as ask:
+                out, evidence = automation._targeted_speech_budget_trim(
+                    film, response, plan_rows, sources, {"allowed_claims": ["粉格包"]},
+                    limits, provider="auto", opener=None, binding={"review_kind": "vo-adapt"},
+                )
+        self.assertEqual(ask.call_count, 1)
+        self.assertEqual(ask.call_args.args[2], "vo-adapt-trim")
+        prompt = ask.call_args.args[4]
+        self.assertIn("85%", prompt)
+        self.assertIn("95%", prompt)
+        self.assertEqual(evidence["trimmed_shot_ids"], ["S15"])
+        self.assertEqual(len(out["shots"]), 19)
+        for idx, (before, after) in enumerate(zip(shots, out["shots"])):
+            if before["id"] == "S15":
+                self.assertEqual(after["spoken"], trimmed_line)
+                self.assertLessEqual(
+                    shot_speech_budget_feedback("S15", secs[14], after["spoken"])["overflow_chars"], 0
+                )
+            else:
+                self.assertEqual(after, before)
+                self.assertEqual(after["clause_mapping"], before["clause_mapping"])
+
+    def test_bucket_only_s02_overflow_trims_to_budget(self) -> None:
+        secs = [6.583333, 6.583333, 7.291667, 4.45875]
+        plan_rows, shots, sources = [], [], []
+        for i, sec in enumerate(secs, 1):
+            sid = f"S{i:02d}"
+            max_chars = shot_max_speech_chars(sec)
+            line = "啊" * max(1, max_chars - 1)
+            if sid == "S02":
+                line = "啊" * 31  # field overflow vs max_chars=25
+            plan_rows.append(_shot_row(sid, sec, line))
+            shots.append(_vo_shot(sid, line))
+            sources.append(line)
+        response = {"shots": shots, "facts_exhausted": False, "density_reason": ""}
+        limits = automation._speech_budget_overflow_limits(shots, plan_rows)
+        self.assertEqual([item["id"] for item in limits], ["S02"])
+        exc = automation.StageFailure(limits[0]["fix"], "speech_budget")
+        self.assertIsNotNone(automation._eligible_speech_budget_trim(exc, response, plan_rows))
+
+        fitted = "啊" * shot_max_speech_chars(secs[1])
+        trimmed = {"shots": [_vo_shot("S02", fitted)], "facts_exhausted": False, "density_reason": ""}
+        with TemporaryDirectory() as directory:
+            film = Path(directory)
+            (film / "qa").mkdir(parents=True)
+            with patch.object(automation, "ask", return_value=(trimmed, {"provider": "codex:test", "raw": {"path": "x"}})):
+                out, _ = automation._targeted_speech_budget_trim(
+                    film, response, plan_rows, sources, {"allowed_claims": ["粉格包"]},
+                    limits, provider="auto", opener=None, binding={},
+                )
+        self.assertEqual(out["shots"][1]["spoken"], fitted)
+        self.assertEqual(out["shots"][0], shots[0])
+        self.assertEqual(out["shots"][2], shots[2])
+        self.assertEqual(out["shots"][3], shots[3])
+
+    def test_unsupported_claim_or_broad_overflow_skips_targeted_trim(self) -> None:
+        plan_rows = [_shot_row(f"S{i:02d}", 3.0, "啊" * 8) for i in range(1, 5)]
+        shots = [_vo_shot(row["id"], "啊" * 20) for row in plan_rows]  # all over budget
+        response = {"shots": shots, "facts_exhausted": False, "density_reason": ""}
+        claim = automation.StageFailure(
+            "unsupported claim", "unsupported_claim", "speech_budget",
+            evidence={"blocking_issues": [
+                {"check": "unsupported_claim", "evidence": "x"},
+                {"check": "speech_budget", "evidence": "S02 over"},
+            ]},
+        )
+        self.assertIsNone(automation._eligible_speech_budget_trim(claim, response, plan_rows))
+
+        structure = automation.StageFailure("structure_match=false", "beat_structure")
+        self.assertIsNone(automation._eligible_speech_budget_trim(structure, response, plan_rows))
+
+        # Broad overflow: 4/4 shots (>3 and >35%) must not take the micro-trim path.
+        broad = automation.StageFailure("many over", "speech_budget")
+        limits = automation._speech_budget_overflow_limits(shots, plan_rows)
+        self.assertEqual(len(limits), 4)
+        self.assertIsNone(automation._eligible_speech_budget_trim(broad, response, plan_rows))
 
 
 if __name__ == "__main__":
