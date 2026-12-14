@@ -564,5 +564,98 @@ class SpeechBudgetTargetedTrimTests(unittest.TestCase):
         self.assertIsNone(automation._eligible_speech_budget_trim(broad, response, plan_rows))
 
 
+class VoDensitySoftPassTests(unittest.TestCase):
+    def test_last_attempt_mild_under_floor_soft_passes_with_warning(self) -> None:
+        source = "啊" * 40
+        remake = "粉格包" + "呀" * 22  # 25/40 = 0.625 (>=0.55, <0.80)
+        plan, response, rules = _near_floor_draft(remake, source)
+        with self.assertRaisesRegex(automation.StageFailure, r"vo-density: remake/source="):
+            automation._vo_draft(plan, response, [source], rules, len(source))
+
+        text, density = automation._vo_draft(
+            {"shots": [dict(plan["shots"][0])]}, response, [source], rules, len(source),
+            density_soft_pass=True,
+        )
+        self.assertIn("S01:", text)
+        self.assertTrue(density.get("soft_pass"))
+        self.assertIn("vo_density_soft_warning", density)
+        self.assertIn("vo-density:", density["vo_density_soft_warning"])
+        self.assertGreaterEqual(
+            pipeline.displayed_density_ratio(density["ratio"]), pipeline.VO_DENSITY_HARD_FLOOR
+        )
+        self.assertLess(
+            pipeline.displayed_density_ratio(density["ratio"]), pipeline.VO_DENSITY_FLOOR
+        )
+
+    def test_hard_floor_still_blocks_even_with_soft_pass(self) -> None:
+        source = "啊" * 40
+        remake = "粉格包" + "呀" * 17  # 20/40 = 0.50
+        plan, response, rules = _near_floor_draft(remake, source)
+        with self.assertRaisesRegex(automation.StageFailure, r"0\.55 hard floor"):
+            automation._vo_draft(
+                plan, response, [source], rules, len(source), density_soft_pass=True,
+            )
+        self.assertFalse(response.get("facts_exhausted"))
+
+
+class DryrunStage45GuardTests(unittest.TestCase):
+    def test_stop_after_stage_rejects_stage_4_and_5(self) -> None:
+        from replica_pipeline import dryrun_stage1_to_3 as dryrun
+
+        self.assertEqual(dryrun.assert_stop_after_stage(3), 3)
+        with self.assertRaises(ValueError):
+            dryrun.assert_stop_after_stage(4)
+        with self.assertRaises(ValueError):
+            dryrun.assert_stop_after_stage(5)
+
+    def test_hard_guards_block_make_stills_and_h3_generate(self) -> None:
+        from replica_pipeline import dryrun_stage1_to_3 as dryrun
+        from replica_pipeline import h3_submit
+
+        previous = dryrun.install_stage45_hard_guards()
+        try:
+            with self.assertRaises(dryrun.Stage45HardGuardError):
+                automation.make_stills(Path("/tmp/no-film"))
+            with self.assertRaises(dryrun.Stage45HardGuardError):
+                automation.generate(Path("/tmp/no-film"))
+            with self.assertRaises(dryrun.Stage45HardGuardError):
+                h3_submit.generate(Path("/tmp/no-film"))
+            calls = {"stills": 0, "h3": 0}
+
+            def counting_stills(*_a, **_k):
+                calls["stills"] += 1
+                raise AssertionError("make_stills should not run")
+
+            def counting_h3(*_a, **_k):
+                calls["h3"] += 1
+                raise AssertionError("H3 generate should not run")
+
+            dryrun.restore_stage45_hard_guards(previous)
+            previous = dryrun.install_stage45_hard_guards(
+                make_stills=counting_stills, generate=counting_h3,
+            )
+            with TemporaryDirectory() as directory:
+                film = Path(directory)
+                (film / "qa").mkdir()
+                with patch.object(
+                    automation, "autorun", return_value={"verdict": "PASS", "stages": {}}
+                ) as autorun:
+                    result = automation.autorun(film, through_stage=3, assemble=False)
+                self.assertEqual(result["verdict"], "PASS")
+                self.assertEqual(autorun.call_args.kwargs.get("through_stage"), 3)
+                self.assertEqual(calls["stills"], 0)
+                self.assertEqual(calls["h3"], 0)
+                with self.assertRaises(AssertionError):
+                    automation.make_stills(film)
+                with self.assertRaises(AssertionError):
+                    automation.generate(film)
+                with self.assertRaises(AssertionError):
+                    h3_submit.generate(film)
+                self.assertEqual(calls["stills"], 1)
+                self.assertEqual(calls["h3"], 2)
+        finally:
+            dryrun.restore_stage45_hard_guards(previous)
+
+
 if __name__ == "__main__":
     unittest.main()

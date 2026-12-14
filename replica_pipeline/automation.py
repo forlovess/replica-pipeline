@@ -1627,10 +1627,25 @@ def _presenter_outfit_text(rules: dict, film: Path | None = None) -> str:
     return outfit.strip() if isinstance(outfit, str) else ""
 
 
+def _density_errors_soft_passable(errors: list[str], density: dict) -> bool:
+    """True when density findings are mild under-floor only (no hard floor / loops)."""
+    if not errors:
+        return False
+    if any("hard floor" in item or "looped_claims" in item for item in errors):
+        return False
+    if not all("vo-density:" in item for item in errors):
+        return False
+    src = density.get("source_chars") or 0
+    rem = density.get("remake_chars") or 0
+    if type(src) not in (int, float) or type(rem) not in (int, float) or src <= 0:
+        return False
+    return pipeline.displayed_density_ratio(rem / src) >= pipeline.VO_DENSITY_HARD_FLOOR
+
+
 def _vo_draft(plan: dict, response: dict, inputs: list[str], rules: dict, source_chars: int,
               *, policy: dict | None = None, repeated_density_failure: bool = False,
               prior_density_shown: list[float] | None = None, film: Path | None = None,
-              check_wardrobe: bool = True) -> tuple[str, dict]:
+              check_wardrobe: bool = True, density_soft_pass: bool = False) -> tuple[str, dict]:
     rows, proposed = plan["shots"], response["shots"]
     if (not isinstance(proposed, list) or len(proposed) != len(rows)
             or type(response["facts_exhausted"]) is not bool or not isinstance(response["density_reason"], str)
@@ -1744,6 +1759,15 @@ def _vo_draft(plan: dict, response: dict, inputs: list[str], rules: dict, source
                 density["facts_exhausted"] = True
                 density["reason"] = reason
                 errors = []
+    # Last-attempt / recovery soft-pass: keep delivery moving when density is only
+    # slightly under the floor (>= 0.55) and no hard collapse/loop findings remain.
+    if errors and density_soft_pass and _density_errors_soft_passable(errors, density):
+        warning = "; ".join(errors)
+        density["vo_density_soft_warning"] = warning
+        density["soft_pass"] = True
+        if not density.get("reason"):
+            density["reason"] = f"vo_density_soft_warning: {warning}"
+        errors = []
     if errors:
         try:
             from .observability import format_stage2_suffix, stage2_density_detail
@@ -2946,11 +2970,19 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                 prior_exhausted = response.get("facts_exhausted")
                 prior_reason = response.get("density_reason")
                 prior_attempts = history[:-1]
+                # Soft-pass mild density under-floor on the final content attempt /
+                # content-recovery pass (hard floor 0.55 and claim loops still fail).
+                content_attempts = sum(
+                    1 for item in history
+                    if item.get("context_sha256") == context_sha256 and not item.get("format_retry")
+                )
+                soft_pass = bool(content_recovery) or content_attempts >= VO_ATTEMPTS
                 try:
                     text, density = _vo_draft(
                         plan, response, inputs, rules, source_chars, film=film,
                         repeated_density_failure=_prior_vo_density_failure(prior_attempts),
-                        prior_density_shown=_prior_density_shown(prior_attempts))
+                        prior_density_shown=_prior_density_shown(prior_attempts),
+                        density_soft_pass=soft_pass)
                 except StageFailure as draft_exc:
                     # Sparse speech_budget overflows: micro-trim those shots instead of
                     # rewriting the whole film and re-breaking already-good lines.
@@ -2982,7 +3014,10 @@ def vo_adapt(film: Path, *, provider: str = "auto") -> dict:
                     text, density = _vo_draft(
                         plan, response, inputs, rules, source_chars, film=film,
                         repeated_density_failure=_prior_vo_density_failure(prior_attempts),
-                        prior_density_shown=_prior_density_shown(prior_attempts))
+                        prior_density_shown=_prior_density_shown(prior_attempts),
+                        density_soft_pass=soft_pass)
+                if density.get("vo_density_soft_warning"):
+                    record["vo_density_soft_warning"] = density["vo_density_soft_warning"]
                 if (response.get("facts_exhausted") is not prior_exhausted
                         or response.get("density_reason") != prior_reason):
                     # The saved raw response is what later gates replay. Keep it aligned
