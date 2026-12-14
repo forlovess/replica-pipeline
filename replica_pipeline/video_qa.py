@@ -92,41 +92,54 @@ def extract_video_jpeg(source: Path, destination: Path, *, at: float | None = No
 
 
 def ffprobe_duration(path: Path) -> float:
-    out = subprocess.check_output(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "csv=p=0",
-            str(path),
-        ],
-        text=True,
-    ).strip()
+    try:
+        from .artifact_io import require_media
+        from .observability import record_tool_failure
+    except ImportError:
+        from artifact_io import require_media  # type: ignore
+        from observability import record_tool_failure  # type: ignore
+    cmd = [
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "csv=p=0", str(path),
+    ]
+    require_media(path, cmd=cmd)
+    try:
+        out = subprocess.check_output(cmd, text=True, stderr=subprocess.PIPE).strip()
+    except subprocess.CalledProcessError as exc:
+        record_tool_failure(cmd, exc.returncode, exc.stderr or exc.output, [path])
+        raise
     return float(out)
 
 
 def audio_db_bins(path: Path, *, bin_ms: int = 50) -> list[float]:
     """Return mono 16kHz RMS dBFS per bin_ms window for a video or audio file."""
-    raw = subprocess.check_output(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-i",
-            str(path),
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-f",
-            "s16le",
-            "-",
-        ]
-    )
+    try:
+        from .artifact_io import require_media
+        from .observability import record_tool_failure
+    except ImportError:
+        from artifact_io import require_media  # type: ignore
+        from observability import record_tool_failure  # type: ignore
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-i",
+        str(path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-f",
+        "s16le",
+        "-",
+    ]
+    require_media(path, cmd=cmd)
+    try:
+        raw = subprocess.check_output(cmd, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as exc:
+        record_tool_failure(cmd, exc.returncode, exc.stderr or exc.output, [path])
+        raise
     win = max(160, int(16000 * bin_ms / 1000))
     n = len(raw) // 2
     samples = struct.unpack(f"<{n}h", raw[: n * 2])

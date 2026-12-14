@@ -1158,6 +1158,7 @@ class ScriptReplicationTests(unittest.TestCase):
         windows = '[{"start":0,"duration":3,"speech":0.9,"whispering":0,"singing":0,"shout":0,"music":0}]'
         with TemporaryDirectory() as directory:
             video = Path(directory) / "short.mp4"
+            video.write_bytes(b"not-empty-media")
             with patch.object(asr_verify, "has_audio_stream", return_value=True), \
                     patch.object(asr_verify, "audio_db_bins", return_value=[-20] * 12), \
                     patch.object(asr_verify, "_sound_classifier", return_value="sound-analyzer"), \

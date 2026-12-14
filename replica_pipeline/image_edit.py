@@ -95,11 +95,20 @@ def _codex_edit(images: list[Path], prompt: str, destination: Path) -> tuple[dic
         started = time.time()
         error = ""
         try:
+            from .artifact_io import require_media
+            from .observability import record_tool_failure
+        except ImportError:
+            from artifact_io import require_media  # type: ignore
+            from observability import record_tool_failure  # type: ignore
+        for image in images:
+            require_media(image, cmd=cmd)
+        try:
             result = subprocess.run(cmd, input=instruction + prompt, capture_output=True,
                                     encoding="utf-8", errors="replace", timeout=IMAGE_TIMEOUT)
             stdout = result.stdout
             if result.returncode:
-                error = f"failed (rc={result.returncode}): {result.stderr.strip()[-400:]}"
+                recorded = record_tool_failure(cmd, result.returncode, result.stderr, images)
+                error = f"failed (rc={result.returncode}): {recorded['stderr_tail']}"
         except subprocess.TimeoutExpired as exc:
             stdout = exc.stdout
             error = f"timed out after {IMAGE_TIMEOUT}s"
@@ -134,12 +143,25 @@ def _codex_edit(images: list[Path], prompt: str, destination: Path) -> tuple[dic
         copy = work / f"generated{path.suffix.lower()}"
         try:
             shutil.copyfile(path, copy)
-            decoded = subprocess.run(
-                ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-abort_on", "empty_output",
-                 "-f", "image2", "-pattern_type", "none", "-i", str(copy), "-map", "0:v:0",
-                 "-frames:v", "1", "-f", "null", "-"], capture_output=True, timeout=30)
+            decode_cmd = [
+                "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-abort_on", "empty_output",
+                "-f", "image2", "-pattern_type", "none", "-i", str(copy), "-map", "0:v:0",
+                "-frames:v", "1", "-f", "null", "-",
+            ]
+            try:
+                from .artifact_io import require_media
+                from .observability import record_tool_failure
+            except ImportError:
+                from artifact_io import require_media  # type: ignore
+                from observability import record_tool_failure  # type: ignore
+            require_media(copy, cmd=decode_cmd)
+            decoded = subprocess.run(decode_cmd, capture_output=True, timeout=30)
             if decoded.returncode:
-                raise CodexImageError(f"could not decode {path}", evidence)
+                stderr = decoded.stderr.decode("utf-8", "replace") if isinstance(decoded.stderr, bytes) else (decoded.stderr or "")
+                recorded = record_tool_failure(decode_cmd, decoded.returncode, stderr, [copy])
+                raise CodexImageError(
+                    f"could not decode {path}: stderr={recorded['stderr_tail']}", evidence,
+                )
             digest = file_sha256(copy)
             shutil.copyfile(copy, destination)
         except (OSError, subprocess.SubprocessError) as exc:

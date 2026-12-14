@@ -31,22 +31,25 @@ VALID_ENGINES = ("auto", "demucs", "audio-separator", "center-cancel")
 
 
 def probe_audio_stream(media_path: Path) -> dict[str, Any]:
+
     """Return first audio stream properties or {'has_audio': False}."""
-    out = subprocess.check_output(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "stream=channels,sample_rate:format=duration",
-            "-of",
-            "json",
-            str(media_path),
-        ],
-        text=True,
-    )
+    cmd = [
+        "ffprobe", "-v", "error", "-select_streams", "a:0",
+        "-show_entries", "stream=channels,sample_rate:format=duration",
+        "-of", "json", str(media_path),
+    ]
+    try:
+        from .artifact_io import require_media
+        from .observability import record_tool_failure
+    except ImportError:
+        from artifact_io import require_media  # type: ignore
+        from observability import record_tool_failure  # type: ignore
+    require_media(media_path, cmd=cmd)
+    try:
+        out = subprocess.check_output(cmd, text=True, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as exc:
+        record_tool_failure(cmd, exc.returncode, exc.stderr or exc.output, [media_path])
+        raise
     info = json.loads(out)
     streams = info.get("streams") or []
     if not streams:
@@ -159,25 +162,22 @@ def evaluate_bgm_track(
 
 def _extract_source_wav(source: Path, out_wav: Path) -> None:
     out_wav.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-v",
-            "error",
-            "-i",
-            str(source),
-            "-vn",
-            "-ac",
-            "2",
-            "-ar",
-            "44100",
-            "-c:a",
-            "pcm_s16le",
-            str(out_wav),
-        ],
-        check=True,
-    )
+    cmd = [
+        "ffmpeg", "-y", "-v", "error", "-i", str(source),
+        "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", str(out_wav),
+    ]
+    try:
+        from .artifact_io import require_media
+        from .observability import record_tool_failure
+    except ImportError:
+        from artifact_io import require_media  # type: ignore
+        from observability import record_tool_failure  # type: ignore
+    require_media(source, cmd=cmd)
+    try:
+        subprocess.run(cmd, check=True, stderr=subprocess.PIPE, text=True)
+    except subprocess.CalledProcessError as exc:
+        record_tool_failure(cmd, exc.returncode, exc.stderr, [source, out_wav])
+        raise
 
 
 def _normalize_stereo_wav(src_wav: Path, dest_wav: Path) -> None:
@@ -211,10 +211,20 @@ def _separate_with_demucs(
 ) -> tuple[Path, Path]:
     sep_out = work_dir / "demucs_out"
     sep_out.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [*cmd_prefix, "--two-stems=vocals", "-n", model, "-o", str(sep_out), str(src_wav)],
-        check=True,
-    )
+    cmd = [*cmd_prefix, "--two-stems=vocals", "-n", model, "-o", str(sep_out), str(src_wav)]
+    try:
+        from .artifact_io import require_media
+        from .observability import record_tool_failure
+    except ImportError:
+        from artifact_io import require_media  # type: ignore
+        from observability import record_tool_failure  # type: ignore
+    require_media(src_wav, cmd=cmd)
+    try:
+        subprocess.run(cmd, check=True, stderr=subprocess.PIPE, text=True)
+    except subprocess.CalledProcessError as exc:
+        record_tool_failure(cmd, exc.returncode, exc.stderr, [src_wav])
+        raise
+
     vocals = next(sep_out.rglob("vocals.wav"), None)
     no_vocals = next(sep_out.rglob("no_vocals.wav"), None)
     if not vocals or not no_vocals:

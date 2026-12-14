@@ -118,8 +118,70 @@ def _rollup_still_usage(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return rollup.as_dict()
 
 
+def _stamp_row(row: dict[str, Any]) -> None:
+    try:
+        from . import observability
+    except ImportError:
+        import observability  # type: ignore
+    if str(row.get("status") or "") == "pending":
+        return
+    row.setdefault("recorded_at", observability.iso_now())
+    row.setdefault("git_commit", observability.git_head_short())
+    row.setdefault("result_generation", "latest")
+    film = row.get("film")
+    if film:
+        try:
+            observed = observability.film_observation(Path(film))
+        except Exception:
+            observed = {}
+        for key, value in observed.items():
+            if row.get(key) in (None, "", {}, []):
+                row[key] = value
+            else:
+                row.setdefault(key, value)
+    usage = row.get("still_usage") if isinstance(row.get("still_usage"), dict) else {}
+    if int(usage.get("calls") or 0) and not int(row.get("still_calls") or 0):
+        row["still_calls"] = int(usage["calls"])
+        row["still_failed_calls"] = int(usage.get("failed_calls") or 0)
+        row["still_retry_calls"] = int(usage.get("retry_calls") or 0)
+        row["still_estimated_cost_yuan"] = usage.get("estimated_cost_yuan", row.get("still_estimated_cost_yuan"))
+    h3 = row.get("h3_usage") if isinstance(row.get("h3_usage"), dict) else {}
+    if h3 and not int(row.get("h3_calls") or 0):
+        row["h3_calls"] = int(h3.get("api_submit_count") or 0)
+        row["h3_retry_calls"] = int(h3.get("transport_retry_count") or 0) + int(h3.get("business_qc_retry_count") or 0)
+        row["h3_estimated_cost_yuan"] = h3.get("estimated_cost_yuan", row.get("h3_estimated_cost_yuan", "N/A"))
+    if str(row.get("status") or "") == "FAIL" and not row.get("root_cause"):
+
+        row["root_cause"] = row.get("reason") or row.get("stop_reason") or ""
+    if row.get("failure_stage") and not row.get("failed_stage"):
+        row["failed_stage"] = row.get("failure_stage")
+
+
+def _write_fail_diagnostics(out_dir: Path, rows: list[dict[str, Any]]) -> None:
+    try:
+        from . import observability
+    except ImportError:
+        import observability  # type: ignore
+    for row in rows:
+        if str(row.get("status") or "") != "FAIL" or not row.get("film"):
+            continue
+        try:
+            path = observability.write_diagnostics(Path(row["film"]), row, batch_dir=out_dir,
+                                                   stderr_tail=str(row.get("stderr_tail") or ""))
+            row["diagnostics_path"] = str(path)
+        except Exception:
+            pass
+
+
 def _write_reports(out_dir: Path, rows: list[dict[str, Any]], *, started: float) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        from . import observability
+    except ImportError:
+        import observability  # type: ignore
+    for row in rows:
+        _stamp_row(row)
+    _write_fail_diagnostics(out_dir, rows)
     h3_usage = _rollup_h3_usage(rows)
     still_usage = _rollup_still_usage(rows)
     skipped = sum(1 for row in rows if str(row.get("status", "")).startswith("SKIPPED"))
@@ -144,6 +206,8 @@ def _write_reports(out_dir: Path, rows: list[dict[str, Any]], *, started: float)
         "h3_mode": h3_usage.get("h3_mode"),
         "h3_usage": h3_usage,
         "still_usage": still_usage,
+        "git_commit": observability.git_head_short(),
+        "recorded_at": observability.iso_now(),
         "films": rows,
     }
     json_text = h3_submit.redact_secrets(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
@@ -167,24 +231,76 @@ def _write_reports(out_dir: Path, rows: list[dict[str, Any]], *, started: float)
         f"- still_calls: {still_usage.get('calls', 0)}",
         f"- still_failed_calls: {still_usage.get('failed_calls', 0)}",
         f"- still_estimated_cost_yuan: {still_cost}",
+        f"- git_commit: {summary['git_commit']}",
+        f"- recorded_at: {summary['recorded_at']}",
         "",
-        "| film | status | elapsed_sec | stage | reason | export | h3_best_effort |",
-        "| --- | --- | ---: | --- | --- | --- | --- |",
+        "| film | status | generation | recorded_at | git | elapsed_sec | stage | root_cause | export | h3_best_effort |",
+        "| --- | --- | --- | --- | --- | ---: | --- | --- | --- | --- |",
     ]
     for row in rows:
         best = row.get("h3_best_effort_shots") or []
+        cause = row.get("root_cause") or row.get("reason") or ""
         lines.append(
-            "| {film} | {status} | {elapsed_sec} | {stage} | {reason} | {export} | {best} |".format(
+            "| {film} | {status} | {generation} | {recorded_at} | {git} | {elapsed_sec} | {stage} | {reason} | {export} | {best} |".format(
                 film=row.get("film", ""),
                 status=row.get("status", ""),
+                generation=row.get("result_generation") or "",
+                recorded_at=row.get("recorded_at") or "",
+                git=row.get("git_commit") or "",
                 elapsed_sec=row.get("elapsed_sec", ""),
-                stage=row.get("failure_stage") or row.get("stage") or "",
-                reason=(row.get("reason") or "").replace("|", "/"),
+                stage=row.get("failure_stage") or row.get("failed_stage") or row.get("stage") or "",
+                reason=str(cause).replace("|", "/").replace("\n", " ")[:240],
                 export=row.get("export") or "",
                 best=",".join(best) if best else "",
             )
         )
+    lines.extend(["", "## Observations", "",
+                   "| film | stage_timings | still_calls | first_pass | still_cost | h3_calls | h3_retries | h3_cost | vlm_calls | speech_tail |",
+                   "| --- | --- | ---: | ---: | --- | ---: | ---: | --- | ---: | --- |"])
+    for row in rows:
+        if str(row.get("status") or "") == "pending":
+            continue
+        tail = row.get("speech_tail") if isinstance(row.get("speech_tail"), dict) else {}
+        timings = row.get("stage_timings") if isinstance(row.get("stage_timings"), dict) else {}
+        timing_text = ", ".join(f"{name}:{value}" for name, value in timings.items())
+        tail_text = "trimmed={trimmed} min_pad={pad}".format(
+            trimmed=tail.get("has_trimmed_tail"),
+            pad=tail.get("min_tail_pad_sec"),
+        )
+        lines.append(
+            "| {film} | {timings} | {still_calls} | {first_pass} | {still_cost} | {h3_calls} | {h3_retries} | {h3_cost} | {vlm} | {tail} |".format(
+                film=row.get("film", ""),
+                timings=timing_text.replace("|", "/"),
+                still_calls=row.get("still_calls", ""),
+                first_pass=row.get("still_first_pass_rate", ""),
+                still_cost=row.get("still_estimated_cost_yuan", ""),
+                h3_calls=row.get("h3_calls", ""),
+                h3_retries=row.get("h3_retry_calls", ""),
+                h3_cost=row.get("h3_estimated_cost_yuan", ""),
+                vlm=row.get("vlm_calls", ""),
+                tail=tail_text,
+            )
+        )
+    if any(row.get("history") for row in rows):
+        lines.extend(["", "## History", "",
+                       "Prior resume/retry rows are listed under each film's `history`. "
+                       "The table above is the latest result only.", ""])
+        for row in rows:
+            for item in row.get("history") or []:
+                if not isinstance(item, dict):
+                    continue
+                lines.append(
+                    "- {film} prior {status} @ {when} {git} stage={stage} {reason}".format(
+                        film=row.get("film", ""),
+                        status=item.get("status") or "",
+                        when=item.get("recorded_at") or "",
+                        git=item.get("git_commit") or "",
+                        stage=item.get("failure_stage") or "",
+                        reason=str(item.get("root_cause") or item.get("reason") or "").replace("\n", " ")[:180],
+                    )
+                )
     md = h3_submit.redact_secrets("\n".join(lines) + "\n")
+
     artifact_io.atomic_write_text(out_dir / BATCH_REPORT_MD, md)
     return summary
 
@@ -454,8 +570,18 @@ def _fill_row_from_result(row: dict[str, Any], film: Path, result: dict[str, Any
     row["verdict"] = result.get("verdict")
     row["status"] = "PASS" if result.get("verdict") == "PASS" else "FAIL"
     row["failure_stage"] = result.get("failure_stage") or result.get("stage") or fallback_stage
+    row["failed_stage"] = row["failure_stage"]
     row["stage"] = row["failure_stage"]
     row["reason"] = result.get("stop_reason") or result.get("reason")
+    row["root_cause"] = result.get("root_cause") or row["reason"]
+    if result.get("attempt_trace"):
+        row["attempt_trace"] = result.get("attempt_trace")
+    if result.get("failure_detail"):
+        row["failure_detail"] = result.get("failure_detail")
+    if result.get("failure_type"):
+        row["failure_type"] = result.get("failure_type")
+    if result.get("diagnostics_path"):
+        row["diagnostics_path"] = result.get("diagnostics_path")
     row["export"] = (result.get("export")
                      or (result.get("assemble") or {}).get("export")
                      or (result.get("stages") or {}).get("6_assemble", {}).get("export"))
@@ -657,6 +783,7 @@ def batch_autorun(
             through_stage=through_stage,
             report_dir=report_root,
             film_plans=film_plans,
+            prior_rows=prior_rows,
             **common,
         )
     return _batch_overlap(
@@ -665,6 +792,7 @@ def batch_autorun(
         report_dir=report_root,
         h3_batch_slots=resolved_slots,
         film_plans=film_plans,
+        prior_rows=prior_rows,
         **common,
     )
 
@@ -680,6 +808,19 @@ def _apply_skip_plan(row: dict[str, Any], plan: dict[str, Any]) -> None:
     row["elapsed_sec"] = 0.0
 
 
+def _remember_prior(row: dict[str, Any], prior_rows: dict[str, dict[str, Any]] | None) -> None:
+    if not prior_rows or row.get("history"):
+        return
+    try:
+        from . import observability
+    except ImportError:
+        import observability  # type: ignore
+    film = str(Path(row["film"]).resolve()) if row.get("film") else ""
+    prior = prior_rows.get(film)
+    if prior:
+        row["history"] = observability.prior_history(prior)
+
+
 def _batch_serial(
     queue: list[Path],
     *,
@@ -687,6 +828,7 @@ def _batch_serial(
     through_stage: int,
     report_dir: Path | None,
     film_plans: list[dict[str, Any]] | None = None,
+    prior_rows: dict[str, dict[str, Any]] | None = None,
     **common: Any,
 ) -> dict[str, Any]:
     """Original whole-film serial queue (also used by --no-overlap-stages)."""
@@ -705,6 +847,7 @@ def _batch_serial(
         film = Path(film).resolve()
         t0 = time.time()
         row = _blank_row(film)
+        _remember_prior(row, prior_rows)
         plan = (film_plans[index] if film_plans and index < len(film_plans) else None) or {}
         action = plan.get("action")
         if action in {"skip_pass", "skip_fail"}:
@@ -743,6 +886,7 @@ def _batch_serial(
         except Exception as exc:
             row["status"] = "FAIL"
             row["reason"] = str(exc)
+            row["root_cause"] = str(exc)
             row["failure_stage"] = row["failure_stage"] or "autorun"
             row["stage"] = row["failure_stage"]
         row["elapsed_sec"] = round(time.time() - t0, 3)
@@ -772,6 +916,7 @@ def _batch_overlap(
     report_dir: Path | None,
     h3_batch_slots: int = 1,
     film_plans: list[dict[str, Any]] | None = None,
+    prior_rows: dict[str, dict[str, Any]] | None = None,
     **common: Any,
 ) -> dict[str, Any]:
     """Producer-consumer overlap: prefetch 1–4 | Stage 5 (up to h3_batch_slots) | async Stage 6.
@@ -791,6 +936,8 @@ def _batch_overlap(
     rows: list[dict[str, Any]] = [_blank_row(Path(film).resolve()) for film in queue]
     for row in rows:
         row["status"] = "pending"
+        _remember_prior(row, prior_rows)
+
     plans = list(film_plans or [{} for _ in queue])
     while len(plans) < len(queue):
         plans.append({})
@@ -862,6 +1009,8 @@ def _batch_overlap(
                     "failure_stage": result.get("failure_stage") or result.get("stage") or "4_stills",
                     "stage": result.get("failure_stage") or result.get("stage") or "4_stills",
                     "reason": result.get("stop_reason") or result.get("reason"),
+                    "root_cause": result.get("root_cause") or result.get("stop_reason") or result.get("reason"),
+                    "attempt_trace": result.get("attempt_trace"),
                     "elapsed_sec": elapsed,
                 })
             try:

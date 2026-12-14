@@ -47,20 +47,36 @@ def _demusic_command() -> list[str] | None:
     return [os.environ.get("PYTHON", "python3"), "-m", "demusic"]
 
 
+def _run_media(cmd: list[str], inputs: list[Path], **kwargs) -> subprocess.CompletedProcess:
+    try:
+        from .artifact_io import require_media
+        from .observability import record_tool_failure
+    except ImportError:
+        from artifact_io import require_media  # type: ignore
+        from observability import record_tool_failure  # type: ignore
+    for path in inputs:
+        require_media(path, cmd=cmd)
+    try:
+        return subprocess.run(cmd, check=True, stderr=subprocess.PIPE, text=True, **kwargs)
+    except subprocess.CalledProcessError as exc:
+        record_tool_failure(cmd, exc.returncode, exc.stderr, inputs)
+        raise
+
+
 def _extract_wav(video: Path, wav: Path, *, ar: int = 44100) -> None:
     wav.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
+    _run_media(
         [
             "ffmpeg", "-y", "-v", "error", "-i", str(video),
             "-vn", "-ac", "2", "-ar", str(ar), "-c:a", "pcm_s16le", str(wav),
         ],
-        check=True,
+        [video],
     )
 
 
 def _replace_audio(video: Path, audio: Path, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
+    _run_media(
         [
             "ffmpeg", "-y", "-v", "error",
             "-i", str(video), "-i", str(audio),
@@ -68,7 +84,7 @@ def _replace_audio(video: Path, audio: Path, dest: Path) -> None:
             "-c:v", "copy", "-c:a", "aac", "-ar", "48000", "-ac", "2",
             "-shortest", "-movflags", "+faststart", str(dest),
         ],
-        check=True,
+        [video, audio],
     )
 
 
@@ -174,15 +190,13 @@ def _strip_with_demucs(video: Path, dest: Path, *, model: str = "htdemucs_6s") -
             if name in tried:
                 continue
             tried.append(name)
+            demucs_cmd = [*cmd, "-n", name, "-o", str(sep_out), str(src_wav)]
             try:
-                subprocess.run(
-                    [*cmd, "-n", name, "-o", str(sep_out), str(src_wav)],
-                    check=True,
-                    timeout=900,
-                )
+                _run_media(demucs_cmd, [src_wav], timeout=900)
                 break
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
                 continue
+
         else:
             raise RuntimeError(f"demucs separation failed for models {tried}")
 

@@ -329,7 +329,16 @@ def apply_h3_best_effort(film: Path, shot: str, *, provider: str = "auto") -> di
     film = Path(film).resolve()
     selected = select_best_effort_h3_candidate(film, shot)
     if selected is None:
-        raise ValueError(f"{shot}: no mild visual-PASS H3 candidate for best-effort accept")
+        message = f"{shot}: no mild visual-PASS H3 candidate for best-effort accept"
+        try:
+            from .observability import format_attempt_trace, raw_attempts_from_film, summarize_attempts
+        except ImportError:
+            from observability import format_attempt_trace, raw_attempts_from_film, summarize_attempts  # type: ignore
+        rendered = format_attempt_trace(summarize_attempts(raw_attempts_from_film(film, shot)))
+        if rendered:
+            message = message + "\n" + rendered
+        raise ValueError(message)
+
     source_video, state, item, prior_meaning = selected
     try:
         from . import runtime_opts

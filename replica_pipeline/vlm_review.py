@@ -104,7 +104,12 @@ def _call_codex_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *,
         cmd.extend(["--output-schema", str(sp), "-o", str(op), "-"])
         res = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout)
         if res.returncode != 0 or not op.is_file():
-            detail = (res.stderr or res.stdout or "").strip()[-300:]
+            try:
+                from .observability import record_tool_failure
+            except ImportError:
+                from observability import record_tool_failure  # type: ignore
+            recorded = record_tool_failure(cmd, res.returncode or 1, res.stderr or res.stdout, images)
+            detail = recorded["stderr_tail"] or (res.stderr or res.stdout or "").strip()[-500:]
             raise RuntimeError(f"codex VLM review failed (rc={res.returncode}): {detail}")
         return json.loads(op.read_text()), f"codex:cli:{model}"
 
@@ -173,6 +178,11 @@ def _vlm_timeout(kind: str | None, row_count: int) -> int:
 def invoke_vlm(images: list[Path], prompt: str, schema: dict[str, Any], *, provider: str = "auto",
                kind: str | None = None, row_count: int = 0,
                max_tokens: int | None = None) -> tuple[dict[str, Any], str]:
+    try:
+        from .observability import note_vlm_call
+    except ImportError:
+        from observability import note_vlm_call  # type: ignore
+    note_vlm_call(images)
     chosen = _resolve_provider(provider)
     timeout = _vlm_timeout(kind, row_count)
     if chosen == "codex":

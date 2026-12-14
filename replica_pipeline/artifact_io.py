@@ -17,6 +17,69 @@ class ArtifactIntegrityError(ValueError):
     """Raised when a staged artifact fails integrity checks before publish."""
 
 
+STDERR_TAIL = 500
+MEDIA_ARTIFACT_CODE = "MEDIA_ARTIFACT_MISSING_OR_EMPTY"
+
+
+class MediaArtifactError(ArtifactIntegrityError):
+    """Missing or zero-byte media refused before ffprobe/ffmpeg."""
+
+    code = MEDIA_ARTIFACT_CODE
+
+    def __init__(self, path, *, file_exists: bool, file_size_bytes: int, stderr: str = "", cmd=None):
+        self.path = str(path)
+        self.file_exists = bool(file_exists)
+        self.file_size_bytes = int(file_size_bytes or 0)
+        self.stderr_tail = str(stderr or "")[-STDERR_TAIL:]
+        self.cmd = [str(part) for part in (cmd or [])]
+        super().__init__(
+            f"{self.code} path={self.path} file_exists={self.file_exists} "
+            f"file_size_bytes={self.file_size_bytes} stderr={self.stderr_tail}"
+        )
+
+    def as_dict(self) -> dict:
+        return {
+            "code": self.code,
+            "path": self.path,
+            "file_exists": self.file_exists,
+            "file_size_bytes": self.file_size_bytes,
+            "stderr_tail": self.stderr_tail,
+            "cmd": self.cmd,
+        }
+
+
+def media_facts(path: Path) -> dict:
+    path = Path(path)
+    exists = False
+    size = 0
+    try:
+        exists = path.is_file()
+        if exists:
+            size = int(path.stat().st_size)
+    except OSError:
+        exists = False
+        size = 0
+    return {"path": str(path), "file_exists": exists, "file_size_bytes": size}
+
+
+def require_media(path: Path, *, cmd=None, stderr: str = "") -> dict:
+    """Refuse missing or empty media before it is handed to ffprobe/ffmpeg."""
+    facts = media_facts(path)
+    if facts["file_exists"] and facts["file_size_bytes"] > 0:
+        return facts
+    note = stderr or (
+        f"{path}: No such file or directory" if not facts["file_exists"] else f"{path}: file is empty (0 bytes)"
+    )
+
+    raise MediaArtifactError(
+        path,
+        file_exists=facts["file_exists"],
+        file_size_bytes=facts["file_size_bytes"],
+        stderr=note,
+        cmd=cmd,
+    )
+
+
 def cleanup_leftover_tmps(root: Path) -> list[Path]:
     """Remove leftover ``*.tmp`` / ``*.tmp.*`` files under root (best-effort)."""
     root = Path(root)
@@ -64,28 +127,20 @@ def validate_image_file(path: Path) -> None:
 def validate_video_file(path: Path) -> None:
     """Require non-empty mp4 with a video stream and duration > 0 (ffprobe)."""
     path = Path(path)
-    if not path.is_file():
-        raise ArtifactIntegrityError(f"video missing: {path}")
+    cmd = ["ffprobe", "-v", "error", "-select_streams", "v:0",
+           "-show_entries", "stream=codec_type:format=duration", "-of", "json", str(path)]
+    require_media(path, cmd=cmd)
     try:
-        size = path.stat().st_size
-    except OSError as exc:
-        raise ArtifactIntegrityError(f"video unreadable: {exc}") from exc
-    if size <= 0:
-        raise ArtifactIntegrityError(f"video empty: {path}")
-    try:
-        probe = subprocess.check_output(
-            [
-                "ffprobe", "-v", "error",
-                "-select_streams", "v:0",
-                "-show_entries", "stream=codec_type:format=duration",
-                "-of", "json",
-                str(path),
-            ],
-            text=True,
-            timeout=30,
-        )
+        probe = subprocess.check_output(cmd, text=True, timeout=30, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as exc:
+        tail = str(exc.stderr or exc.output or "")[-STDERR_TAIL:]
+        raise ArtifactIntegrityError(
+            f"ffprobe failed for {path}: rc={exc.returncode} file_exists=True "
+            f"file_size_bytes={media_facts(path)['file_size_bytes']} stderr={tail}"
+        ) from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise ArtifactIntegrityError(f"ffprobe failed for {path}: {exc}") from exc
+
     # Unit-test doubles sometimes return MagicMock instead of probe text — size check is enough.
     if not isinstance(probe, str):
         return

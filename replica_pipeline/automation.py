@@ -222,6 +222,20 @@ class StageFailure(ValueError):
 class ClauseMappingFailure(StageFailure):
     """A clause mapping that cannot be parsed or matched to its text."""
 
+    def __init__(self, message: str, *categories: str, evidence: dict | None = None):
+        shot = None
+        match = re.match(r"(S\d+)\b", message or "")
+        if match:
+            shot = match.group(1)
+        detail = {
+            "failure_type": "clause_mapping",
+            "shot": shot,
+            "clause": (message or "")[:240],
+        }
+        if evidence:
+            detail.update(evidence)
+        super().__init__(message, *(categories or ("vo_adapt",)), evidence=detail)
+
 
 SPEECH_CATEGORIES = {"asr_meaning", "audio"}
 STILL_ACTION_CATEGORIES = {
@@ -1559,11 +1573,18 @@ def _vo_draft(plan: dict, response: dict, inputs: list[str], rules: dict, source
         conflicts = presenter_wardrobe_conflicts(spoken_blob, outfit)
         if conflicts:
             shown = "、".join(conflicts)
-            raise StageFailure(
+            message = (
                 f"spoken wardrobe {shown} does not match the presenter outfit"
-                + (f" ({outfit})" if outfit else ""),
-                "vo_adapt",
+                + (f" ({outfit})" if outfit else "")
             )
+            detail = {
+                "failure_type": "outfit_mismatch",
+                "shot": None,
+                "clause": shown,
+                "facts_exhausted": response.get("facts_exhausted"),
+                "root_cause": message,
+            }
+            raise StageFailure(message, "vo_adapt", evidence=detail)
     errors = pipeline.vo_density_errors(density)
     if errors and repeated_density_failure:
         spoken_blob = "\n".join(compile_shot_text(row.get("spoken") or "")["spoken"] for row in rows)
@@ -1578,7 +1599,19 @@ def _vo_draft(plan: dict, response: dict, inputs: list[str], rules: dict, source
                 density["reason"] = reason
                 errors = []
     if errors:
-        raise StageFailure("; ".join(errors), "vo_adapt")
+        try:
+            from .observability import format_stage2_suffix, stage2_density_detail
+        except ImportError:
+            from observability import format_stage2_suffix, stage2_density_detail  # type: ignore
+        shown = pipeline.displayed_density_ratio((density.get("remake_chars") or 0) / density["source_chars"]) if density.get("source_chars") else None
+        detail = stage2_density_detail(density, timings, shown_ratio=shown)
+        message = "; ".join(errors)
+        suffix = format_stage2_suffix(detail)
+        if suffix:
+            message = f"{message} | {suffix}"
+        detail["root_cause"] = message
+        raise StageFailure(message, "vo_adapt", evidence=detail)
+
     requirements = review_policy.evaluate([], vo_requirements(rows, rules, inputs), policy=policy)
     if requirements["blocking_issues"]:
         issues = requirements["blocking_issues"]
@@ -5415,6 +5448,62 @@ def _compact_still_feedback(feedback) -> str:
     return (" ".join(extras) + " " + text).strip() if extras else text
 
 
+def preserve_shot_ledgers(film: Path, report: dict) -> dict:
+    """Keep AUTORUN still/video attempt counts aligned with disk and MAKE-STILLS."""
+    try:
+        disk = _load_autorun_report(film)
+    except Exception:
+        disk = {}
+    shots = report.get("shots")
+    if not isinstance(shots, dict):
+        shots = {}
+        report["shots"] = shots
+    for sid, rec in (disk.get("shots") or {}).items():
+        if not isinstance(sid, str) or not isinstance(rec, dict):
+            continue
+        current = shots.get(sid)
+        if not isinstance(current, dict):
+            current = ensure_shot_state(report, sid)
+        for key in ("still_attempts", "video_attempts"):
+            current[key] = max(int(current.get(key) or 0), int(rec.get(key) or 0))
+    try:
+        sync_still_attempt_ledger(film, report)
+    except Exception:
+        pass
+    return report
+
+
+def _annotate_still_attempt(record: dict, decision: dict | None = None, *, tool_error: bool = False,
+                            soft: bool = False, provider: str | None = None) -> None:
+    if not isinstance(record, dict):
+        return
+    if provider:
+        record["provider"] = provider
+    elif isinstance(record.get("generation"), dict) and record["generation"].get("provider"):
+        record.setdefault("provider", record["generation"]["provider"])
+    checks = list(record.get("blocking_checks") or [])
+    if isinstance(decision, dict):
+        for item in decision.get("blocking_issues") or []:
+            if isinstance(item, dict) and item.get("check") and item["check"] not in checks:
+                checks.append(item["check"])
+        if decision.get("still_boundary_soft_pass"):
+            soft = True
+    if checks:
+        record["blocking_checks"] = checks
+    categories = record.get("failure_categories") or []
+    if tool_error or "tool_error" in categories:
+        record["tool_error"] = True
+    if soft:
+        record["boundary_soft_pass"] = True
+
+
+def _backfill_still_traces(result: dict) -> None:
+    for record in result.get("history") or []:
+        if isinstance(record, dict):
+            decision = record.get("review") if isinstance(record.get("review"), dict) else record.get("lock_evidence")
+            _annotate_still_attempt(record, decision if isinstance(decision, dict) else None)
+
+
 def sync_still_attempt_ledger(film: Path, report: dict | None = None) -> dict:
     """Align AUTORUN shots.*.still_attempts with MAKE-STILLS total_attempts / history."""
     path = film / REPORT_NAME
@@ -5960,7 +6049,12 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                 write_json(path, result)
             try:
                 options = {"parent": parent} if fresh or parent is not None else {}
-                record["generation"] = _draw_still(film, row, kind, fixes, provider=provider, **options)
+                with still_usage.retrying(retry > 0):
+                    record["generation"] = _draw_still(film, row, kind, fixes, provider=provider, **options)
+                _annotate_still_attempt(
+                    record,
+                    provider=(record.get("generation") or {}).get("provider") or provider,
+                )
                 previous_candidates[sid, kind] = {
                     "sha256": record["generation"].get("still_sha256"), "parent": parent is not None,
                     "worse": last.get("worse", 0) if parent is not None else 0,
@@ -5970,8 +6064,11 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                 return record
             except ERRORS as exc:
                 record.update(status="fail", failure_categories=["tool_error"], reason=str(exc))
-                if isinstance(exc, StageFailure) and exc.evidence is not None:
+                provider_name = provider
+                if isinstance(exc, StageFailure) and isinstance(exc.evidence, dict):
                     record["generation"] = exc.evidence
+                    provider_name = exc.evidence.get("provider") or provider
+                _annotate_still_attempt(record, tool_error=True, provider=provider_name)
                 if count[kind] >= limit or retry == STILL_TOOL_RETRIES:
                     raise StageFailure(str(exc), "tool_error") from exc
             finally:
@@ -6046,6 +6143,7 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                         if decision.get("verdict") == "PASS" and decision.get("still_boundary_soft_pass"):
                             record["lock_evidence"] = decision
                             record["status"] = "locks_pass"
+                            _annotate_still_attempt(record, decision, soft=True, provider=provider)
                             record.pop("reason", None)
                             record.pop("failure_categories", None)
                             remember(record, decision, final=False)
@@ -6054,6 +6152,7 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                                 write_json(path, result)
                             break
                         record.update(status="fail", reason=str(exc), failure_categories=exc.categories)
+                        _annotate_still_attempt(record, decision, provider=provider)
                         remember(record, decision)
                         if decision:
                             record["lock_evidence"] = decision
@@ -6225,6 +6324,7 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                                 record["status"] = "pass"
                                 record.pop("reason", None)
                                 record.pop("failure_categories", None)
+                                _annotate_still_attempt(record, decision, soft=True, provider=provider)
                                 save_review(record, decision)
                                 remember(record, decision)
                         write_json(path, result)
@@ -6236,6 +6336,7 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                     record = records.get(sid)
                     if record is not None:
                         record.update(status="fail", reason=reason, failure_categories=categories)
+                        _annotate_still_attempt(record, entry, provider=provider)
                         save_review(record, entry)
                         remember(record, entry)
                         if (sid, "first") in previous_candidates:
@@ -6344,6 +6445,7 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
     return result
 
 
+
 def _check_expected_cuts(film: Path, expected: int | None) -> None:
     if expected is not None:
         count = len(load_source_regions(film)["segments"])
@@ -6406,8 +6508,29 @@ def _run_stage(film: Path, stage: str, *, source: Path | None, kit: dict | None,
             reason = ("H3 whole-shot speech i2v failed." if result.get("speech_i2v") else
                       "Two distinct H3 takes failed on the same spoken fragment." if result.get("repeated_speech") else
                       "H3 shot stopped." if result.get("shot_stopped") else "H3 attempts exhausted.")
-            raise StageFailure(f"{result['shot']}: {reason} " + "; ".join(issues), *categories,
-                               evidence={"h3_exhaustion": result})
+            try:
+                from .observability import format_attempt_trace, raw_attempts_from_film, summarize_attempts
+            except ImportError:
+                from observability import format_attempt_trace, raw_attempts_from_film, summarize_attempts  # type: ignore
+            raw_attempts = list(failures or [])
+            if not raw_attempts:
+                raw_attempts = raw_attempts_from_film(film, result.get("shot"))
+            trace = summarize_attempts(raw_attempts)
+            message = f"{result['shot']}: {reason} " + "; ".join(str(item) for item in issues)
+            rendered = format_attempt_trace(trace)
+            if rendered:
+                message = message.rstrip() + "\n" + rendered
+            failure_type = "h3_best_effort" if result.get("h3_best_effort") else (
+                "h3_shot_stopped" if result.get("shot_stopped") else "h3_attempts_exhausted"
+            )
+            raise StageFailure(message, *categories, evidence={
+                "h3_exhaustion": result,
+                "attempt_trace": trace,
+                "root_cause": message,
+                "failure_type": failure_type,
+                "shot": result.get("shot"),
+            })
+
         if not result["complete"]:
             failed_ids = failed_shot_ids(_load_autorun_report(film))
             if failed_ids:
@@ -6646,6 +6769,7 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
     progress_token = _progress.bind(progress)
     try:
         result = _autorun_locked(
+
             film,
             source=source,
             product_kit=product_kit,
@@ -6675,7 +6799,17 @@ def autorun(film: Path, *, source: Path | None = None, product_kit: Path | None 
                 )
         except Exception:
             pass
+        if isinstance(result, dict) and str(result.get("verdict") or "").upper() == "FAIL":
+            try:
+                from .observability import write_diagnostics
+            except ImportError:
+                from observability import write_diagnostics  # type: ignore
+            try:
+                write_diagnostics(film, result)
+            except Exception:
+                pass
         return result
+
     finally:
         _progress.reset(progress_token)
 
@@ -6769,6 +6903,7 @@ def _autorun_locked(film: Path, *, source: Path | None, product_kit: Path | None
                 return failed
         start_at = 0
         bootstrap_gate_repairs = 0
+        stage_t0 = time.monotonic()
         while True:
             stage = None
             try:
@@ -6782,6 +6917,7 @@ def _autorun_locked(film: Path, *, source: Path | None, product_kit: Path | None
                     if source is not None and (film / "qa/source.json").is_file() and source_info(film)[0].resolve() != source:
                         raise StageFailure("Configured source differs from the source already prepared for this film")
                 for stage in selected[start_at:]:
+                    stage_t0 = time.monotonic()
                     stage_state = pipeline.load(film)["stages"][stage]
                     last = previous_stages.get(stage, {})
                     if stage_state["status"] == "pass":
@@ -6893,7 +7029,8 @@ def _autorun_locked(film: Path, *, source: Path | None, product_kit: Path | None
                     if pending_progress:
                         record.pop("shot")
                         record.pop("reason")
-                    record.update(status="pass", **stage_observations(film, stage))
+                    record.update(status="pass", wall_sec=round(time.monotonic() - stage_t0, 3),
+                                  **stage_observations(film, stage))
                     if stage == "4_stills" and detail:
                         record["shot_attempts"] = detail["total_attempts"]
                     if stage == "5_h3":
@@ -6914,12 +7051,27 @@ def _autorun_locked(film: Path, *, source: Path | None, product_kit: Path | None
                 categories = exc.categories if isinstance(exc, StageFailure) else [
                     "gate_error" if isinstance(exc, GateError) else "tool_error"
                 ]
+                root_cause = str(exc)
+                failure_detail = {}
+                if isinstance(exc, StageFailure) and isinstance(exc.evidence, dict):
+                    failure_detail = {
+                        key: exc.evidence.get(key) for key in (
+                            "failure_type", "attempt_trace", "ratio", "shown_ratio", "facts_exhausted",
+                            "shot", "clause", "source_chars", "remake_chars", "root_cause",
+                        ) if key in exc.evidence
+                    }
+                    root_cause = str(exc.evidence.get("root_cause") or exc)
                 failed = {**report, "verdict": "FAIL", "failure_category": categories[0],
-                          "failure_categories": categories, "reason": str(exc)}
+                          "failure_categories": categories, "reason": str(exc), "root_cause": root_cause,
+                          "failure_detail": failure_detail or None,
+                          "failure_type": failure_detail.get("failure_type"),
+                          "attempt_trace": failure_detail.get("attempt_trace")}
                 if stage is not None:
                     failed["failure_stage"] = stage
                     record = report["stages"][stage]
-                    record.update(status="fail", failure_categories=categories, reason=str(exc))
+                    record.update(status="fail", failure_categories=categories, reason=str(exc),
+                                  wall_sec=round(time.monotonic() - stage_t0, 3))
+
                     try:
                         record.update(stage_observations(film, stage))
                         if stage == "4_stills" and (film / STILL_RUN).is_file():
@@ -6935,6 +7087,7 @@ def _autorun_locked(film: Path, *, source: Path | None, product_kit: Path | None
                         progress.sync_from_report(report)
                     except Exception:
                         pass
+                preserve_shot_ledgers(film, failed)
                 write_json(path, failed)
                 if isinstance(exc, StageFailure) and (exc.evidence or {}).get("isolated"):
                     failed["stop_reason"] = "one or more shots failed"

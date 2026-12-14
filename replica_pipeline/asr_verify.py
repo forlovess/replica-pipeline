@@ -864,7 +864,15 @@ def _transcribe(film: Path, shot: str, video: Path, asr: Path, language: str) ->
                                text=True, timeout=600)
             except subprocess.CalledProcessError as exc:
                 detail = (exc.stdout or exc.stderr or "").strip() or f"exit code {exc.returncode}"
+                try:
+                    from .observability import record_tool_failure
+                except ImportError:
+                    from observability import record_tool_failure  # type: ignore
+                record_tool_failure(
+                    [hypit, "transcribe", str(video)], exc.returncode, detail[-500:], [video],
+                )
                 if attempt < 4 and "HTTP 503" in detail and re.search(r'"code"\s*:\s*"BUSY"', detail):
+
                     time.sleep(3 * (attempt + 1))
                     continue
                 raise ASRToolError(f"{shot}: hypit transcribe failed for project {project}: {detail}") from exc
@@ -913,9 +921,21 @@ def speech_activity(video: Path, video_sha: str) -> dict:
         with tempfile.TemporaryDirectory(prefix="replica-speech-") as directory:
             work = Path(directory)
             wav = work / "audio.wav"
-            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(video),
-                            "-vn", "-af", "apad=pad_dur=1.5,apad=whole_dur=3.1", "-ac", "1", "-c:a", "pcm_s16le", str(wav)],
-                           check=True, capture_output=True, timeout=30)
+            ffmpeg_cmd = ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(video),
+                          "-vn", "-af", "apad=pad_dur=1.5,apad=whole_dur=3.1", "-ac", "1", "-c:a", "pcm_s16le", str(wav)]
+            try:
+                from .artifact_io import require_media
+                from .observability import record_tool_failure
+            except ImportError:
+                from artifact_io import require_media  # type: ignore
+                from observability import record_tool_failure  # type: ignore
+            require_media(video, cmd=ffmpeg_cmd)
+            try:
+                subprocess.run(ffmpeg_cmd, check=True, capture_output=True, timeout=30)
+            except subprocess.CalledProcessError as exc:
+                stderr = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+                record_tool_failure(ffmpeg_cmd, exc.returncode, stderr, [video])
+                raise
             result = subprocess.run([str(executable), str(wav)], check=True, capture_output=True, timeout=30)
             windows = json.loads(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:

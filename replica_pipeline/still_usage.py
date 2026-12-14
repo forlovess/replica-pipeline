@@ -5,6 +5,7 @@ import json
 import math
 import os
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 try:
@@ -18,20 +19,23 @@ USAGE_NAME = "qa/STILL-USAGE.json"
 class StillUsageStats:
     """Thread-safe still-image call counters; never stores API key material."""
 
-    __slots__ = ("_lock", "provider_calls", "calls", "failed_calls")
+    __slots__ = ("_lock", "provider_calls", "calls", "failed_calls", "retry_calls")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.provider_calls: dict[str, int] = {}
         self.calls = 0
         self.failed_calls = 0
+        self.retry_calls = 0
 
-    def record_call(self, *, provider: str, ok: bool) -> None:
+    def record_call(self, *, provider: str, ok: bool, retry: bool = False) -> None:
         name = str(provider or "unknown").strip() or "unknown"
         with self._lock:
             self.calls += 1
             if not ok:
                 self.failed_calls += 1
+            if retry:
+                self.retry_calls += 1
             self.provider_calls[name] = int(self.provider_calls.get(name) or 0) + 1
 
     def merge(self, other: "StillUsageStats | dict | None") -> None:
@@ -43,6 +47,7 @@ class StillUsageStats:
         with self._lock:
             self.calls += int(data.get("calls") or 0)
             self.failed_calls += int(data.get("failed_calls") or 0)
+            self.retry_calls += int(data.get("retry_calls") or 0)
             providers = data.get("provider_calls") or data.get("providers") or {}
             if isinstance(providers, dict):
                 for key, value in providers.items():
@@ -60,6 +65,7 @@ class StillUsageStats:
                 "provider_calls": providers,
                 "calls": self.calls,
                 "failed_calls": self.failed_calls,
+                "retry_calls": self.retry_calls,
                 "estimated_cost_yuan": estimate_still_cost(calls=self.calls),
                 "unit_price": _unit_price_raw(),
                 "unit_price_per": "call",
@@ -101,8 +107,25 @@ def reset_usage_stats() -> StillUsageStats:
         return _usage_stats
 
 
-def record_call(*, provider: str, ok: bool) -> None:
-    usage_stats().record_call(provider=provider, ok=ok)
+_retry_local = threading.local()
+
+
+@contextmanager
+def retrying(active: bool = True):
+    """Mark edit_image calls inside this block as redraw retries."""
+    previous = bool(getattr(_retry_local, "on", False))
+    _retry_local.on = bool(active)
+    try:
+        yield
+    finally:
+        _retry_local.on = previous
+
+
+def record_call(*, provider: str, ok: bool, retry: bool | None = None) -> None:
+    if retry is None:
+        retry = bool(getattr(_retry_local, "on", False))
+    usage_stats().record_call(provider=provider, ok=ok, retry=bool(retry))
+
 
 
 def write_film_usage_report(film: Path, stats: dict | None = None) -> dict:
