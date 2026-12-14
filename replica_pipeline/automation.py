@@ -88,9 +88,18 @@ except ImportError:
 
 REPORT_NAME = "qa/AUTORUN.json"
 STILL_RUN = "qa/MAKE-STILLS.json"
-STILL_ATTEMPTS = 5
-STILL_HARD_CAP = STILL_ATTEMPTS + 1
+# Non-anchor still redraw budget (was 5). Anchor keeps a higher local cap.
+STILL_ATTEMPTS = 3
+STILL_HARD_CAP = 4
+STILL_ANCHOR_ATTEMPTS = 4
+STILL_ANCHOR_HARD_CAP = 5
 STILL_TOOL_RETRIES = 2
+STILL_FAIL_FUSE_THRESHOLD = 2
+STILL_FIX_TEMPLATES = {
+    "carry_pose": "Fix carry now: follow the kit worn_rule exactly; straps and hands must match the beat.",
+    "action_match": "Fix action now: match the target visual plan action only; do not invent motion or props.",
+    "shot_size": "Fix framing now: match the required shot_size with one camera step closer or farther.",
+}
 VIDEO_HARD_CAP = 5
 VO_ATTEMPTS = 3
 VO_RUN = "qa/VO-ATTEMPTS.json"
@@ -356,7 +365,7 @@ def route_shot_failure(shot_state: dict | None, failure_category: str, *, closen
             if "still_action" in used or state.get("still_rollback_used"):
                 decision["reason"] = "still action rollback already used"
                 return decision
-            if int(state.get("still_attempts") or 0) > STILL_HARD_CAP:
+            if int(state.get("still_attempts") or 0) > max(STILL_HARD_CAP, STILL_ANCHOR_HARD_CAP):
                 decision["reason"] = "still hard cap reached"
                 return decision
             decision.update(action="rollback", rollback="still_action",
@@ -4890,11 +4899,12 @@ def _draw_still(film: Path, row: dict, kind: str, feedback: str, *, provider: st
         prompt += f"At this frame use this adapted action: {replacement}. "
     if not script and (kind == "end" or sid != "S01"):
         prompt += "The last image is the generated continuity reference. Keep its presenter and wardrobe. "
-    if feedback:
-        prompt += f"Correct these findings from the previous candidate: {feedback}."
+    fixes = _compact_still_feedback(feedback) if feedback else ""
+    if fixes:
+        prompt += f"Correct these findings from the previous candidate: {fixes}."
     if parent is not None:
         prompt = ("Edit image 1. Keep the presenter, product, pose, framing, and setting. "
-                  f"Change only these findings: {feedback}")
+                  f"Change only these findings: {fixes or feedback}")
     prompt = f"{prompt.rstrip()} {beats.kit_carry_direction(row, size)}"
     still.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".image-", dir=still.parent) as directory:
@@ -5309,8 +5319,90 @@ def _write_shot_record(film: Path, shot_id: str, mutate) -> dict:
     return record
 
 
-def charge_still_attempt(film: Path, shot_id: str) -> bool:
-    """Count one still draw against the shot ledger. Missing autorun state does not impose the cross-run cap."""
+def still_fail_fuse_enabled() -> bool:
+    raw = (os.environ.get("REPLICA_STILL_FAIL_FUSE") or "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def still_attempt_budget(shot_id: str, canon_sid: str, *, rollback_used: bool = False) -> int:
+    """Per-shot redraw budget: anchor keeps 4; other shots use STILL_ATTEMPTS (3)."""
+    if shot_id == canon_sid:
+        return STILL_ANCHOR_HARD_CAP if rollback_used else STILL_ANCHOR_ATTEMPTS
+    return STILL_HARD_CAP if rollback_used else STILL_ATTEMPTS
+
+
+def _compact_still_feedback(feedback) -> str:
+    """Prefer short fixed fix templates for high-frequency redraw causes."""
+    if isinstance(feedback, list):
+        templates = []
+        for item in feedback:
+            if not isinstance(item, dict):
+                continue
+            check = str(item.get("check") or "")
+            if check in STILL_FIX_TEMPLATES and STILL_FIX_TEMPLATES[check] not in templates:
+                templates.append(STILL_FIX_TEMPLATES[check])
+        detail = json.dumps(feedback, ensure_ascii=False)
+        if templates:
+            return " ".join(templates) + " Details: " + detail
+        return detail
+    text = str(feedback or "").strip()
+    if not text:
+        return ""
+    extras = []
+    for check, template in STILL_FIX_TEMPLATES.items():
+        if check in text and template not in extras:
+            extras.append(template)
+    return (" ".join(extras) + " " + text).strip() if extras else text
+
+
+def sync_still_attempt_ledger(film: Path, report: dict | None = None) -> dict:
+    """Align AUTORUN shots.*.still_attempts with MAKE-STILLS total_attempts / history."""
+    path = film / REPORT_NAME
+    owned = report is None
+    if owned:
+        report = _load_autorun_report(film) or {"film": str(film), "shots": {}, "stages": {}}
+    totals: dict = {}
+    make_path = film / STILL_RUN
+    if make_path.is_file():
+        try:
+            make = read_strict_json(make_path)
+        except ERRORS:
+            make = {}
+        totals = make.get("total_attempts") or make.get("attempts") or {}
+        if not isinstance(totals, dict):
+            totals = {}
+        # History is the ground truth when counters lag.
+        for item in make.get("history") or []:
+            if not isinstance(item, dict):
+                continue
+            sid = item.get("shot")
+            kind = item.get("kind") or "first"
+            if not isinstance(sid, str):
+                continue
+            bucket = totals.setdefault(sid, {"first": 0, "end": 0})
+            if not isinstance(bucket, dict):
+                bucket = {"first": 0, "end": 0}
+                totals[sid] = bucket
+            key = "end" if kind == "end" else "first"
+            attempt = int(item.get("attempt") or 0)
+            bucket[key] = max(int(bucket.get(key) or 0), attempt)
+    for sid, kinds in totals.items():
+        if not isinstance(sid, str):
+            continue
+        count = 0
+        if isinstance(kinds, dict):
+            count = int(kinds.get("first") or 0) + int(kinds.get("end") or 0)
+        elif isinstance(kinds, int):
+            count = kinds
+        record = ensure_shot_state(report, sid)
+        record["still_attempts"] = max(int(record.get("still_attempts") or 0), count)
+    if owned:
+        write_json(path, report)
+    return report
+
+
+def charge_still_attempt(film: Path, shot_id: str, *, canon_sid: str | None = None) -> bool:
+    """Count one still draw against the shot ledger. Creates AUTORUN when missing so counts persist."""
     try:
         from . import runtime_opts
     except ImportError:
@@ -5318,9 +5410,24 @@ def charge_still_attempt(film: Path, shot_id: str) -> bool:
     with runtime_opts.locked_ledger(film):
         report = _load_autorun_report(film)
         if not report:
-            return True
+            report = {"film": str(film), "verdict": "RUNNING", "shots": {}, "stages": {}}
         record = ensure_shot_state(report, shot_id)
-        cap = STILL_HARD_CAP if record.get("still_rollback_used") else STILL_ATTEMPTS
+        anchor = canon_sid
+        if anchor is None:
+            try:
+                rows = read_strict_json(film / PLAN_NAME).get("shots") or []
+                person = {}
+                if (film / "qa/PERSON-LOCK.json").is_file():
+                    person = read_strict_json(film / "qa/PERSON-LOCK.json")
+                anchor = resolve_still_canon_shot_id(person if isinstance(person, dict) else {}, rows)
+            except ERRORS:
+                anchor = shot_id
+        # Ledger ceiling is the hard cap; soft STILL_ATTEMPTS is enforced by shot_limit
+        # inside make_stills, with one recovery draw allowed up to this ceiling.
+        cap = still_attempt_budget(
+            shot_id, str(anchor or shot_id),
+            rollback_used=True,
+        )
         if int(record.get("still_attempts") or 0) >= cap:
             return False
         record["still_attempts"] = int(record.get("still_attempts") or 0) + 1
@@ -5578,9 +5685,11 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
     if attempts < 1:
         raise ValueError("Still attempts must be positive")
     try:
-        from . import runtime_opts
+        from . import runtime_opts, still_usage
     except ImportError:
         import runtime_opts  # type: ignore
+        import still_usage  # type: ignore
+    still_usage.reset_usage_stats()
     workers = runtime_opts.stills_concurrency(concurrency)
     path = film / STILL_RUN
     plan_path = film / PLAN_NAME
@@ -5644,13 +5753,50 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
     extra_draws = set()
     if "attempt_limit_recoveries" in previous:
         result["attempt_limit_recoveries"] = previous["attempt_limit_recoveries"]
+    fuse_enabled = still_fail_fuse_enabled()
+    fuse_exhausted: set[str] = set()
+    fuse_lock = threading.Lock()
+    fuse_tripped = False
+
+    def shot_limit(sid: str) -> int:
+        # Default path: non-anchor uses STILL_ATTEMPTS (3), anchor keeps STILL_ANCHOR_ATTEMPTS (4).
+        # Explicit attempts= overrides for every shot (tests / forced budgets).
+        if attempts != STILL_ATTEMPTS:
+            return attempts
+        if sid == canon_sid:
+            return STILL_ANCHOR_ATTEMPTS
+        return STILL_ATTEMPTS
+
+    def fuse_note_exhausted(sid: str) -> bool:
+        nonlocal fuse_tripped
+        if sid == canon_sid or not fuse_enabled:
+            return False
+        with fuse_lock:
+            fuse_exhausted.add(sid)
+            if len(fuse_exhausted) >= STILL_FAIL_FUSE_THRESHOLD:
+                fuse_tripped = True
+                return True
+        return False
+
+    def fuse_blocked(sid: str) -> bool:
+        if sid == canon_sid:
+            return False
+        with fuse_lock:
+            return fuse_tripped
 
     def can_draw_again(sid, kind, decision, categories):
         if "tool_error" in categories:
             return False
-        if result["attempts"][sid][kind] < attempts:
+        if fuse_blocked(sid):
+            return False
+        limit = shot_limit(sid)
+        if result["attempts"][sid][kind] < limit:
             return True
         if (sid, kind) in extra_draws:
+            return False
+        # One recovery draw stays available, but never above the hard cap.
+        hard = still_attempt_budget(sid, canon_sid, rollback_used=True)
+        if result["attempts"][sid][kind] >= hard:
             return False
         checks = sorted({item["check"] for item in decision.get("blocking_issues", [])} or set(categories))
         flag = {"shot": sid, "kind": kind, "checks": checks}
@@ -5661,6 +5807,13 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
         extra_draws.add((sid, kind))
         write_json(path, result)
         return True
+
+    def soften_decision(sid: str, kind: str, decision: dict) -> dict:
+        if not isinstance(decision, dict) or not decision.get("blocking_issues"):
+            return decision
+        attempt = int(result["attempts"].get(sid, {}).get(kind) or 0)
+        softened = review_policy.apply_still_boundary_soft_pass(decision, attempt=attempt)
+        return softened if isinstance(softened, dict) else decision
 
     def save_review(record, decision):
         previous_review = record.get("review")
@@ -5699,6 +5852,12 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
 
     def draw(row, kind, feedback):
         sid = row["id"]
+        if fuse_blocked(sid):
+            raise StageFailure(
+                f"{sid}: still fail-fuse tripped after {sorted(fuse_exhausted)} exhausted non-anchor retries; "
+                "remaining undrawn shots aborted",
+                "still_fail_fuse",
+            )
         if sid in locked:
             raise StageFailure(f"{sid}: cannot redraw an accepted shot during a second VO repair", "gate_error")
         if sid in outcome_locked:
@@ -5706,8 +5865,8 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
         if sid in placement_locked:
             raise StageFailure(f"{sid}: cannot redraw an accepted shot during subclip still redraw", "gate_error")
         count = result["attempts"][sid]
-        limit = attempts + ((sid, kind) in extra_draws)
-        if count[kind] >= limit or not charge_still_attempt(film, sid):
+        limit = shot_limit(sid) + ((sid, kind) in extra_draws)
+        if count[kind] >= limit or not charge_still_attempt(film, sid, canon_sid=canon_sid):
             raise StageFailure(f"{sid} {kind}: still attempt limit reached")
         total = totals.setdefault(sid, {"first": 0, "end": 0})
         still = film / "first-frames/h3" / f"{sid}-{kind}.jpg"
@@ -5727,7 +5886,7 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                 feedback = archived.get("blocking_issues") or archived["reason"]
                 last = {"worse": archived.get("worse_edits", 0),
                         "blocking_count": len({item["check"] for item in archived.get("blocking_issues", [])})}
-        fixes = json.dumps(feedback, ensure_ascii=False) if isinstance(feedback, list) else feedback
+        fixes = _compact_still_feedback(feedback)
         parent_sha256 = file_sha256(parent) if parent is not None else None
         for retry in range(min(STILL_TOOL_RETRIES + 1, limit - count[kind])):
             count[kind] += 1
@@ -5775,6 +5934,9 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
         redraw = {sid: feedback for sid, feedback in redraw.items() if sid not in abandoned}
     if not rows:
         result["failed_shots"] = sorted(abandoned)
+        usage = still_usage.write_film_usage_report(film)
+        result["still_usage"] = usage
+        sync_still_attempt_ledger(film)
         return result
     while rows:
         canon_changed = canon_sid in redraw and not stable_canon
@@ -5808,16 +5970,30 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                 sid = row["id"]
                 if sid not in redraw and sid not in canon_users:
                     return
+                if fuse_blocked(sid):
+                    return
                 feedback = redraw.get(sid, "")
                 record = records.get(sid) if sid not in redraw else None
                 while True:
+                    if fuse_blocked(sid):
+                        return
                     if record is None:
                         record = draw(row, "first", feedback)
                     try:
                         record["lock_evidence"] = _write_still_reviews(film, row, provider)
                     except StageFailure as exc:
+                        decision = soften_decision(sid, "first", exc.evidence or {})
+                        if decision.get("verdict") == "PASS" and decision.get("still_boundary_soft_pass"):
+                            record["lock_evidence"] = decision
+                            record["status"] = "locks_pass"
+                            record.pop("reason", None)
+                            record.pop("failure_categories", None)
+                            remember(record, decision, final=False)
+                            with ledger_lock:
+                                records[sid] = record
+                                write_json(path, result)
+                            break
                         record.update(status="fail", reason=str(exc), failure_categories=exc.categories)
-                        decision = exc.evidence or {}
                         remember(record, decision)
                         if decision:
                             record["lock_evidence"] = decision
@@ -5826,7 +6002,19 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                         with ledger_lock:
                             write_json(path, result)
                         if not can_draw_again(sid, "first", decision, exc.categories):
-                            raise
+                            with ledger_lock:
+                                records[sid] = record
+                            if sid == canon_sid or fuse_note_exhausted(sid):
+                                raise StageFailure(
+                                    (
+                                        f"still fail-fuse: non-anchor shots exhausted retries "
+                                        f"({sorted(fuse_exhausted)}); remaining undrawn shots aborted"
+                                        if fuse_tripped and sid != canon_sid
+                                        else f"{sid}: {exc}"
+                                    ),
+                                    *(("still_fail_fuse",) if fuse_tripped and sid != canon_sid else exc.categories),
+                                ) from exc
+                            return
                         feedback = decision.get("blocking_issues") or str(exc)
                         record = None
                     else:
@@ -5970,8 +6158,21 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                             continue
                     entry = review_still_with_vlm(film, sid, provider=provider, reuse_first=True)
                 if entry["verdict"] != "PASS":
-                    reason = "; ".join(entry["issues"])
-                    categories = entry.get("failure_categories") or ["gate_error"]
+                    entry = soften_decision(sid, "first", entry)
+                    if entry.get("verdict") == "PASS" and entry.get("still_boundary_soft_pass"):
+                        for record, decision in ((records.get(sid), entry), (end_record, entry.get("end"))):
+                            if record is not None and decision is not None:
+                                record["status"] = "pass"
+                                record.pop("reason", None)
+                                record.pop("failure_categories", None)
+                                save_review(record, decision)
+                                remember(record, decision)
+                        write_json(path, result)
+                        continue
+                    reason = "; ".join(entry.get("issues") or [item.get("evidence", "") for item in entry.get("blocking_issues", [])])
+                    categories = entry.get("failure_categories") or [
+                        item.get("check") for item in entry.get("blocking_issues", []) if isinstance(item, dict)
+                    ] or ["gate_error"]
                     record = records.get(sid)
                     if record is not None:
                         record.update(status="fail", reason=reason, failure_categories=categories)
@@ -5981,7 +6182,17 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                             record["worse_edits"] = previous_candidates[sid, "first"]["worse"]
                     write_json(path, result)
                     if not can_draw_again(sid, "first", entry, categories):
-                        raise StageFailure(f"{sid}: {reason}", *categories)
+                        if sid == canon_sid or fuse_note_exhausted(sid):
+                            raise StageFailure(
+                                (
+                                    f"still fail-fuse: non-anchor shots exhausted retries "
+                                    f"({sorted(fuse_exhausted)}); remaining undrawn shots aborted"
+                                    if fuse_tripped and sid != canon_sid
+                                    else f"{sid}: {reason}"
+                                ),
+                                *(("still_fail_fuse",) if fuse_tripped and sid != canon_sid else categories),
+                            )
+                        continue
                     redraw[sid] = entry.get("blocking_issues") or reason
                     if sid == canon_sid:
                         break
@@ -6067,6 +6278,9 @@ def make_stills(film: Path, *, provider: str = "auto", attempts: int = STILL_ATT
                     })
                 del active[sid]
             pipeline.save(film, updated)
+    usage = still_usage.write_film_usage_report(film)
+    result["still_usage"] = usage
+    sync_still_attempt_ledger(film)
     return result
 
 

@@ -697,6 +697,10 @@ class StillResumeTests(unittest.TestCase):
         self.use_legacy_plan_with_end_still()
         for invalid in ("generation", "review"):
             with self.subTest(invalid=invalid):
+                # Fresh attempt ledger per subcase so prior charges do not trip the hard cap.
+                autorun = self.film / automation.REPORT_NAME
+                if autorun.is_file():
+                    autorun.unlink()
                 self.seed_reviews(None)
                 if invalid == "generation":
                     run = self.read(automation.STILL_RUN)

@@ -97,9 +97,31 @@ def _rollup_h3_usage(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return json.loads(h3_submit.redact_secrets(json.dumps(data, ensure_ascii=False)))
 
 
+def _rollup_still_usage(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate per-film still image usage into a batch-level rollup (no secrets)."""
+    try:
+        from . import still_usage
+    except ImportError:
+        import still_usage  # type: ignore
+    rollup = still_usage.StillUsageStats()
+    for row in rows:
+        usage = row.get("still_usage")
+        if isinstance(usage, dict):
+            rollup.merge(usage)
+            continue
+        film = row.get("film")
+        if film:
+            try:
+                rollup.merge(still_usage.load_film_usage(Path(film)))
+            except Exception:
+                pass
+    return rollup.as_dict()
+
+
 def _write_reports(out_dir: Path, rows: list[dict[str, Any]], *, started: float) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     h3_usage = _rollup_h3_usage(rows)
+    still_usage = _rollup_still_usage(rows)
     skipped = sum(1 for row in rows if str(row.get("status", "")).startswith("SKIPPED"))
     cached_pass = sum(
         1 for row in rows
@@ -121,11 +143,13 @@ def _write_reports(out_dir: Path, rows: list[dict[str, Any]], *, started: float)
         "cached_pass": cached_pass,
         "h3_mode": h3_usage.get("h3_mode"),
         "h3_usage": h3_usage,
+        "still_usage": still_usage,
         "films": rows,
     }
     json_text = h3_submit.redact_secrets(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
     artifact_io.atomic_write_text(out_dir / BATCH_REPORT_JSON, json_text)
     cost = h3_usage.get("estimated_cost_yuan", "N/A")
+    still_cost = still_usage.get("estimated_cost_yuan", "N/A")
     lines = [
         f"# Batch report",
         "",
@@ -140,6 +164,9 @@ def _write_reports(out_dir: Path, rows: list[dict[str, Any]], *, started: float)
         f"- business_qc_retry_count: {h3_usage.get('business_qc_retry_count', 0)}",
         f"- total_generated_video_sec: {h3_usage.get('total_generated_video_sec', 0)}",
         f"- estimated_cost_yuan: {cost}",
+        f"- still_calls: {still_usage.get('calls', 0)}",
+        f"- still_failed_calls: {still_usage.get('failed_calls', 0)}",
+        f"- still_estimated_cost_yuan: {still_cost}",
         "",
         "| film | status | elapsed_sec | stage | reason | export | h3_best_effort |",
         "| --- | --- | ---: | --- | --- | --- | --- |",
@@ -417,6 +444,7 @@ def _blank_row(film: Path) -> dict[str, Any]:
         "stage": None,
         "h3_mode": runtime_opts.h3_mode(),
         "h3_usage": None,
+        "still_usage": None,
     }
 
 
@@ -456,6 +484,23 @@ def _fill_row_from_result(row: dict[str, Any], film: Path, result: dict[str, Any
         row["h3_usage"] = json.loads(h3_submit.redact_secrets(json.dumps(usage, ensure_ascii=False)))
         row["h3_mode"] = usage.get("h3_mode") or row.get("h3_mode")
     # else: keep any Stage 5 usage already stamped on the row
+    still = result.get("still_usage") if isinstance(result, dict) else None
+    if not isinstance(still, dict):
+        stages = (result.get("stages") or {}) if isinstance(result, dict) else {}
+        still = (stages.get("4_stills") or {}).get("still_usage") if isinstance(stages, dict) else None
+    if not isinstance(still, dict):
+        try:
+            from . import still_usage as still_usage_mod
+        except ImportError:
+            import still_usage as still_usage_mod  # type: ignore
+        try:
+            loaded = still_usage_mod.load_film_usage(film)
+            if int(loaded.get("calls") or 0) or int(loaded.get("failed_calls") or 0):
+                still = loaded
+        except Exception:
+            still = None
+    if isinstance(still, dict):
+        row["still_usage"] = still
 
 
 def _autorun_kwargs(

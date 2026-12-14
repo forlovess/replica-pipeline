@@ -307,6 +307,7 @@ class StillAttemptChargeLockTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             film = Path(directory)
             (film / "qa").mkdir(parents=True)
+            _write_json(film / automation.PLAN_NAME, {"shots": [{"id": "S01"}, {"id": "S02"}]})
             _write_json(film / automation.REPORT_NAME, {
                 "shots": {"S02": {**automation.blank_shot_state(), "still_attempts": 0}},
             })
@@ -315,7 +316,7 @@ class StillAttemptChargeLockTests(unittest.TestCase):
 
             def worker() -> None:
                 barrier.wait(timeout=5)
-                outcomes.append(automation.charge_still_attempt(film, "S02"))
+                outcomes.append(automation.charge_still_attempt(film, "S02", canon_sid="S01"))
 
             threads = [threading.Thread(target=worker) for _ in range(8)]
             for thread in threads:

@@ -353,6 +353,94 @@ def shot_size_issues(response: dict, beat: dict, *, legacy_flag: str | None = No
                   "using camera distance or crop while keeping real product scale.", severity)]
 
 
+# Soft-pass may demote only these borderline checks; quality red lines stay hard.
+STILL_BOUNDARY_SOFT_CHECKS = frozenset({"size_out_of_tolerance", "shot_size"})
+STILL_SOFT_PASS_MIN_ATTEMPT = 2
+# Beyond size_block_tolerance, only this extra fraction may soft-pass on retry.
+STILL_SIZE_SOFT_BAND = 0.10
+_SIZE_EVIDENCE_RE = re.compile(
+    r"(?P<dimension>height|width|depth)/(?P<cue>[a-z_]+):\s*observed\s+(?P<observed>[-+]?\d+(?:\.\d+)?)"
+    r".*?expected\s+(?P<expected>[-+]?\d+(?:\.\d+)?)",
+    re.I,
+)
+_SHOT_DELTA_RE = re.compile(r"shot_size_delta\s*=\s*(?P<delta>\d+)", re.I)
+
+
+def _size_ratio_within_soft_band(evidence: str, *, policy: dict | None = None) -> bool:
+    """True when a size_out_of_tolerance finding is only slightly past the hard block band."""
+    policy = load_policy() if policy is None else policy
+    match = _SIZE_EVIDENCE_RE.search(str(evidence or ""))
+    if not match:
+        return False
+    try:
+        observed = float(match.group("observed"))
+        expected = float(match.group("expected"))
+    except ValueError:
+        return False
+    if expected <= 0 or not math.isfinite(observed) or not math.isfinite(expected):
+        return False
+    block = float(policy["size_block_tolerance"])
+    band = float(STILL_SIZE_SOFT_BAND)
+    # Outside hard block, but inside block + soft band.
+    hard_lo, hard_hi = expected * (1 - block), expected * (1 + block)
+    soft_lo, soft_hi = expected * (1 - block - band), expected * (1 + block + band)
+    if hard_lo <= observed <= hard_hi:
+        return True
+    return soft_lo <= observed <= soft_hi and not (hard_lo <= observed <= hard_hi)
+
+
+def _shot_size_delta_from_issue(item: dict) -> int | None:
+    evidence = str(item.get("evidence") or "")
+    match = _SHOT_DELTA_RE.search(evidence)
+    if match:
+        return int(match.group("delta"))
+    # Model-authored shot_size evidence without an explicit delta stays hard.
+    return None
+
+
+def apply_still_boundary_soft_pass(decision: dict, *, attempt: int,
+                                   policy: dict | None = None) -> dict:
+    """Demote narrow size/shot_size edge misses on retry when every red-line check already passes.
+
+    attempt 1 always stays strict. Severe scale breaks and wrong shot-size steps (≥2) stay blocking.
+    """
+    if not isinstance(decision, dict) or int(attempt or 0) < STILL_SOFT_PASS_MIN_ATTEMPT:
+        return decision
+    blocking = list(decision.get("blocking_issues") or [])
+    if not blocking:
+        return decision
+    if any(item.get("check") not in STILL_BOUNDARY_SOFT_CHECKS for item in blocking if isinstance(item, dict)):
+        return decision
+    policy = load_policy() if policy is None else policy
+    kept, demoted = [], []
+    for item in blocking:
+        if not isinstance(item, dict):
+            kept.append(item)
+            continue
+        check = item.get("check")
+        if check == "size_out_of_tolerance" and _size_ratio_within_soft_band(item.get("evidence") or "", policy=policy):
+            demoted.append({**item, "severity": "minor",
+                            "fix": (item.get("fix") or "") + " Soft-pass: borderline scale after retry."})
+            continue
+        if check == "shot_size":
+            delta = _shot_size_delta_from_issue(item)
+            # delta 1 is already minor upstream; only demote an accidental blocking delta<=1.
+            if delta is not None and delta <= 1:
+                demoted.append({**item, "severity": "minor",
+                                "fix": (item.get("fix") or "") + " Soft-pass: one-step framing after retry."})
+                continue
+        kept.append(item)
+    if not demoted:
+        return decision
+    minor = list(decision.get("minor_issues") or [])
+    for item in demoted:
+        if item not in minor:
+            minor.append(item)
+    updated = {**decision, "blocking_issues": kept, "minor_issues": minor,
+               "verdict": "FAIL" if kept else "PASS", "still_boundary_soft_pass": True}
+    return updated
+
+
 def _still_hands_only(context: dict) -> bool:
     """Demote same_person only when the still's person lock is explicitly hands-only."""
     target = context.get("target_person")

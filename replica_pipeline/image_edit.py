@@ -184,11 +184,24 @@ def _openai_edit(images: list[Path], prompt: str, destination: Path, key: str) -
 
 
 def edit_image(images: list[Path], prompt: str, destination: Path, *, provider: str = "auto") -> tuple[dict, str]:
+    try:
+        from . import still_usage
+    except ImportError:
+        import still_usage  # type: ignore
     key = os.environ.get("REPLICA_IMAGE_KEY", "").strip() or os.environ.get("OPENAI_API_KEY", "").strip()
-    if provider == "codex" or (provider == "auto" and not key):
-        return _codex_edit(images, prompt, destination)
-    if provider not in {"openai", "auto"}:
-        raise ValueError(f"Unsupported image provider: {provider!r}")
-    if not key:
-        raise RuntimeError("Set OPENAI_API_KEY or REPLICA_IMAGE_KEY for OpenAI still image editing")
-    return _openai_edit(images, prompt, destination, key)
+    use_codex = provider == "codex" or (provider == "auto" and not key)
+    pending = CODEX_IMAGE_PROVIDER if use_codex else f"openai:{(os.environ.get('REPLICA_IMAGE_MODEL') or 'gpt-image-2').strip()}"
+    try:
+        if use_codex:
+            evidence, used = _codex_edit(images, prompt, destination)
+        elif provider not in {"openai", "auto"}:
+            raise ValueError(f"Unsupported image provider: {provider!r}")
+        elif not key:
+            raise RuntimeError("Set OPENAI_API_KEY or REPLICA_IMAGE_KEY for OpenAI still image editing")
+        else:
+            evidence, used = _openai_edit(images, prompt, destination, key)
+    except Exception:
+        still_usage.record_call(provider=pending, ok=False)
+        raise
+    still_usage.record_call(provider=used, ok=True)
+    return evidence, used

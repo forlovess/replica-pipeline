@@ -719,13 +719,16 @@ class AutorunTests(unittest.TestCase):
             film = Path(directory)
             write_json(film / automation.PLAN_NAME, {"shots": [{"id": "S01"}]})
             flag = {"shot": "S01", "kind": "first", "checks": ["identity"]}
+            # S01 is the anchor: soft budget ANCHOR_ATTEMPTS, one recovery up to HARD_CAP.
+            soft = automation.STILL_ANCHOR_ATTEMPTS
+            hard = automation.STILL_ANCHOR_HARD_CAP
 
             def reject(*args):
                 raise automation.StageFailure("S01: wrong product", "identity",
                                               evidence={"blocking_issues": [{"check": "identity"}]})
 
             def draw(*args, **kwargs):
-                if drawing.call_count == automation.STILL_ATTEMPTS + 1:
+                if drawing.call_count == soft + 1:
                     history = json.loads((film / automation.STILL_RUN).read_text())
                     self.assertEqual(history["attempt_limit_recoveries"], [flag])
                 return {}
@@ -735,12 +738,15 @@ class AutorunTests(unittest.TestCase):
                     patch.object(automation, "_write_still_reviews", side_effect=reject) as review:
                 with self.assertRaisesRegex(automation.StageFailure, "wrong product"):
                     automation.make_stills(film)
-                self.assertEqual(drawing.call_count, automation.STILL_ATTEMPTS + 1)
+                self.assertEqual(drawing.call_count, soft + 1)
                 self.assertEqual(review.call_count, drawing.call_count)
+                autorun = json.loads((film / automation.REPORT_NAME).read_text())
+                self.assertEqual(autorun["shots"]["S01"]["still_attempts"], hard)
                 drawing.reset_mock()
-                with self.assertRaisesRegex(automation.StageFailure, "wrong product"):
+                with self.assertRaisesRegex(automation.StageFailure, "still attempt limit reached"):
                     automation.make_stills(film)
-                self.assertEqual(drawing.call_count, automation.STILL_ATTEMPTS)
+                # Cross-run ledger already at hard cap: no more draws.
+                self.assertEqual(drawing.call_count, 0)
 
     def test_persistent_still_tool_failure_is_bounded_and_fail_closed(self):
         for budget, calls in ((5, 3), (2, 2)):

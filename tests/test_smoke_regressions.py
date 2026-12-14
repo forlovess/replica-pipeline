@@ -1698,7 +1698,9 @@ class SmokeRegressionTests(unittest.TestCase):
             self.assertIn("Bag bottom at or above the waist", prompt)
             self.assertIn("Mini size near-square front panel", prompt)
             self.assertNotRegex(prompt, r"short straps")
-            self.assertEqual(automation.STILL_ATTEMPTS, 5)
+            self.assertEqual(automation.STILL_ATTEMPTS, 3)
+            self.assertEqual(automation.STILL_HARD_CAP, 4)
+            self.assertEqual(automation.STILL_ANCHOR_ATTEMPTS, 4)
 
     def test_apparel_still_uses_product_fit_without_backpack_instructions(self):
         with TemporaryDirectory() as directory:
